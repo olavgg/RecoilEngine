@@ -46,6 +46,8 @@ public:
 	SDL_Window* CreateSDLWindow(const char* title) const;
 	SDL_GLContext CreateGLContext(const int2& minCtx);
 	SDL_Window* GetWindow() { return sdlWindow; }
+	SDL_Window* GetGLWindow() const { return glCompatWindow ? glCompatWindow : sdlWindow; }
+	bool IsVulkanWindow() const { return vulkanWindowActive; }
 	SDL_GLContext GetContext() { return glContext; }
 
 	void DestroyWindowAndContext();
@@ -423,6 +425,8 @@ public:
 	#endif
 public:
 	SDL_Window* sdlWindow;
+	SDL_Window* glCompatWindow = nullptr;
+	bool vulkanWindowActive = false;
 	SDL_GLContext glContext;
 public:
 	/**

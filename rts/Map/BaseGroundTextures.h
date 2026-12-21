@@ -10,6 +10,7 @@ public:
 	virtual bool SetSquareLuaTexture(int texSquareX, int texSquareY, int texID) { return false; }
 	virtual bool GetSquareLuaTexture(int texSquareX, int texSquareY, int texID, int texSizeX, int texSizeY, int lodMin, int lodMax) { return false; }
 	virtual void BindSquareTexture(int x, int y) {}
+	virtual unsigned int GetSquareTextureID(int x, int y) const { return 0; }
 };
 
 #endif

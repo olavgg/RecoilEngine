@@ -9,6 +9,9 @@
 #include "Rendering/Shaders/ShaderHandler.h"
 #include "Rendering/Shaders/Shader.h"
 #include "Rendering/GL/SubState.h"
+#ifndef HEADLESS
+#include "Rendering/Vulkan/VkRenderer.h"
+#endif
 #include "Sim/Misc/LosHandler.h"
 #include "System/Exceptions.h"
 #include "System/Log/ILog.h"
@@ -92,6 +95,11 @@ bool CMetalExtractionTexture::IsUpdateNeeded()
 void CMetalExtractionTexture::Update()
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+#ifndef HEADLESS
+	// In Zero-GL Vulkan mode, SyncInfoTextures() writes the LOS-masked and 800x-scaled map on the CPU.
+	if (vkRenderer.IsActive())
+		return;
+#endif
 	// los-checking is done in FBO: when FBO isn't working don't expose hidden data!
 	if (!fbo.IsValid() || !shader->IsValid())
 		return;

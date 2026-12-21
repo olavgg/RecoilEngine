@@ -22,6 +22,9 @@
 
 #include <fmt/format.h>
 
+#ifndef HEADLESS
+#include "Rendering/Vulkan/VkGLShim.h"
+#endif
 #include "LuaOpenGL.h"
 
 #include "LuaInclude.h"
@@ -2999,6 +3002,10 @@ int LuaOpenGL::Rect(lua_State* L)
 	const float y1 = luaL_checkfloat(L, 2);
 	const float x2 = luaL_checkfloat(L, 3);
 	const float y2 = luaL_checkfloat(L, 4);
+#ifndef HEADLESS
+	if (RecoilVk::VkGLShim::SubmitRectFast(x1, y1, x2, y2))
+		return 0;
+#endif
 	glRectf(x1, y1, x2, y2);
 	return 0;
 }
@@ -3054,6 +3061,10 @@ int LuaOpenGL::TexRect(lua_State* L)
 			t1 = 0.0f;
 			t2 = 1.0f;
 		}
+#ifndef HEADLESS
+		if (RecoilVk::VkGLShim::SubmitTexRectFast(x1, y1, x2, y2, s1, t1, s2, t2))
+			return 0;
+#endif
 		glBegin(GL_QUADS); {
 			glTexCoord2f(s1, t1); glVertex2f(x1, y1);
 			glTexCoord2f(s2, t1); glVertex2f(x2, y1);
@@ -3068,6 +3079,10 @@ int LuaOpenGL::TexRect(lua_State* L)
 	const float t1 = luaL_checkfloat(L, 6);
 	const float s2 = luaL_checkfloat(L, 7);
 	const float t2 = luaL_checkfloat(L, 8);
+#ifndef HEADLESS
+	if (RecoilVk::VkGLShim::SubmitTexRectFast(x1, y1, x2, y2, s1, t1, s2, t2))
+		return 0;
+#endif
 	glBegin(GL_QUADS); {
 		glTexCoord2f(s1, t1); glVertex2f(x1, y1);
 		glTexCoord2f(s2, t1); glVertex2f(x2, y1);
@@ -7032,9 +7047,19 @@ int LuaOpenGL::SaveImage(lua_State* L)
 	CBitmap bitmap;
 	bitmap.Alloc(width, height);
 
+	GLenum readErr = GL_NO_ERROR;
 	{
 		ScopedSceneReadResolve resolve;
+		while (glGetError() != GL_NO_ERROR) {}
 		glReadPixels(x, y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, bitmap.GetRawMem());
+		readErr = glGetError();
+	}
+
+	if (readErr != GL_NO_ERROR) {
+		if (tgtReadBuffer != 0)
+			glReadBuffer(curReadBuffer);
+		lua_pushboolean(L, false);
+		return 1;
 	}
 
 	if (yflip)

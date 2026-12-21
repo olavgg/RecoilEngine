@@ -19,6 +19,7 @@
 #include "Rendering/Textures/Bitmap.h"
 #include "Rendering/Env/IGroundDecalDrawer.h"
 #include "Rendering/Env/IWater.h"
+#include "Rendering/Vulkan/VkRenderer.h"
 #include "Sim/Units/UnitDef.h"
 #include "Sim/Units/UnitDefHandler.h"
 #include "Sim/Units/UnitHandler.h"
@@ -229,6 +230,10 @@ void CUnitDrawerData::Update()
 
 	iconZoomDist = dist;
 
+	const bool vkActive = vkRenderer.IsActive();
+	frameDrawReflPass = !vkActive && IWater::GetWater()->CanDrawReflectionPass();
+	frameDrawShadowPass = !vkActive && ((shadowHandler.shadowGenBits & CShadowHandler::SHADOWGEN_BIT_MODEL) != 0);
+
 	const auto updateBody = [this](CUnit* u) {
 		UpdateDrawPos(u);
 
@@ -427,63 +432,43 @@ void CUnitDrawerData::UpdateObjectDrawFlags(CSolidObject* o) const
 		u->SetIsIcon(isIcon);
 	}
 
-	for (uint32_t camType = CCamera::CAMTYPE_PLAYER; camType < CCamera::CAMTYPE_ENVMAP; ++camType) {
-		if (camType == CCamera::CAMTYPE_UWREFL && !IWater::GetWater()->CanDrawReflectionPass())
-			continue;
+	if (u->noDraw || u->GetIsIcon() || u->IsInVoid())
+		return;
 
-		if (camType == CCamera::CAMTYPE_SHADOW && ((shadowHandler.shadowGenBits & CShadowHandler::SHADOWGEN_BIT_MODEL) == 0))
-			continue;
+	if (!(u->losStatus[gu->myAllyTeam] & LOS_INLOS) && !gu->spectatingFullView)
+		return;
 
-		const CCamera* cam = CCameraHandler::GetCamera(camType);
+	const float drawRadius = u->GetDrawRadius();
 
-		if (u->noDraw)
-			continue;
-
-		// unit will be drawn as icon instead
-		if (u->GetIsIcon())
-			continue;
-
-		if (u->IsInVoid())
-			continue;
-
-		if (!(u->losStatus[gu->myAllyTeam] & LOS_INLOS) && !gu->spectatingFullView)
-			continue;
-
-		if (!cam->InView(u->drawMidPos, u->GetDrawRadius()))
-			continue;
-
-		switch (camType)
-		{
-			case CCamera::CAMTYPE_PLAYER: {
-				const float sqrCamDist = (u->drawPos - cam->GetPos()).SqLength();
-
-				if (!IsAlpha(u)) {
-					u->SetDrawFlag(DrawFlags::SO_OPAQUE_FLAG);
-				}
-				else {
-					u->SetDrawFlag(DrawFlags::SO_ALPHAF_FLAG);
-				}
-
-				if (u->IsInWater())
-					u->AddDrawFlag(DrawFlags::SO_REFRAC_FLAG);
-			} break;
-
-			case CCamera::CAMTYPE_UWREFL: {
-				if (CModelDrawerHelper::ObjectVisibleReflection(u->drawMidPos, cam->GetPos(), u->GetDrawRadius()))
-					u->AddDrawFlag(DrawFlags::SO_REFLEC_FLAG);
-			} break;
-
-			case CCamera::CAMTYPE_SHADOW: {
-				if unlikely(IsAlpha(u))
-					u->AddDrawFlag(DrawFlags::SO_SHTRAN_FLAG);
-				else
-					u->AddDrawFlag(DrawFlags::SO_SHOPAQ_FLAG);
-			} break;
-
-			default: { assert(false); } break;
-
+	const CCamera* camPlayer = CCameraHandler::GetCamera(CCamera::CAMTYPE_PLAYER);
+	if (camPlayer->InView(u->drawMidPos, drawRadius)) {
+		if (!IsAlpha(u)) {
+			u->SetDrawFlag(DrawFlags::SO_OPAQUE_FLAG);
+		} else {
+			u->SetDrawFlag(DrawFlags::SO_ALPHAF_FLAG);
 		}
 
+		if (u->IsInWater())
+			u->AddDrawFlag(DrawFlags::SO_REFRAC_FLAG);
+	}
+
+	if (frameDrawReflPass) {
+		const CCamera* camRefl = CCameraHandler::GetCamera(CCamera::CAMTYPE_UWREFL);
+		if (camRefl->InView(u->drawMidPos, drawRadius)
+		 && CModelDrawerHelper::ObjectVisibleReflection(u->drawMidPos, camRefl->GetPos(), drawRadius))
+		{
+			u->AddDrawFlag(DrawFlags::SO_REFLEC_FLAG);
+		}
+	}
+
+	if (frameDrawShadowPass) {
+		const CCamera* camShadow = CCameraHandler::GetCamera(CCamera::CAMTYPE_SHADOW);
+		if (camShadow->InView(u->drawMidPos, drawRadius)) {
+			if unlikely(IsAlpha(u))
+				u->AddDrawFlag(DrawFlags::SO_SHTRAN_FLAG);
+			else
+				u->AddDrawFlag(DrawFlags::SO_SHOPAQ_FLAG);
+		}
 	}
 }
 

@@ -63,8 +63,10 @@ public:
 	bool IsWorldPhase() const { return worldPhase; }
 	bool IsHDRActive() const { return sceneFBO != 0; }
 
-	// The framebuffer standing for "the window" (0 outside the world phase).
-	GLuint GetDefaultFBO() const { return worldPhase? sceneFBO: 0; }
+	// The framebuffer standing for "the window" (externalDefaultFBO when native Vulkan swapchain is active, else 0).
+	GLuint GetDefaultFBO() const { return worldPhase? sceneFBO: externalDefaultFBO; }
+	void SetExternalDefaultFBO(GLuint fbo) { externalDefaultFBO = fbo; }
+	GLuint GetExternalDefaultFBO() const { return externalDefaultFBO; }
 	GLuint GetSceneFBO() const { return sceneFBO; }
 	bool IsMultisampled() const { return samples > 0; }
 
@@ -148,6 +150,7 @@ private:
 
 	Resources res;
 	GLuint sceneFBO = 0;
+	GLuint externalDefaultFBO = 0;
 	int width = 0;
 	int height = 0;
 	int samples = 0;

@@ -100,6 +100,7 @@ public:
 
 	// unsynced
 	GroundFlashContainer groundFlashes;
+	const spring::FreeListMapCompact<CProjectile*, int>& GetSyncedProjectiles() const { return projectiles[1]; }
 
 private:
 	// event-notifiers

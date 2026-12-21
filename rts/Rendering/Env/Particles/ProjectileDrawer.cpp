@@ -14,6 +14,7 @@
 #include "Rendering/GroundFlash.h"
 #include "Rendering/GlobalRendering.h"
 #include "Rendering/ShadowHandler.h"
+#include "Rendering/Vulkan/VkRenderer.h"
 #include "Rendering/Units/UnitDrawer.h"
 #include "Rendering/Env/ISky.h"
 #include "Rendering/GL/FBO.h"
@@ -610,8 +611,9 @@ void CProjectileDrawer::UpdateDrawFlags()
 	// per-frame invariants, hoisted out of the per-particle loop (notably
 	// IWater::GetWater()->CanDrawReflectionPass(), a virtual call that was
 	// previously made once per particle)
-	const bool drawReflPass = IWater::GetWater()->CanDrawReflectionPass();
-	const bool drawShadowPass = (shadowHandler.shadowGenBits & CShadowHandler::SHADOWGEN_BIT_PROJ) != 0;
+	const bool vkActive = vkRenderer.IsActive();
+	const bool drawReflPass = !vkActive && IWater::GetWater()->CanDrawReflectionPass();
+	const bool drawShadowPass = !vkActive && ((shadowHandler.shadowGenBits & CShadowHandler::SHADOWGEN_BIT_PROJ) != 0);
 	const float timeOffset = globalRendering->timeOffset;
 
 	const CCamera* camPlayer = CCameraHandler::GetCamera(CCamera::CAMTYPE_PLAYER);
@@ -1141,6 +1143,117 @@ void CProjectileDrawer::DrawAlpha(bool drawAboveWater, bool drawBelowWater, bool
 		}
 		textureAtlas->UnbindTexture();
 	}
+}
+
+void CProjectileDrawer::FillAlphaForVulkan(
+	void* dstVerts,
+	size_t maxVerts,
+	size_t& outVertCount,
+	uint32_t* dstIndcs,
+	size_t maxIndcs,
+	size_t& outIndxCount
+)
+{
+	ZoneScopedN("ProjectileDrawer::FillAlphaForVulkan");
+	outVertCount = 0;
+	outIndxCount = 0;
+
+	auto& rb = CExpGenSpawnable::GetPrimaryRenderBuffer();
+	const size_t baseVert = rb.GetElems().size();
+	const size_t baseIndx = rb.GetIndcs().size();
+
+	sortedParticles.clear();
+	unsortedParticles.clear();
+
+	const uint32_t sortCamType = camera->GetCamType();
+	const bool useDrawOrder = wantDrawOrder;
+	constexpr uint8_t thisPassMask = DrawFlags::SO_ALPHAF_FLAG;
+
+	for (CProjectile* p : renderProjectiles) {
+		if (!ShouldDrawProjectile(p, thisPassMask))
+			continue;
+
+		if (drawSorted && p->drawSorted)
+			sortedParticles.emplace_back(SortableParticle{ ParticleSortKey(p, sortCamType, useDrawOrder), p });
+		else
+			unsortedParticles.emplace_back(p);
+	}
+
+	if (sortedParticles.empty() && unsortedParticles.empty())
+		return;
+
+	RadixSortByKey(sortedParticles, sortScratch, [](const SortableParticle& sp) noexcept { return sp.sortKey; });
+
+	// During massive end-of-game unit explosion storms, cap vertex generation to the Vulkan staging budget
+	// so we never build 100k+ particle quads only to truncate them afterward
+	const size_t maxQuadsBudget = std::max<size_t>(1024u, std::min(maxVerts / 4u, maxIndcs / 6u));
+	if (sortedParticles.size() > maxQuadsBudget) {
+		// sortedParticles is back-to-front (farthest first); keep the nearest maxQuadsBudget particles!
+		const size_t drop = sortedParticles.size() - maxQuadsBudget;
+		sortedParticles.erase(sortedParticles.begin(), sortedParticles.begin() + static_cast<ptrdiff_t>(drop));
+	}
+	const size_t remBudget = (maxQuadsBudget > sortedParticles.size()) ? (maxQuadsBudget - sortedParticles.size()) : 0u;
+	if (unsortedParticles.size() > remBudget) {
+		unsortedParticles.resize(remBudget);
+	}
+
+	const bool threadedFill = configHandler->GetBool("ProjectileDrawThreadedFill") && ThreadPool::HasThreads();
+	FillParticleGeometry(mtFillBuffers, sortedParticles.size(), threadedFill, [this](size_t j) { return sortedParticles[j].proj; });
+	FillParticleGeometry(mtFillBuffers, unsortedParticles.size(), threadedFill, [this](size_t j) { return unsortedParticles[j]; });
+
+	const auto& verts = rb.GetElems();
+	const auto& indcs = rb.GetIndcs();
+	const size_t totalV = (verts.size() > baseVert) ? (verts.size() - baseVert) : 0u;
+	const size_t totalI = (indcs.size() > baseIndx) ? (indcs.size() - baseIndx) : 0u;
+
+	if (totalV > 0u && totalI >= 3u && dstVerts != nullptr && dstIndcs != nullptr) {
+		size_t startV = baseVert;
+		size_t startI = baseIndx;
+		size_t vCount = totalV;
+		size_t iCount = totalI - (totalI % 3u);
+		if (vCount > maxVerts || iCount > maxIndcs) {
+			// Multi-quad projectiles can emit more vertices/indices than the per-projectile pre-cap.
+			// Walk backwards in whole triangles from the end so we drop the farthest back-to-front
+			// sorted particles first and keep the nearest sorted + unsorted particles intact.
+			const size_t endI = baseIndx + iCount;
+			size_t keepStartI = endI;
+			size_t minV = verts.size();
+			while (keepStartI >= baseIndx + 3u && (endI - (keepStartI - 3u)) <= maxIndcs) {
+				const size_t triMin = std::min({
+					static_cast<size_t>(indcs[keepStartI - 3u]),
+					static_cast<size_t>(indcs[keepStartI - 2u]),
+					static_cast<size_t>(indcs[keepStartI - 1u])
+				});
+				const size_t nextMinV = std::min(minV, triMin);
+				if (nextMinV < baseVert || (verts.size() - nextMinV) > maxVerts)
+					break;
+				minV = nextMinV;
+				keepStartI -= 3u;
+			}
+			startI = keepStartI;
+			iCount = endI - startI;
+			startV = (iCount > 0u) ? minV : verts.size();
+			vCount = (iCount > 0u) ? (verts.size() - startV) : 0u;
+		}
+		if (vCount > 0u && iCount > 0u) {
+			std::memcpy(dstVerts, verts.data() + startV, vCount * sizeof(VA_TYPE_PROJ));
+			if (startV == 0u) {
+				std::memcpy(dstIndcs, indcs.data() + startI, iCount * sizeof(uint32_t));
+			} else {
+				const uint32_t bias = static_cast<uint32_t>(startV);
+				const uint32_t* srcI = indcs.data() + startI;
+				for (size_t k = 0; k < iCount; ++k) {
+					dstIndcs[k] = srcI[k] - bias;
+				}
+			}
+			outVertCount = vCount;
+			outIndxCount = iCount;
+		}
+	}
+
+	// Restore primary render buffer to pre-fill length so zero GL VBO/EBO space is consumed
+	rb.GetElems().resize(baseVert);
+	rb.GetIndcs().resize(baseIndx);
 }
 
 void CProjectileDrawer::DrawShadowOpaque()

@@ -1,0 +1,191 @@
+#version 460
+/* This file is part of the Spring engine (GPL v2 or later), see LICENSE.html */
+#extension GL_GOOGLE_include_directive : require
+#include "vk_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform FrameUBOBinding { FrameUBOData ubo; };
+layout(set = 1, binding = 1) uniform sampler2D uRtxRaw;    // uInput0: indirect GI (.rgb) + soft sunVis (.a)
+layout(set = 1, binding = 2) uniform sampler2D uGNormal;   // uInput1: crisp per-pixel world normal + metallic (>0.02 = model)
+layout(set = 1, binding = 3) uniform sampler2D uGAlbedo;   // uInput2: crisp full-res albedo + roughness
+layout(set = 1, binding = 4) uniform sampler2D uGDepth;    // uInput3: depth
+layout(set = 1, binding = 5) uniform sampler2D uHdrDirect; // uInput4: PT -> unblurred RT refl + RT dyn lights + emit; GI -> direct HDR
+layout(set = 1, binding = 6, rgba16f) writeonly uniform image2D uOutHdr;
+layout(set = 1, binding = 7, rgba8)   writeonly uniform image2D uOutLdr;
+layout(set = 1, binding = 8, r32f)    writeonly uniform image2D uOutDepth;
+
+const float PI = 3.14159265359;
+const float SMF_INTENSITY_MULT = 210.0 / 255.0;
+const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+float MicrofacetDistribution(float NdotH, float roughness4) {
+	float f = (NdotH * roughness4 - NdotH) * NdotH + 1.0;
+	return roughness4 / max(PI * f * f, 1e-5);
+}
+
+float VisibilityOcclusion(float NdotL, float NdotV, float roughness4) {
+	float GGXV = NdotL * sqrt(NdotV * NdotV * (1.0 - roughness4) + roughness4);
+	float GGXL = NdotV * sqrt(NdotL * NdotL * (1.0 - roughness4) + roughness4);
+	float GGX = GGXV + GGXL;
+	return (GGX > 1e-5) ? (0.5 / GGX) : 0.0;
+}
+
+vec3 FresnelSchlick(vec3 F0, vec3 F90, float cosTheta) {
+	float f = clamp(1.0 - cosTheta, 0.0, 1.0);
+	float f2 = f * f;
+	return F0 + (F90 - F0) * (f2 * f2 * f);
+}
+
+vec2 EnvBRDFApprox(float NdotV, float roughness) {
+	const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+	const vec4 c1 = vec4( 1.0,  0.0425,  1.04, -0.04);
+	vec4 r = roughness * c0 + c1;
+	float a004 = min(r.x * r.x, exp2(-9.28 * NdotV)) * r.x + r.y;
+	return clamp(vec2(-1.04, 1.04) * a004 + r.zw, vec2(0.0), vec2(1.0));
+}
+
+// BAR defaultMaterialTemplate.lua CustomTM: pbrParams = (4.75, 0.75, 3.5, 0.85, 1.0)
+vec3 CustomTM(vec3 x) {
+	return (x * (4.75 * x + 0.75)) / (x * (3.5 * x + 0.85) + 1.0);
+}
+
+// Razor-sharp Path Tracing Compositor + Tight Edge-Preserving Indirect-Only Denoiser:
+//  - Direct sun NdotL, GGX specular, RT glossy reflections, and RT-shadowed dynamic explosion/laser/lightning lights
+//    are NEVER blurred (100% NATIVE SHARPNESS, ZERO GHOSTING!)
+//  - Only low-frequency 3-bounce indirect GI & soft area-sun shadow penumbras pass through the tight 3x3 edge-stopping filter!
+void main() {
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 res = ivec2(ubo.renderParams.xy);
+	if (px.x >= res.x || px.y >= res.y) return;
+
+	vec2 uv = (vec2(px) + 0.5) / vec2(res);
+	vec4 hdrIn = texelFetch(uHdrDirect, px, 0);
+	vec4 nrmCenter = texelFetch(uGNormal, px, 0);
+	float depthCenter = texelFetch(uGDepth, px, 0).r;
+
+	if (depthCenter >= 0.99999 || dot(nrmCenter.xyz, nrmCenter.xyz) < 0.01 || nrmCenter.w > 1.5 || nrmCenter.w < -2.5) {
+		imageStore(uOutHdr, px, vec4(hdrIn.rgb, 1.0));
+		return;
+	}
+
+	vec3 nC = normalize(nrmCenter.xyz);
+	bool isModel = (nrmCenter.w > 0.02);
+	bool isPathTrace = (ubo.featureFlags.x & VK_FLAG_RTX_PATHTRACING) != 0u;
+
+	int rad = isPathTrace ? 1 : 2;
+	const float k3[2] = float[2](1.0, 0.50);
+	const float k5[3] = float[3](1.0, 0.60, 0.25);
+
+	vec4 sumVal = vec4(0.0);
+	float sumW = 0.0;
+	for (int dy = -rad; dy <= rad; ++dy) {
+		for (int dx = -rad; dx <= rad; ++dx) {
+			ivec2 sp = clamp(px + ivec2(dx, dy), ivec2(0), res - ivec2(1));
+			vec4 spNrm = texelFetch(uGNormal, sp, 0);
+			float spDepth = texelFetch(uGDepth, sp, 0).r;
+			if (spDepth >= 0.99999 || dot(spNrm.xyz, spNrm.xyz) < 0.01) continue;
+			if ((spNrm.w > 0.02) != isModel) continue;
+
+			float wSpatial = isPathTrace ? (k3[abs(dx)] * k3[abs(dy)]) : (k5[abs(dx)] * k5[abs(dy)]);
+			float wNormal = pow(max(dot(nC, normalize(spNrm.xyz)), 0.0), isPathTrace ? 32.0 : 12.0);
+			float wDepth = exp(-abs(depthCenter - spDepth) * (isPathTrace ? 4500.0 : 1800.0));
+			float w = wSpatial * wNormal * wDepth;
+
+			vec4 rawSample = texelFetch(uRtxRaw, sp, 0);
+			if (any(isnan(rawSample)) || any(isinf(rawSample))) continue;
+			sumVal += rawSample * w;
+			sumW += w;
+		}
+	}
+
+	vec4 denoised = (sumW > 1e-4) ? (sumVal / sumW) : texelFetch(uRtxRaw, px, 0);
+	vec4 albedoRough = texelFetch(uGAlbedo, px, 0);
+	vec3 albedo = albedoRough.rgb;
+	vec3 finalHdr;
+
+	if (isPathTrace) {
+		vec3 wp = ReconstructWorldPos(uv, depthCenter, ubo.invViewProj);
+		vec3 V = normalize(ubo.cameraPos.xyz - wp);
+		vec3 L = normalize(ubo.sunDir.xyz);
+		vec3 H = normalize(L + V);
+		float NdotL = clamp(dot(nC, L), 0.0, 1.0);
+		float NdotV = clamp(dot(nC, V), 1e-4, 1.0);
+		float NdotH = clamp(dot(nC, H), 0.0, 1.0);
+		float VdotH = clamp(dot(V, H), 0.0, 1.0);
+
+		float sunVis = clamp(denoised.a, 0.0, 1.0);
+		vec3 indirectGI = max(denoised.rgb, vec3(0.0));
+		// hdrIn.rgb = unblurred RT glossy reflections + RecoilLights + volumetric haze + emissive!
+		vec3 unblurredSpecDyn = max(hdrIn.rgb, vec3(0.0));
+		bool isRl     = (ubo.featureFlags.x & VK_FLAG_RECOILLIGHTS) != 0u;
+		bool isRlHigh = (ubo.featureFlags.x & VK_FLAG_RECOILLIGHTS_HIGH) != 0u;
+		float sunScale  = 1.0;
+
+		if (isModel) {
+			// Exact BAR cus_gl4 Cook-Torrance PBR (gamma = 1.0, CustomTM * 1.5!) + real 3-bounce RT GI + RT refl + RecoilLights!
+			float metalness = clamp(nrmCenter.w, 0.05, 1.0);
+			float roughness = clamp(albedoRough.a, 0.08, 0.96);
+			float roughness2 = roughness * roughness;
+			float roughness4 = roughness2 * roughness2;
+
+			vec3 F0 = mix(vec3(0.04), albedo, metalness);
+			float reflectance = max(F0.r, max(F0.g, F0.b));
+			vec3 F90 = vec3(clamp(reflectance * 50.0, 0.0, 1.0));
+			vec2 envBRDF = EnvBRDFApprox(NdotV, roughness);
+			vec3 energyComp = clamp(1.0 + F0 * (1.0 / max(envBRDF.x, 1e-4) - 1.0), vec3(1.0), vec3(2.0));
+			vec3 maxSun = mix(ubo.sunSpecularModel.rgb, ubo.sunDiffuseModel.rgb,
+				step(dot(ubo.sunSpecularModel.rgb, LUMA), dot(ubo.sunDiffuseModel.rgb, LUMA))) * sunScale;
+
+			float shadowTerm = mix(1.0, sunVis, ubo.sunAmbientMap.a);
+			vec3 F = FresnelSchlick(F0, F90, VdotH);
+			float Vis = VisibilityOcclusion(NdotL, NdotV, roughness4);
+			float D = MicrofacetDistribution(NdotH, roughness4);
+			vec3 kD = (vec3(1.0) - F) * (1.0 - metalness);
+
+			vec3 dirContrib = (maxSun * (kD * albedo) + (F * Vis * D) * maxSun * energyComp) * (NdotL * shadowTerm);
+
+			vec3 F_ibl = F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(1.0 - NdotV, 5.0);
+			vec3 kD_ibl = (vec3(1.0) - F_ibl) * (1.0 - metalness);
+			vec3 iblDiff = kD_ibl * indirectGI * albedo;
+
+			vec3 rawModel = iblDiff + dirContrib + unblurredSpecDyn;
+			finalHdr = CustomTM(max(rawModel, vec3(0.0))) * 1.48;
+		} else {
+			// Crisp full-res terrain: exact SMFFragProg per-pixel NdotL + RT soft shadows + 3-bounce GI + RecoilLights!
+			float roughness = clamp(albedoRough.a, 0.15, 0.95);
+			float shadowTerm = mix(1.0, sunVis, ubo.sunDiffuseMap.a);
+			vec3 directSun = ubo.sunDiffuseMap.rgb * (NdotL * shadowTerm * SMF_INTENSITY_MULT * sunScale);
+			vec3 lit = albedo * (directSun + indirectGI) + unblurredSpecDyn;
+
+			// Crisp unblurred sun specular on rock/metal ground
+			float specStr = clamp(1.0 - roughness, 0.0, 0.85);
+			if (specStr > 0.05) {
+				float specExp = mix(4.0, 48.0, specStr);
+				lit += ubo.sunSpecularMap.rgb * pow(max(NdotH, 0.001), specExp) * (specStr * 0.65 * shadowTerm * sunScale);
+			}
+			// Generous hue-preserving HDR roll-off lets vivid RecoilLights glow cleanly on sunlit terrain
+			float knee = isRlHigh ? 1.45 : (isRl ? 1.25 : 0.92);
+			float litPeak = max(lit.r, max(lit.g, lit.b));
+			if (litPeak > knee) {
+				float excess = litPeak - knee;
+				float targetPeak = knee + excess / (1.0 + excess * 1.6);
+				lit *= (targetPeak / litPeak);
+			}
+			finalHdr = lit;
+		}
+	} else {
+		// RTX GI adds physically-based bounce lighting + dynamic light bounce into the direct/shadowed HDR!
+		finalHdr = hdrIn.rgb + albedo * denoised.rgb * 0.65;
+	}
+
+	// Distance fog applied cleanly after path tracing
+	if (ubo.fogColor.a > 0.5) {
+		vec3 wp = ReconstructWorldPos(uv, depthCenter, ubo.invViewProj);
+		float dist = length(ubo.cameraPos.xyz - wp);
+		float fogFactor = clamp((ubo.fogParams.y - dist) * ubo.fogParams.z, 0.0, 1.0);
+		finalHdr = mix(ubo.fogColor.rgb, finalHdr, fogFactor);
+	}
+
+	imageStore(uOutHdr, px, vec4(max(finalHdr, vec3(0.0)), 1.0));
+}

@@ -26,6 +26,9 @@
 #include "System/Exceptions.h"
 #include "System/FastMath.h"
 #include "System/Log/ILog.h"
+#ifndef HEADLESS
+#include "Rendering/Vulkan/VkRenderer.h"
+#endif
 #include "System/TimeProfiler.h"
 #include "System/FileSystem/FileHandler.h"
 #include "System/FileSystem/FileSystem.h"
@@ -434,6 +437,15 @@ void CSMFGroundTextures::DrawUpdate()
 }
 
 
+bool CSMFGroundTextures::HasSquareLuaTexture(int texSquareX, int texSquareY) const {
+	if (smfMap == nullptr || texSquareX < 0 || texSquareX >= smfMap->numBigTexX)
+		return false;
+	if (texSquareY < 0 || texSquareY >= smfMap->numBigTexY)
+		return false;
+	const size_t idx = static_cast<size_t>(texSquareY) * static_cast<size_t>(smfMap->numBigTexX) + static_cast<size_t>(texSquareX);
+	return (idx < squares.size()) && squares[idx].HasLuaTexture();
+}
+
 bool CSMFGroundTextures::SetSquareLuaTexture(int texSquareX, int texSquareY, int texID) {
 	RECOIL_DETAILED_TRACY_ZONE;
 	if (texSquareX < 0 || texSquareX >= smfMap->numBigTexX) { return false; }
@@ -454,6 +466,11 @@ bool CSMFGroundTextures::SetSquareLuaTexture(int texSquareX, int texSquareY, int
 		else
 			LoadSquareTexturePersistent(texSquareX, texSquareY);
 	}
+
+#ifndef HEADLESS
+	if (vkRenderer.IsActive())
+		vkRenderer.NotifyMapSquareTextureChanged(texSquareX, texSquareY, static_cast<unsigned int>(texID));
+#endif
 
 	return square->HasLuaTexture();
 }
@@ -643,4 +660,14 @@ void CSMFGroundTextures::BindSquareTexture(int texSquareX, int texSquareY)
 	if (game->GetDrawMode() == CGame::gameNormalDraw) {
 		square->SetDrawFrame(globalRendering->drawFrame);
 	}
+}
+
+unsigned int CSMFGroundTextures::GetSquareTextureID(int texSquareX, int texSquareY) const
+{
+	if (texSquareX < 0 || texSquareY < 0 || texSquareX >= smfMap->numBigTexX || texSquareY >= smfMap->numBigTexY)
+		return 0;
+	const size_t idx = static_cast<size_t>(texSquareY) * static_cast<size_t>(smfMap->numBigTexX) + static_cast<size_t>(texSquareX);
+	if (idx >= squares.size())
+		return 0;
+	return squares[idx].GetTextureID();
 }

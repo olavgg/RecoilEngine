@@ -37,6 +37,7 @@
  * @field modelVertexColor boolean Whether glTF `COLOR_0` is loaded into the models VBO (`color`, attribute 15; opaque white when absent)
  * @field liveConfigChanges integer Version of the set of springsettings that apply without a restart, bumped when more are added (1: those listed in the 2026.09 changelog)
  * @field selfDTimeInSeconds boolean Whether `Spring.GetUnitSelfDTime` returns seconds (half seconds if false)
+ * @field vulkanRenderer boolean (unsynced only) Whether this graphical build includes the native Vulkan 1.4 renderer
  */
 
 /***
@@ -99,6 +100,10 @@ bool LuaConstEngine::PushEntries(lua_State* L)
 		LuaPushNamedBool(L, "modelVertexColor", true);
 		LuaPushNamedNumber(L, "liveConfigChanges", 1);
 		LuaPushNamedBool(L, "selfDTimeInSeconds", true);
+#ifndef HEADLESS
+		if (!CLuaHandle::GetHandleSynced(L))
+			LuaPushNamedBool(L, "vulkanRenderer", true);
+#endif
 	lua_rawset(L, -3);
 
 	lua_pushliteral(L, "textColorCodes");

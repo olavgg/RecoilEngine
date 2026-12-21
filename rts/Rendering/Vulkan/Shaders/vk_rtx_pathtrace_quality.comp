@@ -1,0 +1,1075 @@
+#version 460
+/* This file is part of the Spring engine (GPL v2 or later), see LICENSE.html */
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+/*-------------------------------------------------------------------------
+ *
+ * vk_rtx_pathtrace_quality.comp
+ *	  High-quality hardware ray-traced path-tracing compute shader (mode 2).
+ *
+ * Compared to the fast shader (vk_rtx_pathtrace.comp), this pass evaluates
+ * textured hit surfaces on secondary bounces, traces multi-bounce VNDF GGX
+ * specular reflections, performs ray-traced water reflections and Snell
+ * refractions (TraceWaterQuality), and uses tile-local multi-reservoir RIS
+ * sampling across up to 2,048 dynamic RecoilLights with shadowed volumetric
+ * atmosphere shafts.
+ *
+ * Diffuse GI, specular reflections, and unblurred direct emissive/light
+ * contributions are written to separate buffers so SVGF (or DLSS Ray
+ * Reconstruction) can denoise diffuse and specular signals independently
+ * without blurring sharp emissive vents or direct shadows.
+ *
+ *-------------------------------------------------------------------------
+ */
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uBindlessTex[];
+layout(set = 1, binding = 0) uniform FrameUBOBinding { FrameUBOData ubo; };
+layout(set = 1, binding = 1) uniform accelerationStructureEXT uTlas;
+layout(std430, set = 1, binding = 2) readonly buffer RTMetaBuf { RTInstanceMeta rtMeta[]; };
+layout(set = 1, binding = 3) uniform sampler2D uGDepth;
+layout(set = 1, binding = 4) uniform sampler2D uGAlbedo;
+layout(set = 1, binding = 5) uniform sampler2D uGNormal;
+layout(set = 1, binding = 6) uniform sampler2D uGMotion;
+layout(set = 1, binding = 7) uniform sampler2D uRtxHistory;      // prev diffuse GI (.rgb) + sunVis (.a)
+layout(set = 1, binding = 8) uniform sampler2D uHdrIn;           // raster direct HDR
+layout(set = 1, binding = 9,  rgba16f) writeonly uniform image2D uRtxOut;        // curr diffuse GI + sunVis
+layout(set = 1, binding = 10, rgba16f) writeonly uniform image2D uHdrOut;        // unblurred direct dynLights + emissive (or water RT)
+layout(std430, set = 1, binding = 11) readonly buffer DynLightBuf { DynamicLight dynLights[]; };
+layout(std430, set = 1, binding = 12) readonly buffer RTVertAttrBuf { RTVertAttr rtVertAttrs[]; };
+layout(set = 1, binding = 13) uniform sampler2D uRtxSpecHist;    // prev GGX specular (.rgb) + hitDist (.a)
+layout(set = 1, binding = 14) uniform sampler2D uRtxMomentsHist; // prev moments (m1Diff, m2Diff, m1Spec, histLen)
+layout(set = 1, binding = 15) uniform sampler2D uPrevNormalDepth;// prev world N (.xyz) + depth (.w)
+layout(set = 1, binding = 16, rgba16f) writeonly uniform image2D uRtxSpecOut;    // curr GGX specular (.rgb) + hitDist (.a)
+layout(set = 1, binding = 17, rgba16f) writeonly uniform image2D uRtxMomentsOut; // curr SVGF moments
+layout(std430, set = 1, binding = 18) readonly buffer RecoilLightTileBuf { RecoilLightTile rlTiles[]; };
+
+const float PI = 3.14159265359;
+const float SMF_INTENSITY_MULT = 210.0 / 255.0;
+const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+struct HitSurface {
+	vec3 pos;
+	vec3 normal;
+	vec3 albedo;
+	vec3 emissive;
+	float roughness;
+	float metallic;
+	bool isTerrain;
+};
+
+vec3 SampleEnvSky(vec3 dir, vec3 L, float roughnessLod) {
+	uint envSlot = uint(ubo.infoTexParams.w + 0.5);
+	vec3 col;
+	if (envSlot >= 4u) {
+		col = textureLod(uBindlessTex[nonuniformEXT(envSlot)], DirToEquirectUV(dir), roughnessLod).rgb;
+		col *= 1.0 + 0.4 * smoothstep(0.55, 1.0, dot(LUMA, col));
+		// Dim baked daytime cubemap reflections during night mode while keeping daytime skies at 1.0
+		col *= clamp(max(dot(ubo.skyColor.rgb, LUMA), dot(ubo.sunAmbientMap.rgb, LUMA)) * 2.6, 0.08, 1.0);
+	} else {
+		float elev = clamp(normalize(dir).y, 0.0, 1.0);
+		col = mix(ubo.sunAmbientMap.rgb * 0.72, ubo.skyColor.rgb * 0.48, elev);
+	}
+	return max(col, vec3(0.0));
+}
+
+vec3 ComputeTerrainNormalAt(vec2 mapUV) {
+	uint heightSlot = ubo.featureFlags.z;
+	vec2 hmSize = vec2(textureSize(uBindlessTex[nonuniformEXT(heightSlot)], 0));
+	vec2 hUV = (clamp(mapUV, vec2(0.0), vec2(1.0)) * (hmSize - 1.0) + 0.5) / hmSize;
+	vec2 eps = 1.0 / max(hmSize, vec2(2.0));
+	float hL = textureLod(uBindlessTex[nonuniformEXT(heightSlot)], hUV - vec2(eps.x, 0.0), 0.0).r;
+	float hR = textureLod(uBindlessTex[nonuniformEXT(heightSlot)], hUV + vec2(eps.x, 0.0), 0.0).r;
+	float hD = textureLod(uBindlessTex[nonuniformEXT(heightSlot)], hUV - vec2(0.0, eps.y), 0.0).r;
+	float hU = textureLod(uBindlessTex[nonuniformEXT(heightSlot)], hUV + vec2(0.0, eps.y), 0.0).r;
+	float dx = ubo.mapSize.x * eps.x * 2.0;
+	float dz = ubo.mapSize.y * eps.y * 2.0;
+	return normalize(vec3((hL - hR) / max(dx, 1.0), 1.0, (hD - hU) / max(dz, 1.0)));
+}
+
+// Fetch exact triangle normal, UVs, and real bindless diffuse/team-color/emissive/roughness/metallic textures!
+HitSurface EvaluateHitSurface(rayQueryEXT rq, vec3 rayOrigin, vec3 rayDir, float hitT, float mipLevel) {
+	HitSurface hs;
+	hs.pos = rayOrigin + rayDir * hitT;
+	uint customIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+	RTInstanceMeta meta = rtMeta[customIdx];
+	hs.isTerrain = (meta.matParams.z > 0.5);
+
+	if (hs.isTerrain) {
+		vec2 mapUV = clamp(hs.pos.xz / max(ubo.mapSize.xy, vec2(1.0)), vec2(0.001), vec2(0.999));
+		hs.normal = ComputeTerrainNormalAt(mapUV);
+		if (dot(hs.normal, rayDir) > 0.0)
+			hs.normal = -hs.normal;
+
+		// Sample real map diffuse (minimapTex + detail modulation) and optional light emission / specular map
+		uint miniSlot = ubo.featureFlags.w;
+		vec3 col = (miniSlot >= 4u)
+			? textureLod(uBindlessTex[nonuniformEXT(miniSlot)], mapUV, max(mipLevel * 0.5, 0.0)).rgb
+			: meta.albedo.rgb;
+		if (ubo.mapTexSlots0.y >= 4u) {
+			vec3 det = textureLod(uBindlessTex[nonuniformEXT(ubo.mapTexSlots0.y)], hs.pos.xz * 0.02, mipLevel).rgb;
+			col = clamp(col + (det * 2.0 - 1.0) * 0.14, vec3(0.02), vec3(1.0));
+		}
+		hs.albedo = clamp(col, vec3(0.04), vec3(0.98));
+		hs.emissive = vec3(0.0);
+		if ((ubo.featureFlags.x & VK_FLAG_HAS_LIGHT_EMISSION) != 0u && ubo.mapTexSlots3.z >= 4u) {
+			vec4 em = textureLod(uBindlessTex[nonuniformEXT(ubo.mapTexSlots3.z)], mapUV, 1.0);
+			hs.emissive = em.rgb * em.a * 2.0;
+		}
+		hs.roughness = 0.85;
+		if ((ubo.featureFlags.x & VK_FLAG_HAS_SPECULAR_MAP) != 0u && ubo.mapTexSlots0.w >= 4u) {
+			vec4 sp = textureLod(uBindlessTex[nonuniformEXT(ubo.mapTexSlots0.w)], mapUV, 1.0);
+			hs.roughness = clamp(1.0 - max(sp.r, max(sp.g, sp.b)) * 0.75, 0.20, 0.95);
+		}
+		hs.metallic = 0.0;
+		return hs;
+	}
+
+	// Model / animated piece hit: exact triangle barycentric interpolation + real bindless tex1/tex2 lookup!
+	uint primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+	vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+	float b0 = 1.0 - bary.x - bary.y;
+	float b1 = bary.x;
+	float b2 = bary.y;
+
+	uint vBase = meta.texInfo.z + primIdx * 3u;
+	RTVertAttr a0 = rtVertAttrs[vBase + 0u];
+	RTVertAttr a1 = rtVertAttrs[vBase + 1u];
+	RTVertAttr a2 = rtVertAttrs[vBase + 2u];
+
+	vec3 locN = a0.nrmU.xyz * b0 + a1.nrmU.xyz * b1 + a2.nrmU.xyz * b2;
+	if (dot(locN, locN) < 1e-6) {
+		locN = cross(a1.posV.xyz - a0.posV.xyz, a2.posV.xyz - a0.posV.xyz);
+	}
+	mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+	vec3 worldN = mat3(o2w) * locN;
+	float nLen = length(worldN);
+	hs.normal = (nLen > 1e-5) ? (worldN / nLen) : normalize(-rayDir);
+	if (dot(hs.normal, rayDir) > 0.0)
+		hs.normal = -hs.normal;
+
+	vec2 hitUV = vec2(
+		a0.nrmU.w * b0 + a1.nrmU.w * b1 + a2.nrmU.w * b2,
+		a0.posV.w * b0 + a1.posV.w * b1 + a2.posV.w * b2
+	);
+
+	uint tex1Slot = meta.texInfo.x;
+	uint tex2Slot = meta.texInfo.y;
+	vec3 teamCol = meta.albedo.rgb;
+	if (tex1Slot >= 4u) {
+		vec4 t1 = textureLod(uBindlessTex[nonuniformEXT(tex1Slot)], hitUV, mipLevel);
+		hs.albedo = clamp(mix(t1.rgb, teamCol, t1.a), vec3(0.03), vec3(0.98));
+	} else {
+		hs.albedo = clamp(teamCol, vec3(0.05), vec3(0.95));
+	}
+
+	if (tex2Slot >= 4u) {
+		vec4 t2 = textureLod(uBindlessTex[nonuniformEXT(tex2Slot)], hitUV, mipLevel);
+		float emit = clamp(t2.r, 0.0, 1.0);
+		hs.emissive = hs.albedo * (emit * 2.4);
+		hs.metallic = clamp(t2.g, 0.0, 1.0);
+		hs.roughness = clamp(t2.b, 0.06, 0.96);
+	} else {
+		hs.emissive = hs.albedo * (meta.albedo.a * 1.8);
+		hs.metallic = clamp(meta.matParams.y, 0.0, 1.0);
+		hs.roughness = clamp(meta.matParams.x, 0.08, 0.96);
+	}
+	return hs;
+}
+
+float TraceSunShadowStratified(vec3 origin, vec3 L, float tMin, vec2 strata, vec2 strataGrid, float sunRadius, inout uint seed) {
+	vec3 t, b;
+	BuildONB(L, t, b);
+	float u1 = (strata.x + Rand01(seed)) / strataGrid.x;
+	float u2 = (strata.y + Rand01(seed)) / strataGrid.y;
+	float r = sqrt(u1) * sunRadius;
+	float phi = 6.2831853 * u2;
+	vec3 dir = normalize(L + t * (r * cos(phi)) + b * (r * sin(phi)));
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(
+		rq, uTlas,
+		gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+		0xFF, origin, tMin, dir, 15000.0
+	);
+	while (rayQueryProceedEXT(rq)) {}
+	return (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
+}
+
+float TraceSunShadowQuick(vec3 origin, vec3 L, float tMin, inout uint seed) {
+	vec3 t, b;
+	BuildONB(L, t, b);
+	float r = sqrt(Rand01(seed)) * 0.022;
+	float phi = 6.2831853 * Rand01(seed);
+	vec3 dir = normalize(L + t * (r * cos(phi)) + b * (r * sin(phi)));
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(
+		rq, uTlas,
+		gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+		0xFF, origin, tMin, dir, 15000.0
+	);
+	while (rayQueryProceedEXT(rq)) {}
+	return (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
+}
+
+// Soft-shadowed spherical area-light visibility ray (casts contact-hardening penumbras from unit cores, factories, beams & explosions!)
+float TraceAreaLightVisibility(vec3 origin, vec3 lightPos, float dist, float areaRadius, inout uint seed) {
+	if (dist <= 4.5)
+		return 1.0;
+	vec3 toL = (lightPos - origin) / dist;
+	float emitterR = clamp(areaRadius, 1.5, 14.0);
+	vec3 t, b;
+	BuildONB(toL, t, b);
+	float r = sqrt(Rand01(seed)) * emitterR;
+	float phi = 6.2831853 * Rand01(seed);
+	vec3 samplePos = lightPos + t * (r * cos(phi)) + b * (r * sin(phi));
+	vec3 sVec = samplePos - origin;
+	float sDist = length(sVec);
+	if (sDist <= 4.5)
+		return 1.0;
+	vec3 dir = sVec / sDist;
+	// Stop safely outside the emitter housing so building cores & headlights illuminate outward without self-occluding
+	float tMax = max(sDist - max(emitterR * 0.85, 3.5), 1.0);
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(
+		rq, uTlas,
+		gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+		0xFF, origin, 1.0, dir, tMax
+	);
+	while (rayQueryProceedEXT(rq)) {}
+	return (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
+}
+
+// Hardware ray-traced volumetric spotlight cone (4 jittered TLAS visibility samples carve unit/building shadow shafts).
+vec3 EvalSpotConeVolumetricRT(DynamicLight dl, vec3 camPos, vec3 rayDir, float maxDist, inout uint seed) {
+	float cosOuter = dl.dirSpot.w;
+	float volStr = dl.params.z;
+	if (cosOuter <= 1e-4 || volStr <= 0.01 || maxDist <= 1.0)
+		return vec3(0.0);
+
+	vec3 tip = dl.posRadius.xyz;
+	vec3 dir = dl.dirSpot.xyz;
+	float coneH = dl.posRadius.w;
+	if (coneH <= 1.0)
+		return vec3(0.0);
+
+	float cos2 = cosOuter * cosOuter;
+	float tanOuter = sqrt(max(1.0 - cos2, 0.0)) / max(cosOuter, 0.2);
+	float bottomR = coneH * tanOuter;
+
+	vec3 sCenter = tip + dir * (coneH * 0.5);
+	float sRad2 = coneH * coneH * 0.25 + bottomR * bottomR;
+	float sRad = sqrt(sRad2);
+	vec3 toC = sCenter - camPos;
+	float projC = dot(toC, rayDir);
+	if (projC < -sRad || projC > maxDist + sRad)
+		return vec3(0.0);
+	vec3 perp = toC - rayDir * clamp(projC, 0.0, maxDist);
+	if (dot(perp, perp) > sRad2)
+		return vec3(0.0);
+
+	vec3 co = camPos - tip;
+	float dv = dot(rayDir, dir);
+	float cov = dot(co, dir);
+	float a = dv * dv - cos2;
+	float b = dv * cov - dot(rayDir, co) * cos2;
+	float c = cov * cov - dot(co, co) * cos2;
+
+	float tMin = maxDist;
+	float tMax = 0.0;
+	bool hitAny = false;
+
+	float disc = b * b - a * c;
+	if (abs(a) > 1e-6 && disc >= 0.0) {
+		float sq = sqrt(disc);
+		float invA = 1.0 / a;
+		float roots[2] = float[2]((-b - sq) * invA, (-b + sq) * invA);
+		for (int i = 0; i < 2; ++i) {
+			float t = roots[i];
+			if (t < 0.0) continue;
+			float h = cov + dv * t;
+			if (h >= 0.0 && h <= coneH) {
+				tMin = min(tMin, t);
+				tMax = max(tMax, t);
+				hitAny = true;
+			}
+		}
+	}
+
+	if (abs(dv) > 1e-5) {
+		float tCap = (coneH - cov) / dv;
+		if (tCap >= 0.0) {
+			vec3 pCap = camPos + rayDir * tCap - (tip + dir * coneH);
+			if (dot(pCap, pCap) <= bottomR * bottomR) {
+				tMin = min(tMin, tCap);
+				tMax = max(tMax, tCap);
+				hitAny = true;
+			}
+		}
+	}
+
+	float hCam = dot(co, dir);
+	if (hCam >= 0.0 && hCam <= coneH && dot(co, co) > 1e-4 && dot(normalize(co), dir) >= cosOuter) {
+		tMin = 0.0;
+		hitAny = true;
+	}
+
+	if (!hitAny)
+		return vec3(0.0);
+
+	float t0 = clamp(tMin, 0.0, maxDist);
+	float t1 = clamp(tMax, 0.0, maxDist);
+	float segLen = t1 - t0;
+	if (segLen <= 0.5)
+		return vec3(0.0);
+
+	float cosInner = max(dl.params.y, cosOuter + 0.04);
+	float phase = 0.65 + 0.35 * pow(max(dot(-rayDir, dir), 0.0), 2.0);
+	float acc = 0.0;
+	float dt = segLen * 0.25;
+	for (int s = 0; s < 4; ++s) {
+		float t = t0 + (float(s) + Rand01(seed)) * dt;
+		vec3 sp = camPos + rayDir * t;
+		vec3 fromTip = sp - tip;
+		float h = dot(fromTip, dir);
+		if (h <= 0.0 || h >= coneH)
+			continue;
+		float dist = length(fromTip);
+		float cosAng = h / max(dist, 1e-4);
+		float radial = smoothstep(cosOuter, cosInner, cosAng);
+		if (radial <= 1e-4)
+			continue;
+		if (dist > 5.5) {
+			vec3 toTip = -fromTip / dist;
+			rayQueryEXT srq;
+			rayQueryInitializeEXT(
+				srq, uTlas,
+				gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+				0xFF, sp, 0.5, toTip, max(dist - 5.0, 1.0)
+			);
+			while (rayQueryProceedEXT(srq)) {}
+			if (rayQueryGetIntersectionTypeEXT(srq, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+				continue;
+		}
+		float u = h / coneH;
+		float nearFade = smoothstep(4.0, 20.0, dist);
+		float axial = nearFade * (1.0 - u) * (1.0 - u) / (1.0 + u * u * 3.0);
+		acc += radial * axial * dt;
+	}
+
+	float beamScale = volStr * mix(0.28, 1.0, smoothstep(0.45, 0.82, cosOuter));
+	float intensity = (acc / max(coneH, 1.0)) * dl.colorIntensity.a * phase * beamScale * 0.85;
+	float capped = (intensity / (1.0 + intensity * 1.15)) * 0.72;
+	return dl.colorIntensity.rgb * capped;
+}
+
+float MicrofacetDistribution(float NdotH, float roughness4) {
+	float f = (NdotH * roughness4 - NdotH) * NdotH + 1.0;
+	return roughness4 / max(PI * f * f, 1e-5);
+}
+
+float VisibilityOcclusion(float NdotL, float NdotV, float roughness4) {
+	float GGXV = NdotL * sqrt(NdotV * NdotV * (1.0 - roughness4) + roughness4);
+	float GGXL = NdotV * sqrt(NdotL * NdotL * (1.0 - roughness4) + roughness4);
+	float GGX = GGXV + GGXL;
+	return (GGX > 1e-5) ? (0.5 / GGX) : 0.0;
+}
+
+vec3 FresnelSchlick(vec3 F0, vec3 F90, float cosTheta) {
+	float f = clamp(1.0 - cosTheta, 0.0, 1.0);
+	float f2 = f * f;
+	return F0 + (F90 - F0) * (f2 * f2 * f);
+}
+
+vec2 EnvBRDFApprox(float NdotV, float roughness) {
+	const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+	const vec4 c1 = vec4( 1.0,  0.0425,  1.04, -0.04);
+	vec4 r = roughness * c0 + c1;
+	float a004 = min(r.x * r.x, exp2(-9.28 * NdotV)) * r.x + r.y;
+	return clamp(vec2(-1.04, 1.04) * a004 + r.zw, vec2(0.0), vec2(1.0));
+}
+
+// Heitz 2018 Visible Normal Distribution Function (VNDF) GGX Importance Sampling (far lower variance than standard GGX!)
+vec3 SampleGGXVNDF(vec3 Vworld, vec3 N, float roughness, inout uint seed) {
+	float alpha = clamp(roughness * roughness, 0.004, 0.96);
+	vec3 T, B;
+	BuildONB(N, T, B);
+	vec3 Ve = vec3(dot(Vworld, T), dot(Vworld, B), max(dot(Vworld, N), 1e-4));
+
+	vec3 Vh = normalize(vec3(alpha * Ve.x, alpha * Ve.y, Ve.z));
+	float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
+	vec3 T1 = (lensq > 1e-7) ? (vec3(-Vh.y, Vh.x, 0.0) * inversesqrt(lensq)) : vec3(1.0, 0.0, 0.0);
+	vec3 T2 = cross(Vh, T1);
+
+	float u1 = Rand01(seed);
+	float u2 = Rand01(seed);
+	float r = sqrt(u1);
+	float phi = 6.2831853 * u2;
+	float t1 = r * cos(phi);
+	float t2 = r * sin(phi);
+	float s = 0.5 * (1.0 + Vh.z);
+	t2 = (1.0 - s) * sqrt(max(0.0, 1.0 - t1 * t1)) + s * t2;
+
+	vec3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2)) * Vh;
+	vec3 Ne = normalize(vec3(alpha * Nh.x, alpha * Nh.y, max(0.0, Nh.z)));
+	vec3 Hworld = normalize(T * Ne.x + B * Ne.y + N * Ne.z);
+	vec3 Lworld = reflect(-Vworld, Hworld);
+	if (dot(Lworld, N) <= 0.01)
+		Lworld = normalize(reflect(-Vworld, N) + N * 0.15);
+	return Lworld;
+}
+
+// Evaluate direct light (sun + RecoilLights RIS bounce light) at a secondary bounce / reflection hit point!
+vec3 ShadeHitPointDirect(HitSurface hs, vec3 viewDir, vec3 L, uint numDynLights, uint tileIdx, bool isRlHigh, inout uint seed) {
+	vec3 orig = hs.pos + hs.normal * 1.4;
+	float NdotL = max(dot(hs.normal, L), 0.0);
+	vec3 rad = hs.emissive;
+
+	if (NdotL > 0.002) {
+		float vis = TraceSunShadowQuick(orig + L * 0.35, L, 0.40, seed);
+		if (vis > 0.0) {
+			vec3 sunCol = hs.isTerrain ? (ubo.sunDiffuseMap.rgb * SMF_INTENSITY_MULT) : (ubo.sunDiffuseModel.rgb * 1.20);
+			vec3 kD = vec3(1.0 - hs.metallic * 0.85);
+			rad += hs.albedo * kD * sunCol * (NdotL * vis);
+
+			// Add crisp specular highlight on sunlit metallic hit surfaces (visible in mirrors & water!)
+			if (!hs.isTerrain && (hs.metallic > 0.15 || hs.roughness < 0.55)) {
+				vec3 H = normalize(L + viewDir);
+				float NdotV = clamp(dot(hs.normal, viewDir), 1e-4, 1.0);
+				float NdotH = clamp(dot(hs.normal, H), 0.0, 1.0);
+				float VdotH = clamp(dot(viewDir, H), 0.0, 1.0);
+				float r2 = hs.roughness * hs.roughness;
+				float r4 = r2 * r2;
+				vec3 F0 = mix(vec3(0.04), hs.albedo, hs.metallic);
+				vec3 F = FresnelSchlick(F0, vec3(1.0), VdotH);
+				float D = MicrofacetDistribution(NdotH, r4);
+				float Vis = VisibilityOcclusion(NdotL, NdotV, r4);
+				rad += min(F * D * Vis * sunCol * (NdotL * vis), vec3(4.0));
+			}
+		}
+	}
+
+	// RecoilLights Secondary-Bounce NEE: sample tile-local + global pool so colored explosions, beams & reactors bounce off nearby walls & armor!
+	if (numDynLights > 0u) {
+		uint tileCount = min(rlTiles[tileIdx].count, 64u);
+		bool useTile = (tileCount > 0u);
+		uint poolSize = useTile ? tileCount : numDynLights;
+		uint candCount = min(poolSize, 16u);
+		float bestTarget = 0.0;
+		float wSum = 0.0;
+		vec3 bestRad = vec3(0.0);
+		vec3 bestLPos = vec3(0.0);
+		float bestLDist = 0.0;
+		float bestEmitR = 4.0;
+
+		for (uint c = 0u; c < candCount; ++c) {
+			uint idxInPool = (poolSize <= candCount) ? c : (uint(Rand01(seed) * float(poolSize)) % poolSize);
+			uint li = useTile ? rlTiles[tileIdx].indices[idxInPool] : idxInPool;
+			DynamicLight dl = dynLights[li];
+			vec3 lPos, lDir, lRad;
+			float lDist, lEmitR;
+			if (!EvalRecoilLightGeom(dl, hs.pos, hs.normal, true, lPos, lDir, lDist, lEmitR, lRad))
+				continue;
+			float ndl = max(dot(hs.normal, lDir), 0.0);
+			lRad *= (ndl * max(dl.params.w, 0.8));
+			float targetPdf = dot(lRad, LUMA);
+			if (targetPdf <= 1e-5) continue;
+
+			float pSource = (poolSize <= candCount) ? 1.0 : (1.0 / float(poolSize));
+			float w = targetPdf / pSource;
+			wSum += w;
+			if (Rand01(seed) * wSum < w) {
+				bestTarget = targetPdf;
+				bestRad = lRad;
+				bestLPos = lPos;
+				bestLDist = lDist;
+				bestEmitR = lEmitR;
+			}
+		}
+
+		if (bestTarget > 1e-5 && wSum > 0.0) {
+			float W = min(wSum / (float(candCount) * bestTarget), 10.0);
+			float lVis = TraceAreaLightVisibility(orig, bestLPos, bestLDist, bestEmitR, seed);
+			float bGain = isRlHigh ? 1.05 : 0.80;
+			vec3 dynContrib = hs.albedo * bestRad * (W * lVis * bGain);
+			float pk = max(dynContrib.r, max(dynContrib.g, dynContrib.b));
+			float pkCap = isRlHigh ? 1.50 : 1.15;
+			if (pk > pkCap) dynContrib *= (pkCap / pk);
+			rad += dynContrib;
+		}
+	}
+
+	// Ambient sky fill approximation for deep cavities on final bounce
+	rad += hs.albedo * (hs.isTerrain ? ubo.sunAmbientMap.rgb * 0.24 : ubo.sunAmbientModel.rgb * 0.28);
+	return rad;
+}
+
+// RecoilLights Primary-Hit Many-Lights Evaluator (up to 2,048 active point/spot/capsule area lights via 16x16 GPU tile grid!):
+//  - Low local count (<=6..8 overlapping lights in tile): exact deterministic per-light soft-shadowed RT ray (ZERO sampling noise!)
+//  - High local count (up to 64 overlapping lights in tile): single-pass exact tile-local BRDF-weighted multi-reservoir RIS
+//    with fixed O(1) soft-shadowed RT ray budget (4..6 rays/px)!
+void EvalRecoilLightsPrimarySplit(
+	vec3 wp, vec3 hitPos, vec3 N, vec3 V, vec3 F0, vec3 F90,
+	float metallic, float roughness4, vec3 energyComp, float NdotV,
+	uint tileIdx, bool isModel, bool isRl, bool isRlHigh,
+	inout uint seed, out vec3 outDiffIrrad, out vec3 outSpecRad
+) {
+	outDiffIrrad = vec3(0.0);
+	outSpecRad   = vec3(0.0);
+
+	uint tileCount = min(rlTiles[tileIdx].count, 64u);
+	if (tileCount == 0u)
+		return;
+
+	float rlGain = isRlHigh ? 1.35 : (isRl ? 1.05 : 1.15);
+	uint exactLimit = isRlHigh ? 8u : 6u;
+
+	if (tileCount <= exactLimit) {
+		// Exact deterministic soft-shadowed area-light RT visibility for every light overlapping this 16x16 tile!
+		for (uint c = 0u; c < tileCount; ++c) {
+			uint li = rlTiles[tileIdx].indices[c];
+			DynamicLight dl = dynLights[li];
+			vec3 lPos, lDir, rad;
+			float lDist, lEmitR;
+			if (!EvalRecoilLightGeom(dl, wp, N, true, lPos, lDir, lDist, lEmitR, rad))
+				continue;
+
+			float ndl = dot(N, lDir);
+			float lVis = TraceAreaLightVisibility(hitPos, lPos, lDist, lEmitR, seed);
+			if (lVis <= 0.0) continue;
+
+			vec3 H = normalize(lDir + V);
+			float ndh = clamp(dot(N, H), 0.0, 1.0);
+			float vdh = clamp(dot(V, H), 0.0, 1.0);
+			vec3 F = FresnelSchlick(F0, F90, vdh);
+			float Vis = VisibilityOcclusion(ndl, NdotV, roughness4);
+			float D = MicrofacetDistribution(ndh, roughness4);
+			vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+			float scale = ndl * lVis * rlGain;
+			outDiffIrrad += kD * rad * scale;
+			outSpecRad   += min((F * Vis * D) * energyComp * rad * scale, vec3(6.0));
+		}
+	} else {
+		// Single-pass exact BRDF-weighted tile-local Multi-Reservoir RIS (evaluates ALL overlapping tile lights ONCE,
+		// then traces only 4..6 soft-shadowed area-light RT rays!)
+		const int MAX_RESV = 6;
+		int numResv = isRlHigh ? 6 : 4;
+		float invResv = 1.0 / float(numResv);
+
+		float rWSum[MAX_RESV];
+		float rBestTarget[MAX_RESV];
+		vec3  rBestDiff[MAX_RESV];
+		vec3  rBestSpec[MAX_RESV];
+		vec3  rBestPos[MAX_RESV];
+		float rBestDist[MAX_RESV];
+		float rBestEmitR[MAX_RESV];
+
+		for (int r = 0; r < numResv; ++r) {
+			rWSum[r] = 0.0;
+			rBestTarget[r] = 0.0;
+			rBestDiff[r] = vec3(0.0);
+			rBestSpec[r] = vec3(0.0);
+			rBestPos[r] = vec3(0.0);
+			rBestDist[r] = 0.0;
+			rBestEmitR[r] = 4.0;
+		}
+
+		for (uint c = 0u; c < tileCount; ++c) {
+			uint li = rlTiles[tileIdx].indices[c];
+			DynamicLight dl = dynLights[li];
+			vec3 lPos, lDir, rad;
+			float lDist, lEmitR;
+			if (!EvalRecoilLightGeom(dl, wp, N, true, lPos, lDir, lDist, lEmitR, rad))
+				continue;
+
+			float ndl = dot(N, lDir);
+			vec3 H = normalize(lDir + V);
+			float ndh = clamp(dot(N, H), 0.0, 1.0);
+			float vdh = clamp(dot(V, H), 0.0, 1.0);
+			vec3 F = FresnelSchlick(F0, F90, vdh);
+			float Vis = VisibilityOcclusion(ndl, NdotV, roughness4);
+			float D = MicrofacetDistribution(ndh, roughness4);
+			vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+			vec3 dContrib = kD * rad * (ndl * rlGain);
+			vec3 sContrib = min((F * Vis * D) * energyComp * rad * (ndl * rlGain), vec3(6.0));
+			float targetPdf = dot(dContrib + sContrib * 0.70, LUMA);
+			if (targetPdf <= 1e-5) continue;
+
+			// Feed exact target PDF into each independent reservoir (pSource = 1.0 since all tile lights are visited!)
+			for (int r = 0; r < numResv; ++r) {
+				rWSum[r] += targetPdf;
+				if (Rand01(seed) * rWSum[r] < targetPdf) {
+					rBestTarget[r] = targetPdf;
+					rBestDiff[r] = dContrib;
+					rBestSpec[r] = sContrib;
+					rBestPos[r] = lPos;
+					rBestDist[r] = lDist;
+					rBestEmitR[r] = lEmitR;
+				}
+			}
+		}
+
+		for (int r = 0; r < numResv; ++r) {
+			if (rBestTarget[r] > 1e-5 && rWSum[r] > 0.0) {
+				float W = min(rWSum[r] / rBestTarget[r], 12.0);
+				float lVis = TraceAreaLightVisibility(hitPos, rBestPos[r], rBestDist[r], rBestEmitR[r], seed);
+				float mult = W * lVis * invResv;
+				outDiffIrrad += rBestDiff[r] * mult;
+				outSpecRad   += rBestSpec[r] * mult;
+			}
+		}
+	}
+
+	// Generous hue-preserving HDR rolloff keeps electric blue reactors, orange fires & crimson lasers bold & saturated
+	float diffPeak = max(outDiffIrrad.r, max(outDiffIrrad.g, outDiffIrrad.b));
+	float diffCap  = isRlHigh ? 4.20 : 3.40;
+	if (diffPeak > 1e-4)
+		outDiffIrrad *= (diffCap / (diffCap + diffPeak));
+
+	float specPeak = max(outSpecRad.r, max(outSpecRad.g, outSpecRad.b));
+	float specCap  = isRlHigh ? 3.80 : 3.00;
+	if (specPeak > 1e-4)
+		outSpecRad *= (specCap / (specCap + specPeak));
+}
+
+// RecoilLights Shadowed Volumetric Atmosphere: real RT-shadowed light halos & volumetric shafts from tile-local RecoilLights + sun god-rays!
+vec3 TraceVolumetricAtmosphere(vec3 camPos, vec3 wp, vec3 L, uint tileIdx, bool isRl, bool isRlHigh, inout uint seed) {
+	vec3 rayVec = wp - camPos;
+	float totalDist = length(rayVec);
+	float marchDist = min(totalDist, 1650.0);
+	if (marchDist < 35.0)
+		return vec3(0.0);
+	vec3 rayDir = rayVec / totalDist;
+
+	int steps = isRlHigh ? 6 : 4;
+	float stepLen = marchDist / float(steps);
+	// Henyey-Greenstein forward scattering phase (g = 0.55)
+	float cosTheta = dot(rayDir, L);
+	float g = 0.55;
+	float sunPhase = (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * cosTheta, 0.05), 1.5));
+
+	uint volCount = min(rlTiles[tileIdx].volCount, 12u);
+	vec3 sunScatter = vec3(0.0);
+	vec3 localScatter = vec3(0.0);
+
+	for (int i = 0; i < steps; ++i) {
+		float t = (float(i) + Rand01(seed)) * stepLen;
+		vec3 sp = camPos + rayDir * t;
+		// Height-attenuated ground mist density (strongest near valley floor, factories & combat zones)
+		float hFactor = exp(-max(sp.y - 25.0, 0.0) * 0.0032);
+		float sVis = TraceSunShadowQuick(sp, L, 2.0, seed);
+		sunScatter += ubo.sunColor.rgb * (sVis * sunPhase * hFactor);
+
+		// Shadow-casting RecoilLights volumetric halo & light shafts around reactors, explosions, spotlights & beams!
+		if (volCount > 0u) {
+			uint pick = (volCount <= uint(steps)) ? (uint(i) % volCount) : (uint(Rand01(seed) * float(volCount)) % volCount);
+			uint li = rlTiles[tileIdx].volIndices[pick];
+			DynamicLight dl = dynLights[li];
+			vec3 lPos, lDir, lRad;
+			float lDist, lEmitR;
+			if (EvalRecoilLightGeom(dl, sp, vec3(0.0, 1.0, 0.0), false, lPos, lDir, lDist, lEmitR, lRad)) {
+				float vVis = TraceAreaLightVisibility(sp, lPos, lDist, lEmitR, seed);
+				if (vVis > 0.0) {
+					float phaseL = 0.55 + 0.45 * clamp(dot(-rayDir, lDir) * 0.5 + 0.5, 0.0, 1.0);
+					float lWeight = float(volCount) / float(min(volCount, uint(steps)));
+					localScatter += lRad * (dl.params.z * vVis * phaseL * min(lWeight, 4.0) * (0.55 + 0.45 * hFactor));
+				}
+			}
+		}
+	}
+
+	float distNorm = (marchDist / 1400.0) / float(steps);
+	float localGain = isRlHigh ? 0.078 : (isRl ? 0.052 : 0.028);
+	vec3 vol = sunScatter * (distNorm * 0.065) + localScatter * (distNorm * localGain);
+	float vPeak = max(vol.r, max(vol.g, vol.b));
+	float vCap = isRlHigh ? 0.22 : (isRl ? 0.15 : 0.10);
+	if (vPeak > 1e-4)
+		vol *= (vCap / (vCap + vPeak));
+	return vol;
+}
+
+// Real Ray-Traced Water Reflections (3-SPP) + Snell Underwater Refractions + Tile-Local RecoilLights Colored Glints on Waves!
+vec3 TraceWaterQuality(vec3 wp, vec3 N, vec3 V, vec3 L, vec3 rasterWater, vec3 shoreFoam, float normWaterDepth, uint numDynLights, uint tileIdx, bool isRlHigh, inout uint seed, out float outReflHitDist) {
+	float NdotV = clamp(dot(N, V), 0.02, 1.0);
+	float fMin = clamp(ubo.waterMinColor.a, 0.04, 0.45);
+	float fMax = clamp(ubo.waterAbsorbColor.a, 0.55, 1.0);
+	float fPow = clamp(ubo.waterSurfaceColor.a, 1.5, 6.0);
+	float shallowScale = clamp(normWaterDepth * 8.0, 0.0, 1.0);
+	float fresnel = clamp((fMin + fMax * pow(1.0 - NdotV, fPow)) * 0.48, 0.0, 0.24) * shallowScale;
+
+	float losMul = 1.0;
+	if ((ubo.featureFlags.x & VK_FLAG_HAS_LOS_TEX) != 0u && ubo.mapTexSlots1.z >= 4u) {
+		vec2 losUV = clamp(wp.xz, vec2(0.0), ubo.mapSize.xy) * ubo.infoTexParams.xy;
+		float losVal = textureLod(uBindlessTex[nonuniformEXT(ubo.mapTexSlots1.z)], losUV, 0.0).r;
+		losMul = mix(0.42, 1.0, clamp(losVal * 1.5, 0.0, 1.0));
+	}
+
+	// 1. 3-SPP Hardware RT Water Reflections (reflects real textured units, towers, glowing reactors, cliffs, explosions & sky!)
+	vec3 reflAcc = vec3(0.0);
+	float reflDistAcc = 0.0;
+	vec3 reflOrig = wp + vec3(0.0, 0.6, 0.0);
+	for (int s = 0; s < 3; ++s) {
+		vec3 rDir = SampleGGXVNDF(V, N, 0.065, seed);
+		if (rDir.y < 0.01) rDir = normalize(vec3(rDir.x, abs(rDir.y) + 0.02, rDir.z));
+		rayQueryEXT rrq;
+		rayQueryInitializeEXT(rrq, uTlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, 0xFF, reflOrig, 0.5, rDir, 8000.0);
+		while (rayQueryProceedEXT(rrq)) {}
+		if (rayQueryGetIntersectionTypeEXT(rrq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+			reflAcc += SampleEnvSky(rDir, L, 1.5) * 0.62;
+			reflDistAcc += 65504.0;
+		} else {
+			float hitT = rayQueryGetIntersectionTEXT(rrq, true);
+			reflDistAcc += hitT;
+			HitSurface hs = EvaluateHitSurface(rrq, reflOrig, rDir, hitT, clamp(log2(max(hitT * 0.015, 1.0)), 0.0, 4.0));
+			reflAcc += ShadeHitPointDirect(hs, -rDir, L, numDynLights, tileIdx, isRlHigh, seed);
+		}
+	}
+	vec3 reflCol = reflAcc * (0.65 / 3.0);
+	outReflHitDist = reflDistAcc * (1.0 / 3.0);
+
+	// 2. Direct RT-shadowed colored RecoilLights specular ripples from nearby fusion reactors, beamlasers, ships & explosions!
+	vec3 waterDynGlint = vec3(0.0);
+	uint tileCount = min(rlTiles[tileIdx].count, 64u);
+	if (tileCount > 0u) {
+		uint wCand = min(tileCount, 12u);
+		for (uint c = 0u; c < wCand; ++c) {
+			uint idxInTile = (tileCount <= 12u) ? c : (uint(Rand01(seed) * float(tileCount)) % tileCount);
+			uint li = rlTiles[tileIdx].indices[idxInTile];
+			DynamicLight dl = dynLights[li];
+			vec3 lPos, lDir, lRad;
+			float lDist, lEmitR;
+			if (!EvalRecoilLightGeom(dl, wp, N, false, lPos, lDir, lDist, lEmitR, lRad))
+				continue;
+			if (lPos.y < wp.y + 1.0) continue;
+			vec3 hw = normalize(lDir + V);
+			float glint = pow(max(dot(N, hw), 0.0), 96.0) * 2.2 + pow(max(dot(N, hw), 0.0), 18.0) * 0.28;
+			if (glint < 0.01) continue;
+			float lVis = TraceAreaLightVisibility(reflOrig, lPos, lDist, lEmitR, seed);
+			float weight = (tileCount <= 12u) ? 1.0 : (float(tileCount) / float(wCand));
+			waterDynGlint += lRad * (glint * lVis * min(weight, 4.0) * (isRlHigh ? 0.42 : 0.30));
+		}
+		float gPeak = max(waterDynGlint.r, max(waterDynGlint.g, waterDynGlint.b));
+		if (gPeak > 1.0) waterDynGlint *= (1.0 / gPeak);
+	}
+
+	// Subtle RT-shadowed sun specular sparkle layered on top of BumpWater base (avoids chrome mirror blow-out)
+	vec3 H = normalize(L + V);
+	float sunVis = TraceSunShadowQuick(reflOrig + L * 0.4, L, 0.4, seed);
+	float sunSpec = pow(max(dot(N, H), 0.0), 220.0) * 0.14 * sunVis * shallowScale;
+	vec3 waterCol = mix(rasterWater * mix(0.80, 1.0, sunVis), reflCol * losMul, fresnel) + (ubo.sunColor.rgb * sunSpec + waterDynGlint * 0.38) * losMul;
+	return waterCol;
+}
+
+void main() {
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 res = ivec2(ubo.renderParams.xy);
+	if (px.x >= res.x || px.y >= res.y) return;
+
+	vec2 uv = (vec2(px) + 0.5) / vec2(res);
+	vec4 nrmMeta = texelFetch(uGNormal, px, 0);
+	float depth = texelFetch(uGDepth, px, 0).r;
+	vec4 hdrDirect = texelFetch(uHdrIn, px, 0);
+	bool dlssRr = (ubo.featureFlags.x & VK_FLAG_DLSS_RR_ACTIVE) != 0u;
+
+	uint seed = PcHash(uint(px.x) * 7919u + uint(px.y) * 104729u + ubo.featureFlags.y * 65537u);
+
+	uint numDynLights = min(uint(ubo.nanoParams4.w + 0.5), 2048u);
+	vec3 camRayDir = normalize(ReconstructWorldPos(uv, min(depth, 0.9999), ubo.invViewProj) - ubo.cameraPos.xyz);
+	float spotMaxDist = (depth >= 0.99999) ? 4000.0 : length(ReconstructWorldPos(uv, depth, ubo.invViewProj) - ubo.cameraPos.xyz);
+	vec3 spotVolBeam = vec3(0.0);
+	uint nSpotCheck = min(numDynLights, 64u);
+	for (uint si = 0u; si < nSpotCheck; ++si) {
+		if (dynLights[si].dirSpot.w > 1e-4) {
+			spotVolBeam += EvalSpotConeVolumetricRT(dynLights[si], ubo.cameraPos.xyz, camRayDir, spotMaxDist, seed);
+		}
+	}
+
+	// Sky and translucent under-construction wireframe holograms pass through untouched
+	if (depth >= 0.99999 || dot(nrmMeta.xyz, nrmMeta.xyz) < 0.01 || nrmMeta.w > 1.5) {
+		imageStore(uRtxOut, px, vec4(1.0, 1.0, 1.0, 1.0));
+		imageStore(uHdrOut, px, vec4(hdrDirect.rgb + spotVolBeam, 0.0));
+		imageStore(uRtxSpecOut, px, vec4(0.0, 0.0, 0.0, dlssRr ? 65504.0 : 0.0));
+		imageStore(uRtxMomentsOut, px, vec4(0.0, 0.0, 0.0, 0.0));
+		return;
+	}
+
+	vec3 N = normalize(nrmMeta.xyz);
+	vec3 L = normalize(ubo.sunDir.xyz);
+	vec3 wp = ReconstructWorldPos(uv, depth, ubo.invViewProj);
+	vec3 V = normalize(ubo.cameraPos.xyz - wp);
+	float camDist = length(wp - ubo.cameraPos.xyz);
+	bool isRl     = (ubo.featureFlags.x & VK_FLAG_RECOILLIGHTS) != 0u;
+	bool isRlHigh = (ubo.featureFlags.x & VK_FLAG_RECOILLIGHTS_HIGH) != 0u;
+	uint tileCountX = (uint(res.x) + 15u) >> 4u;
+	uint tileIdx    = (uint(px.y) >> 4u) * tileCountX + (uint(px.x) >> 4u);
+
+	// Real Hardware Ray-Traced Water Reflections + Snell Underwater Refractions!
+	bool isWater = (nrmMeta.w < -2.5);
+	if (isWater) {
+		vec4 albDepth = texelFetch(uGAlbedo, px, 0);
+		float waterReflHitDist = 65504.0;
+		vec3 waterRt = TraceWaterQuality(wp, N, V, L, hdrDirect.rgb, albDepth.rgb, albDepth.a, numDynLights, tileIdx, isRlHigh, seed, waterReflHitDist);
+		// Temporal smoothing for water reflections/refractions (skip pre-accumulation when DLSS-RR is active)
+		if (!dlssRr && (ubo.featureFlags.x & VK_FLAG_HISTORY_VALID) != 0u) {
+			vec2 mv = texelFetch(uGMotion, px, 0).rg;
+			vec2 prevUV = uv + mv;
+			if (prevUV.x > 0.0 && prevUV.x < 1.0 && prevUV.y > 0.0 && prevUV.y < 1.0) {
+				vec4 prevSpec = texture(uRtxSpecHist, prevUV);
+				vec4 prevND = texture(uPrevNormalDepth, prevUV);
+				if (prevND.w < 0.9999 && abs(prevND.w - depth) < 0.008 && !any(isnan(prevSpec))) {
+					waterRt = mix(prevSpec.rgb, waterRt, 0.25);
+				}
+			}
+		}
+		imageStore(uRtxOut, px, vec4(1.0, 1.0, 1.0, 1.0));
+		imageStore(uHdrOut, px, vec4(waterRt + spotVolBeam, 1.0));
+		imageStore(uRtxSpecOut, px, vec4(waterRt, dlssRr ? clamp(waterReflHitDist, 0.0, 65504.0) : 0.0));
+		imageStore(uRtxMomentsOut, px, vec4(0.0, 0.0, 0.0, 1.0));
+		return;
+	}
+
+	bool isModel = (nrmMeta.w > 0.02);
+	float metallic = isModel ? clamp(nrmMeta.w, 0.05, 1.0) : 0.0;
+	vec4 albRough = texelFetch(uGAlbedo, px, 0);
+	vec3 albedo = albRough.rgb;
+	float roughness = clamp(albRough.a, 0.06, 0.96);
+	float roughness2 = roughness * roughness;
+	float roughness4 = roughness2 * roughness2;
+	float NdotV = clamp(dot(N, V), 1e-4, 1.0);
+
+	vec3 liftDir = normalize(N + vec3(0.0, 0.55, 0.0));
+	float surfBias = max(isModel ? 1.35 : 1.45, camDist * 0.0015);
+	vec3 hitPos = wp + liftDir * surfBias;
+
+	// 1. 6-SPP Stratified Area-Light Soft Sun Shadows (3x2 strata for buttery-smooth physical penumbras!)
+	float NdotL = max(dot(N, L), 0.0);
+	float sunVis = 0.0;
+	if (NdotL > 0.001) {
+		float sunSum = 0.0;
+		for (int sy = 0; sy < 2; ++sy) {
+			for (int sx = 0; sx < 3; ++sx) {
+				sunSum += TraceSunShadowStratified(hitPos + L * 0.35, L, 0.45, vec2(float(sx), float(sy)), vec2(3.0, 2.0), 0.022, seed);
+			}
+		}
+		sunVis = sunSum * (1.0 / 6.0);
+	}
+	if (!isModel && camDist < 3500.0 && sunVis > 0.01 && ubo.mapTexSlots3.w >= 4u) {
+		sunVis *= EvalGrassMicroShadow(
+			uBindlessTex[nonuniformEXT(ubo.mapTexSlots3.w)],
+			uBindlessTex[nonuniformEXT(ubo.featureFlags.z)],
+			ubo.mapSize.xy, wp, L, ubo.sunDiffuseModel.a
+		);
+	}
+
+	// 2. 6-SPP x 4-Bounce True Textured Diffuse Global Illumination (real hit normals, UVs, textures, glowing reactors & 12-cand RIS!)
+	vec3 diffGiSum = vec3(0.0);
+	vec3 hemiN = normalize(mix(N, liftDir, 0.15));
+	const int DIFF_SPP = 6;
+	const int MAX_BOUNCES = 4;
+
+	for (int s = 0; s < DIFF_SPP; ++s) {
+		float su1 = (float(s % 3) + Rand01(seed)) * (1.0 / 3.0);
+		float su2 = (float(s / 3) + Rand01(seed)) * 0.5;
+		vec3 rayOrigin = hitPos;
+		vec3 rayDir = SampleCosineHemisphere(hemiN, su1, su2);
+		vec3 throughput = vec3(1.0);
+		vec3 pathRad = vec3(0.0);
+
+		for (int bounce = 0; bounce < MAX_BOUNCES; ++bounce) {
+			rayQueryEXT rq;
+			uint rFlags = gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT;
+			rayQueryInitializeEXT(rq, uTlas, rFlags, 0xFF, rayOrigin, 0.50, rayDir, 6500.0);
+			while (rayQueryProceedEXT(rq)) {}
+
+			if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+				vec3 sky = SampleEnvSky(rayDir, L, 4.0);
+				// Calibrate open-sky diffuse energy on models so painted blue armor stays royal blue while retaining full RT AO & bounce GI
+				vec3 skyDiff = isModel
+					? mix(ubo.sunAmbientModel.rgb, sky * 0.62, 0.28)
+					: max(sky * 0.80, ubo.sunAmbientMap.rgb * 0.44);
+				pathRad += throughput * skyDiff;
+				break;
+			}
+
+			float hitT = rayQueryGetIntersectionTEXT(rq, true);
+			if (bounce == 0 && hitT < 1.9) {
+				vec3 skyFill = SampleEnvSky(liftDir, L, 5.0);
+				pathRad += throughput * (isModel ? (ubo.sunAmbientModel.rgb * 0.42) : max(skyFill * 0.35, ubo.sunAmbientMap.rgb * 0.42));
+				break;
+			}
+
+			float hitMip = clamp(log2(max(hitT * 0.03, 1.0)) + float(bounce), 0.5, 5.0);
+			HitSurface hs = EvaluateHitSurface(rq, rayOrigin, rayDir, hitT, hitMip);
+
+			// Real emissive geometry (fusion cores, glowing yellow/blue vents) + exact NEE (sun + RecoilLights explosions/lasers/beams)
+			vec3 directHit = ShadeHitPointDirect(hs, -rayDir, L, numDynLights, tileIdx, isRlHigh, seed);
+			pathRad += throughput * directHit;
+
+			// Continue multi-bounce path using real textured hit albedo!
+			throughput *= hs.albedo * (1.0 - hs.metallic * 0.55) * 0.85;
+			if (bounce >= 1) {
+				float pSurvive = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.12, 0.92);
+				if (Rand01(seed) > pSurvive)
+					break;
+				throughput /= pSurvive;
+			}
+			rayOrigin = hs.pos + hs.normal * 1.45;
+			rayDir = SampleCosineHemisphere(hs.normal, Rand01(seed), Rand01(seed));
+		}
+		// Hue-preserving per-sample firefly suppression turns bright emissive vent hits into smooth golden GI glow
+		float pMax = max(pathRad.r, max(pathRad.g, pathRad.b));
+		if (pMax > 2.2)
+			pathRad *= (2.2 / pMax);
+		diffGiSum += pathRad;
+	}
+	vec3 indirectDiffGI = diffGiSum * (1.0 / float(DIFF_SPP));
+	vec3 baseAmb = isModel ? ubo.sunAmbientModel.rgb : (ubo.sunAmbientMap.rgb * SMF_INTENSITY_MULT * 0.34);
+	vec3 ambFloor = isModel
+		? (baseAmb * (0.55 + 0.25 * max(N.y, 0.0)))
+		: (baseAmb * (0.28 + 0.14 * max(N.y, 0.0)));
+	indirectDiffGI = clamp(max(indirectDiffGI, ambFloor), ambFloor * 0.75, vec3(6.0));
+
+	// 3. 4-SPP x 3-Bounce True Textured VNDF GGX Specular Reflections (reflects real units, armor textures, reactors & explosions!)
+	vec3 F0 = mix(vec3(0.04), albedo, metallic);
+	float reflectance = max(F0.r, max(F0.g, F0.b));
+	vec3 F90 = vec3(clamp(reflectance * 50.0, 0.0, 1.0));
+	vec2 envBRDF = EnvBRDFApprox(NdotV, roughness);
+	vec3 energyComp = clamp(1.0 + F0 * (1.0 / max(envBRDF.x, 1e-4) - 1.0), vec3(1.0), vec3(2.0));
+
+	vec3 specRad = vec3(0.0);
+	float specHitDist = 65504.0;
+	if (metallic > 0.04 || roughness < 0.80) {
+		const int SPEC_SPP = 4;
+		const int SPEC_BOUNCES = 3;
+		vec3 specAcc = vec3(0.0);
+		float distAcc = 0.0;
+		for (int rs = 0; rs < SPEC_SPP; ++rs) {
+			vec3 rayOrigin = hitPos;
+			vec3 curV = V;
+			vec3 curN = N;
+			float curRough = roughness;
+			vec3 throughput = vec3(1.0);
+			vec3 rayRad = vec3(0.0);
+			float firstDist = 65504.0;
+
+			for (int sb = 0; sb < SPEC_BOUNCES; ++sb) {
+				vec3 rDir = SampleGGXVNDF(curV, curN, curRough, seed);
+				rayQueryEXT rrq;
+				rayQueryInitializeEXT(rrq, uTlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, 0xFF, rayOrigin, 0.50, rDir, 6000.0);
+				while (rayQueryProceedEXT(rrq)) {}
+
+				if (rayQueryGetIntersectionTypeEXT(rrq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+					rayRad += throughput * SampleEnvSky(rDir, L, curRough * 4.5);
+					break;
+				}
+				float rHitT = rayQueryGetIntersectionTEXT(rrq, true);
+				if (sb == 0) firstDist = rHitT;
+
+				float rMip = clamp(log2(max(rHitT * (0.012 + curRough * 0.06), 1.0)), 0.0, 4.5);
+				HitSurface hs = EvaluateHitSurface(rrq, rayOrigin, rDir, rHitT, rMip);
+
+				// Real textured, lit, emissive surface at reflection hit point!
+				vec3 hitDirect = ShadeHitPointDirect(hs, -rDir, L, numDynLights, tileIdx, isRlHigh, seed);
+				rayRad += throughput * hitDirect;
+
+				// Continue multi-bounce metallic reflections (metal-to-metal reflections!)
+				if (hs.isTerrain || (hs.metallic < 0.25 && hs.roughness > 0.55))
+					break;
+				vec3 hF0 = mix(vec3(0.04), hs.albedo, hs.metallic);
+				throughput *= hF0 * (1.0 - hs.roughness * 0.65);
+				if (max(throughput.r, max(throughput.g, throughput.b)) < 0.04)
+					break;
+				rayOrigin = hs.pos + hs.normal * 1.45;
+				curV = -rDir;
+				curN = hs.normal;
+				curRough = max(curRough, hs.roughness);
+			}
+			float rMax = max(rayRad.r, max(rayRad.g, rayRad.b));
+			if (rMax > 2.4)
+				rayRad *= (2.4 / rMax);
+			specAcc += rayRad;
+			distAcc += firstDist;
+		}
+		vec3 rawRefl = specAcc * (1.0 / float(SPEC_SPP));
+		specHitDist = distAcc * (1.0 / float(SPEC_SPP));
+		if (isModel) {
+			specRad = rawRefl * (1.0 - roughness * 0.50) * (F0 * envBRDF.x + F90 * envBRDF.y) * energyComp * 0.80;
+		} else {
+			float specStr = clamp(1.0 - roughness, 0.0, 0.85);
+			float fres = 0.04 + 0.35 * pow(1.0 - NdotV, 4.0);
+			specRad = rawRefl * (specStr * fres * 0.55);
+		}
+	}
+
+	// 4. RecoilLights Primary-Hit 2,048-Light Soft-Shadowed Area/Spot/Capsule Lights (fed into SVGF diffuse + specular!)
+	vec3 dynDiffIrrad, dynSpecContrib;
+	EvalRecoilLightsPrimarySplit(
+		wp, hitPos, N, V, F0, F90, metallic, roughness4, energyComp, NdotV, tileIdx, isModel, isRl, isRlHigh, seed,
+		dynDiffIrrad, dynSpecContrib
+	);
+	indirectDiffGI = clamp(indirectDiffGI + dynDiffIrrad, ambFloor * 0.75, vec3(12.0));
+	specRad += dynSpecContrib;
+
+	// 4b. RecoilLights Shadowed Volumetric Atmosphere (RT-shadowed reactor/explosion/beam light halos + sun god-rays!) + crisp self-emissive
+	vec3 volScatter = TraceVolumetricAtmosphere(ubo.cameraPos.xyz, wp, L, tileIdx, isRl, isRlHigh, seed);
+	float emissiveTerm = isModel ? clamp((length(nrmMeta.xyz) - 1.0) * 0.25, 0.0, 1.0) : 0.0;
+	vec3 unblurredDirect = albedo * (emissiveTerm * (isRlHigh ? 1.05 : 0.90)) + volScatter + spotVolBeam;
+
+	// 5. SVGF Geometric Disocclusion-Aware Temporal Reprojection + 1st/2nd Moment Tracking!
+	float curDiffLuma = dot(indirectDiffGI, LUMA);
+	float curSpecLuma = dot(specRad, LUMA);
+	vec3 accumDiff = indirectDiffGI;
+	float accumVis = sunVis;
+	vec3 accumSpec = specRad;
+	vec4 accumMoments = vec4(curDiffLuma, curDiffLuma * curDiffLuma, curSpecLuma, 1.0);
+
+	if (!dlssRr && (ubo.featureFlags.x & VK_FLAG_HISTORY_VALID) != 0u) {
+		vec2 mv = texelFetch(uGMotion, px, 0).rg;
+		vec2 prevUV = uv + mv;
+		if (prevUV.x > 0.001 && prevUV.x < 0.999 && prevUV.y > 0.001 && prevUV.y < 0.999) {
+			vec4 prevND = texture(uPrevNormalDepth, prevUV);
+			bool validGeom = (prevND.w < 0.9999)
+				&& (dot(prevND.xyz, prevND.xyz) > 0.25)
+				&& (dot(normalize(prevND.xyz), N) > 0.82)
+				&& (abs(prevND.w - depth) < max(0.0035, (1.0 - depth) * 0.08));
+
+			if (validGeom) {
+				vec4 prevDiffVis = texture(uRtxHistory, prevUV);
+				vec4 prevSpec = texture(uRtxSpecHist, prevUV);
+				vec4 prevMom = texture(uRtxMomentsHist, prevUV);
+				bool finite = !any(isnan(prevDiffVis)) && !any(isinf(prevDiffVis))
+				           && !any(isnan(prevSpec))    && !any(isinf(prevSpec))
+				           && !any(isnan(prevMom))     && !any(isinf(prevMom));
+				if (finite) {
+					float histLen = min(prevMom.w + 1.0, 24.0);
+					float alphaDiff = max(1.0 / histLen, 0.06);
+					float alphaSpec = max(1.0 / min(histLen, 8.0), mix(0.14, 0.32, 1.0 - roughness));
+					float alphaVis  = max(1.0 / min(histLen, 10.0), 0.14);
+
+					// React rapidly to moving headlights, sweeping lasers & sudden flash/explosion GI spikes!
+					vec3 dCol = abs(prevDiffVis.rgb - indirectDiffGI);
+					float flashDelta = max(dCol.r, max(dCol.g, dCol.b));
+					alphaDiff = max(alphaDiff, smoothstep(0.28, 0.95, flashDelta) * 0.78);
+
+					accumDiff = mix(clamp(prevDiffVis.rgb, ambFloor * 0.65, vec3(8.0)), indirectDiffGI, alphaDiff);
+					accumVis  = mix(clamp(prevDiffVis.a, 0.0, 1.0), sunVis, alphaVis);
+					accumSpec = mix(max(prevSpec.rgb, vec3(0.0)), specRad, alphaSpec);
+
+					float m1 = mix(prevMom.x, curDiffLuma, alphaDiff);
+					float m2 = mix(prevMom.y, curDiffLuma * curDiffLuma, alphaDiff);
+					float ms = mix(prevMom.z, curSpecLuma, alphaSpec);
+					accumMoments = vec4(m1, m2, ms, histLen);
+				}
+			}
+		}
+	}
+
+	imageStore(uRtxOut, px, vec4(accumDiff, accumVis));
+	imageStore(uHdrOut, px, vec4(unblurredDirect, 1.0));
+	imageStore(uRtxSpecOut, px, vec4(accumSpec, dlssRr ? clamp(specHitDist, 0.0, 65504.0) : clamp(specHitDist / 2000.0, 0.0, 1.0)));
+	imageStore(uRtxMomentsOut, px, accumMoments);
+}

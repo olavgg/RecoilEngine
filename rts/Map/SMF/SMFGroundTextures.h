@@ -19,8 +19,14 @@ public:
 
 	void DrawUpdate() override;
 	bool SetSquareLuaTexture(int texSquareX, int texSquareY, int texID) override;
+	bool HasSquareLuaTexture(int texSquareX, int texSquareY) const;
 	bool GetSquareLuaTexture(int texSquareX, int texSquareY, int texID, int texSizeX, int texSizeY, int lodMin, int lodMax) override;
 	void BindSquareTexture(int texSquareX, int texSquareY) override;
+	unsigned int GetSquareTextureID(int texSquareX, int texSquareY) const override;
+	bool CanExtractBC1() const { return !tiles.empty() && !tileMap.empty() && smfMap != nullptr; }
+	void ExtractSquareTilesBC1(int texSquareX, int texSquareY, int mipLevel, void* dst) const {
+		ExtractSquareTiles(texSquareX, texSquareY, mipLevel, static_cast<GLint*>(dst));
+	}
 
 protected:
 	void LoadTiles(CSMFMapFile& file);

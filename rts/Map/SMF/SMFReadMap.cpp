@@ -30,6 +30,7 @@
 #include "Rendering/Map/InfoTexture/IInfoTextureHandler.h"
 #include "Rendering/Textures/AtlasCache.h"
 #include "Rendering/Textures/Bitmap.h"
+#include "Rendering/Vulkan/VkRenderer.h"
 #include "System/Config/ConfigHandler.h"
 #include "System/EventHandler.h"
 #include "System/Exceptions.h"
@@ -902,6 +903,7 @@ void CSMFReadMap::UpdateHeightMapUnsynced(const SRectangle& update)
 	UpdateHeightBoundsUnsynced(update);
 	UpdateFaceNormalsUnsynced(update);
 	UpdateVisNormalsAndShadingTexture(update);
+	vkRenderer.NotifyHeightMapChanged();
 }
 
 void CSMFReadMap::UpdateHeightMapUnsyncedPost()

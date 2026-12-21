@@ -1,0 +1,274 @@
+#version 460
+/* This file is part of the Spring engine (GPL v2 or later), see LICENSE.html */
+#extension GL_GOOGLE_include_directive : require
+
+/*-------------------------------------------------------------------------
+ *
+ * vk_post.comp
+ *	  Display-resolution tone mapping, anti-aliasing, and sharpening pass.
+ *
+ * Converts the linear HDR scene image (native resolution or DLSS/TSR
+ * upscaled output) into display-ready color:
+ *	  - SDR mode: hue-preserving roll-off (ToneMapBAR) into RGBA8 uOutDisplay
+ *	  - HDR mode: gentle contrast toe + extended highlight curve
+ *	    (ToneMapBAR_HDR) into RGBA16F uOutHdrDisplay
+ *	  - Native resolution: FXAA 3.11 edge smoothing + RCAS sharpening
+ *	  - DLSS / DLAA: anti-ringing RCAS sharpening (replacing BAR's gfx_cas)
+ *
+ * When running in hybrid GL interop mode (!VK_FLAG_ZERO_GL), it also
+ * writes un-jittered depth and packed normal/shadow metadata for GL decals.
+ *
+ *-------------------------------------------------------------------------
+ */
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform FrameUBOBinding { FrameUBOData ubo; };
+layout(set = 1, binding = 1) uniform sampler2D uHdrIn;     // display-res HDR (after TSR when DLSS active, else native HDR)
+layout(set = 1, binding = 2) uniform sampler2D uRtxVis;    // render-res RTX history (.a = exact RT sunVis when RTX active)
+layout(set = 1, binding = 3) uniform sampler2D uUnused2;
+layout(set = 1, binding = 4) uniform sampler2D uDepthIn;   // render-res depth (jittered when DLSS active)
+layout(set = 1, binding = 5) uniform sampler2D uNormalIn;  // render-res world normal + model flag
+layout(set = 1, binding = 6, rgba16f) writeonly uniform image2D uOutHdrDisplay;
+layout(set = 1, binding = 7, rgba8)   writeonly uniform image2D uOutDisplay;
+layout(set = 1, binding = 8, r32f)    writeonly uniform image2D uOutDepth;
+layout(set = 1, binding = 9, rgba8)   writeonly uniform image2D uOutNormal;
+
+// Hue-preserving highlight roll-off (avoids per-channel Reinhard boosting G/R on bright blue team armor into teal!)
+vec3 ToneMapBAR(vec3 hdr) {
+	vec3 x = max(hdr, vec3(0.0));
+	float peak = max(x.r, max(x.g, x.b));
+	if (peak <= 0.96)
+		return x;
+	float excess = peak - 0.96;
+	float targetPeak = 0.96 + 0.04 * (excess / (excess + 0.55));
+	return clamp(x * (targetPeak / peak), vec3(0.0), vec3(1.0));
+}
+
+// Extended-gamma highlight roll-off with gentle 1.06 contrast toe on 3D world pixels before [uiNits..peakNits] expansion
+vec3 ToneMapBAR_HDR(vec3 hdr, float maxGammaPeak) {
+	vec3 x = max(hdr, vec3(0.0));
+	x = vec3(
+		(x.r > 0.0) ? pow(x.r, 1.06) : 0.0,
+		(x.g > 0.0) ? pow(x.g, 1.06) : 0.0,
+		(x.b > 0.0) ? pow(x.b, 1.06) : 0.0
+	);
+	float peak = max(x.r, max(x.g, x.b));
+	if (peak <= 0.58 || maxGammaPeak <= 1.001)
+		return ToneMapBAR(x);
+	float boost = 1.15 + 0.75 * clamp(maxGammaPeak - 1.0, 0.0, 1.5);
+	float excess = (peak - 0.58) * boost;
+	float headroom = max(maxGammaPeak - 0.58, 0.42);
+	float targetPeak = 0.58 + headroom * (excess / (excess + headroom * 0.72));
+	vec3 mapped = x * (targetPeak / peak);
+	// Subtle wide-gamut highlight vibrancy so lasers, fireballs & sunlit highlights pop in HDR10
+	float hiMask = smoothstep(0.60, 1.15, targetPeak);
+	float lum = dot(mapped, vec3(0.2126, 0.7152, 0.0722));
+	return max(mix(vec3(lum), mapped, 1.0 + 0.10 * hiMask), vec3(0.0));
+}
+
+// Display-Resolution FidelityFX-style Anti-Ringing Robust Contrast-Adaptive Sharpening (RCAS)
+vec3 ApplyRCAS(vec3 c, vec3 nU, vec3 nD, vec3 nL, vec3 nR, float strength, float ceilVal) {
+	float lC = dot(c,  vec3(0.299, 0.587, 0.114));
+	float lU = dot(nU, vec3(0.299, 0.587, 0.114));
+	float lD = dot(nD, vec3(0.299, 0.587, 0.114));
+	float lL = dot(nL, vec3(0.299, 0.587, 0.114));
+	float lR = dot(nR, vec3(0.299, 0.587, 0.114));
+
+	float minL = min(lC, min(min(lU, lD), min(lL, lR)));
+	float maxL = max(lC, max(max(lU, lD), max(lL, lR)));
+	float hitMin = minL / max(4.0 * maxL, 1e-4);
+	float hitMax = max(ceilVal - maxL, 0.0) / max(4.0 * max(ceilVal - minL, 1e-4), 1e-4);
+	float lobe = max(-min(hitMin, hitMax), -0.1875) * strength;
+
+	vec3 sharp = (c + lobe * (nU + nD + nL + nR)) / max(1.0 + 4.0 * lobe, 0.25);
+	vec3 min4 = min(c, min(min(nU, nD), min(nL, nR)));
+	vec3 max4 = max(c, max(max(nU, nD), max(nL, nR)));
+	return clamp(sharp, min4 * 0.92, max4 * 1.08 + vec3(0.008));
+}
+
+float Luma(vec3 c) {
+	return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+vec3 SampleDisplayColor(vec2 uv, bool hdrOut, float maxGammaPeak) {
+	vec3 hdr = texture(uHdrIn, uv).rgb;
+	return hdrOut ? ToneMapBAR_HDR(hdr, maxGammaPeak) : ToneMapBAR(hdr);
+}
+
+// Crisp FXAA 3.11 edge-guided anti-aliasing for native (DLSS=Off) rendering:
+// Smooths unit silhouettes, antennas, cliff edges & shadows without blurring flat terrain/armor textures!
+vec3 ApplyFXAA(vec2 uv, vec2 invRes, vec3 rgbM, bool hdrOut, float maxGammaPeak) {
+	float lumaM = Luma(rgbM);
+	float lumaN = Luma(SampleDisplayColor(uv + vec2(0.0, -invRes.y), hdrOut, maxGammaPeak));
+	float lumaS = Luma(SampleDisplayColor(uv + vec2(0.0,  invRes.y), hdrOut, maxGammaPeak));
+	float lumaW = Luma(SampleDisplayColor(uv + vec2(-invRes.x, 0.0), hdrOut, maxGammaPeak));
+	float lumaE = Luma(SampleDisplayColor(uv + vec2( invRes.x, 0.0), hdrOut, maxGammaPeak));
+
+	float lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
+	float lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
+	float lumaRange = lumaMax - lumaMin;
+
+	// Skip flat & low-contrast interior texels completely -> zero texture blur!
+	if (lumaRange < max(0.080, lumaMax * 0.14))
+		return rgbM;
+
+	float lumaNW = Luma(SampleDisplayColor(uv + vec2(-invRes.x, -invRes.y), hdrOut, maxGammaPeak));
+	float lumaNE = Luma(SampleDisplayColor(uv + vec2( invRes.x, -invRes.y), hdrOut, maxGammaPeak));
+	float lumaSW = Luma(SampleDisplayColor(uv + vec2(-invRes.x,  invRes.y), hdrOut, maxGammaPeak));
+	float lumaSE = Luma(SampleDisplayColor(uv + vec2( invRes.x,  invRes.y), hdrOut, maxGammaPeak));
+
+	float lumaNS = lumaN + lumaS;
+	float lumaWE = lumaW + lumaE;
+	float lumaNWSW = lumaNW + lumaSW;
+	float lumaNENE = lumaNW + lumaNE;
+	float lumaSESE = lumaSE + lumaSW;
+	float lumaNESE = lumaNE + lumaSE;
+
+	float edgeHorz = abs(-2.0 * lumaW + lumaNWSW) + abs(-2.0 * lumaM + lumaNS) * 2.0 + abs(-2.0 * lumaE + lumaNESE);
+	float edgeVert = abs(-2.0 * lumaN + lumaNENE) + abs(-2.0 * lumaM + lumaWE) * 2.0 + abs(-2.0 * lumaS + lumaSESE);
+	bool isHorizontal = (edgeHorz >= edgeVert);
+
+	float luma1 = isHorizontal ? lumaN : lumaW;
+	float luma2 = isHorizontal ? lumaS : lumaE;
+	float grad1 = abs(luma1 - lumaM);
+	float grad2 = abs(luma2 - lumaM);
+	bool is1Steepest = (grad1 >= grad2);
+	float gradScaled = 0.25 * max(grad1, grad2);
+
+	float stepLen = isHorizontal ? invRes.y : invRes.x;
+	float lumaLocalAvg = 0.5 * ((is1Steepest ? luma1 : luma2) + lumaM);
+	if (is1Steepest)
+		stepLen = -stepLen;
+
+	vec2 curUv = uv;
+	if (isHorizontal)
+		curUv.y += stepLen * 0.5;
+	else
+		curUv.x += stepLen * 0.5;
+
+	vec2 edgeDir = isHorizontal ? vec2(invRes.x, 0.0) : vec2(0.0, invRes.y);
+	vec2 uv1 = curUv - edgeDir;
+	vec2 uv2 = curUv + edgeDir;
+	float end1 = Luma(SampleDisplayColor(uv1, hdrOut, maxGammaPeak)) - lumaLocalAvg;
+	float end2 = Luma(SampleDisplayColor(uv2, hdrOut, maxGammaPeak)) - lumaLocalAvg;
+	bool done1 = abs(end1) >= gradScaled;
+	bool done2 = abs(end2) >= gradScaled;
+
+	const float stepMults[4] = float[4](1.0, 1.5, 2.0, 4.0);
+	for (int i = 0; i < 4 && (!done1 || !done2); ++i) {
+		if (!done1) {
+			uv1 -= edgeDir * stepMults[i];
+			end1 = Luma(SampleDisplayColor(uv1, hdrOut, maxGammaPeak)) - lumaLocalAvg;
+			done1 = abs(end1) >= gradScaled;
+		}
+		if (!done2) {
+			uv2 += edgeDir * stepMults[i];
+			end2 = Luma(SampleDisplayColor(uv2, hdrOut, maxGammaPeak)) - lumaLocalAvg;
+			done2 = abs(end2) >= gradScaled;
+		}
+	}
+
+	float dist1 = isHorizontal ? (uv.x - uv1.x) : (uv.y - uv1.y);
+	float dist2 = isHorizontal ? (uv2.x - uv.x) : (uv2.y - uv.y);
+	bool isDir1 = (dist1 < dist2);
+	float distFinal = min(dist1, dist2);
+	float edgeLen = max(dist1 + dist2, 1e-5);
+	float pixelOff = -distFinal / edgeLen + 0.5;
+
+	bool isMltAvg = (lumaM < lumaLocalAvg);
+	bool correctVar = (((isDir1 ? end1 : end2) < 0.0) != isMltAvg);
+	float edgeBlend = correctVar ? max(pixelOff, 0.0) : 0.0;
+
+	// Conservative subpixel AA (0.50 cap preserves crisp armor & ground details)
+	float lumaAvg3x3 = (2.0 * (lumaNS + lumaWE) + lumaNWSW + lumaNESE) * (1.0 / 12.0);
+	float subpixOff = clamp(abs(lumaAvg3x3 - lumaM) / max(lumaRange, 1e-5), 0.0, 1.0);
+	subpixOff = (-2.0 * subpixOff + 3.0) * subpixOff * subpixOff;
+	float subpixBlend = subpixOff * subpixOff * 0.22;
+
+	float finalBlend = max(edgeBlend, subpixBlend);
+	vec2 finalUv = uv;
+	if (isHorizontal)
+		finalUv.y += finalBlend * stepLen;
+	else
+		finalUv.x += finalBlend * stepLen;
+	return SampleDisplayColor(finalUv, hdrOut, maxGammaPeak);
+}
+
+void main() {
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 dispRes = ivec2(ubo.renderParams.zw);
+	if (px.x >= dispRes.x || px.y >= dispRes.y) return;
+
+	vec2 invRes = 1.0 / vec2(dispRes);
+	vec2 uv = (vec2(px) + 0.5) * invRes;
+
+	uint flags = ubo.featureFlags.x;
+	bool anyRtx = (flags & (VK_FLAG_RTX_SHADOWS | VK_FLAG_RTX_GI | VK_FLAG_RTX_PATHTRACING)) != 0u;
+	bool dlssOn = (flags & VK_FLAG_DLSS_ACTIVE) != 0u;
+	bool ngxDlss = (flags & VK_FLAG_NGX_DLSS) != 0u;
+	bool zeroGl = (flags & VK_FLAG_ZERO_GL) != 0u;
+	bool hdrOut = (flags & VK_FLAG_HDR_OUTPUT) != 0u;
+	float maxGammaPeak = hdrOut ? max(ubo.hdrParams.z, 1.0) : 1.0;
+	bool isDlaa = (ubo.jitterParams.z > 0.5 && ubo.jitterParams.z < 1.5);
+
+	vec3 hdrC = texture(uHdrIn, uv).rgb;
+	vec3 finalRgb;
+	if (dlssOn) {
+		// Anti-ringing display-res RCAS sharpening (BAR's gfx_cas.lua is skipped in Zero-GL Vulkan)
+		vec3 c  = hdrOut ? ToneMapBAR_HDR(hdrC, maxGammaPeak) : ToneMapBAR(hdrC);
+		vec3 nU = SampleDisplayColor(uv + vec2(0.0, -invRes.y), hdrOut, maxGammaPeak);
+		vec3 nD = SampleDisplayColor(uv + vec2(0.0,  invRes.y), hdrOut, maxGammaPeak);
+		vec3 nL = SampleDisplayColor(uv + vec2(-invRes.x, 0.0), hdrOut, maxGammaPeak);
+		vec3 nR = SampleDisplayColor(uv + vec2( invRes.x, 0.0), hdrOut, maxGammaPeak);
+		float rcasStrength = ngxDlss
+			? (isDlaa ? 0.58 : 0.78)
+			: (isDlaa ? 0.58 : 0.80);
+		finalRgb = clamp(ApplyRCAS(c, nU, nD, nL, nR, rcasStrength, maxGammaPeak), vec3(0.0), vec3(maxGammaPeak));
+	} else {
+		// Native resolution: FXAA 3.11 edge smoothing + BAR gfx_cas-matched RCAS (skipped on Low quality for iGPU speed)
+		vec3 baseSdr = hdrOut ? ToneMapBAR_HDR(hdrC, maxGammaPeak) : ToneMapBAR(hdrC);
+		if ((flags & VK_FLAG_SKIP_FXAA) != 0u) {
+			finalRgb = clamp(baseSdr, vec3(0.0), vec3(maxGammaPeak));
+		} else {
+			finalRgb = clamp(ApplyFXAA(uv, invRes, baseSdr, hdrOut, maxGammaPeak), vec3(0.0), vec3(maxGammaPeak));
+			vec3 nU = SampleDisplayColor(uv + vec2(0.0, -invRes.y), hdrOut, maxGammaPeak);
+			vec3 nD = SampleDisplayColor(uv + vec2(0.0,  invRes.y), hdrOut, maxGammaPeak);
+			vec3 nL = SampleDisplayColor(uv + vec2(-invRes.x, 0.0), hdrOut, maxGammaPeak);
+			vec3 nR = SampleDisplayColor(uv + vec2( invRes.x, 0.0), hdrOut, maxGammaPeak);
+			finalRgb = clamp(ApplyRCAS(finalRgb, nU, nD, nL, nR, 0.72, maxGammaPeak), vec3(0.0), vec3(maxGammaPeak));
+		}
+	}
+
+	if (hdrOut) {
+		imageStore(uOutHdrDisplay, px, vec4(clamp(finalRgb, vec3(0.0), vec3(maxGammaPeak)), 1.0));
+	} else {
+		imageStore(uOutDisplay, px, vec4(clamp(finalRgb, vec3(0.0), vec3(1.0)), 1.0));
+	}
+	if (zeroGl)
+		return;
+
+	// Un-jitter render-space UV when reading depth/normal so silhouettes stay 100% locked to upscaled models!
+	vec2 rendUV = dlssOn ? clamp(uv + 0.5 * ubo.jitterParams.xy, vec2(0.0), vec2(1.0)) : uv;
+	float depth = texture(uDepthIn, rendUV).r;
+	vec4 gn = texture(uNormalIn, rendUV);
+
+	bool isModel = (gn.w > 0.01);
+	float emitAmt = clamp(max(hdrC.r, max(hdrC.g, hdrC.b)) - 0.85, 0.0, 1.0);
+	// Encode terrain sun visibility [0..1] into meta [0.05..0.40] (strictly < 0.45) so explosion/ground decals receive exact Vulkan/RTX shadows!
+	float terrainSunVis = 1.0;
+	if (!isModel && depth < 0.9999) {
+		if ((flags & (VK_FLAG_RTX_SHADOWS | VK_FLAG_RTX_PATHTRACING)) != 0u) {
+			terrainSunVis = clamp(texture(uRtxVis, rendUV).a, 0.0, 1.0);
+		} else if (gn.w < -0.5) {
+			terrainSunVis = clamp(-gn.w - 1.0, 0.0, 1.0);
+		}
+	}
+	float meta = isModel ? (0.50 + 0.50 * emitAmt) : ((depth < 0.9999) ? (0.05 + 0.35 * terrainSunVis) : 0.0);
+	vec3 encN = (dot(gn.xyz, gn.xyz) > 0.01) ? (normalize(gn.xyz) * 0.5 + 0.5) : vec3(0.5, 1.0, 0.5);
+
+	imageStore(uOutDepth,   px, vec4(depth, 0.0, 0.0, 1.0));
+	imageStore(uOutNormal,  px, vec4(encN, meta));
+}

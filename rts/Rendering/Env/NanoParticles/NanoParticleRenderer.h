@@ -56,6 +56,9 @@ public:
 
 	void Draw(bool drawAboveWater, bool drawBelowWater, bool drawReflection, bool drawRefraction);
 
+	/// Collects visible nano-particle instances directly into a 64-byte-per-instance Vulkan SSBO buffer.
+	size_t CollectForVulkan(void* dstBuf, size_t maxInstances);
+
 	/// Adds this frame's visible particles to the shared projectile minimap buffer.
 	void DrawOnMinimap() const;
 
@@ -168,6 +171,7 @@ extern Renderer* renderer;
 
 /// Null-safe wrappers for the draw call sites.
 void Draw(bool drawAboveWater, bool drawBelowWater, bool drawReflection, bool drawRefraction);
+size_t CollectForVulkan(void* dstBuf, size_t maxInstances);
 void DrawOnMinimap();
 
 } // namespace NanoParticles

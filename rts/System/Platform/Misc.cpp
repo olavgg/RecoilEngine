@@ -41,6 +41,7 @@
 
 #if !defined(_WIN32)
 #include <dlfcn.h> // for dladdr(), dlopen()
+#include <fcntl.h> // for fcntl(), FD_CLOEXEC
 #include <pwd.h> // for getpw*()
 #include <sys/statvfs.h>
 #include <sys/types.h>
@@ -616,8 +617,8 @@ namespace Platform
 		// FIXME: stackoverflow.com/questions/843843/getshortpathname-unpredictable-results
 		const int length = GetShortPathName(nowide::widen(file).c_str(), &shortPathC[0], file.size() + 1);
 
-		if (length > 0 && length <= (file.size() + 1))
-			return nowide::narrow(shortPathC.data(), shortPathC.size());
+		if (length > 0 && length < static_cast<int>(shortPathC.size()))
+			return nowide::narrow(shortPathC.data(), static_cast<size_t>(length));
 		#endif
 
 		return file;
@@ -647,32 +648,107 @@ namespace Platform
 			ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
 			ZeroMemory(&pi, sizeof(pi));
 
-			// flatten args, i.e. from {"s0", "s1", "s2"} to "s0 s1 s2"
+			// Flatten args using Windows CommandLineToArgvW quoting rules so
+			// arguments containing spaces or quotes are preserved across CreateProcess.
+			auto quoteWinArg = [](const std::wstring& arg) -> std::wstring {
+				if (arg.find_first_of(L" \t\"") == std::wstring::npos)
+					return arg;
+				std::wstring out = L"\"";
+				size_t bs = 0;
+				for (wchar_t c : arg) {
+					if (c == L'\\') {
+						++bs;
+					} else if (c == L'"') {
+						out.append(bs * 2u + 1u, L'\\');
+						out.push_back(L'"');
+						bs = 0;
+					} else {
+						out.append(bs, L'\\');
+						out.push_back(c);
+						bs = 0;
+					}
+				}
+				out.append(bs * 2u, L'\\');
+				out.push_back(L'"');
+				return out;
+			};
 			std::wostringstream flatArgs;
+			bool firstArg = true;
 			for (const auto& arg : args) {
 				if (arg.empty())
 					break;
-
-				flatArgs << nowide::widen(arg) << ' ';
+				if (!firstArg)
+					flatArgs << L' ';
+				firstArg = false;
+				flatArgs << quoteWinArg(nowide::widen(arg));
 			}
-			flatArgs.seekp(-1, flatArgs.cur);
 
-			if (!CreateProcess(nullptr, flatArgs.str().data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi))
-				LOG("[%s] error %lu creating subprocess with arguments \"%s\"", __func__, GetLastError(), nowide::narrow(flatArgs.str()).c_str());
-
-			return execError;
+			std::wstring cmdLine = flatArgs.str();
+			if (!CreateProcess(nullptr, cmdLine.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+				LOG("[%s] error %lu creating subprocess with arguments \"%s\"", __func__, GetLastError(), nowide::narrow(cmdLine).c_str());
+				return execError;
+			}
+			CloseHandle(pi.hThread);
+			CloseHandle(pi.hProcess);
+			return nullptr;
 
 			#else
 
-			const auto pid = fork();
-			if (pid != 0) {
-				if (pid < 0)
-					LOG("[%s] error forking process", __func__);
-
-				return execError;
+			int errPipe[2] = { -1, -1 };
+			const bool hasPipe = (pipe(errPipe) == 0);
+			if (hasPipe) {
+				fcntl(errPipe[0], F_SETFD, FD_CLOEXEC);
+				fcntl(errPipe[1], F_SETFD, FD_CLOEXEC);
 			}
 
-			// The child (pid == 0) falls through to execvp below.
+			const auto pid = fork();
+			if (pid != 0) {
+				if (pid < 0) {
+					if (hasPipe) {
+						close(errPipe[0]);
+						close(errPipe[1]);
+					}
+					STRNCPY(execError, strerror(errno), sizeof(execError) - 1);
+					LOG("[%s] error forking process: %s", __func__, execError);
+					return execError;
+				}
+				if (hasPipe) {
+					close(errPipe[1]);
+					int childErrno = 0;
+					ssize_t nRead = 0;
+					do {
+						nRead = read(errPipe[0], &childErrno, sizeof(childErrno));
+					} while (nRead < 0 && errno == EINTR);
+					close(errPipe[0]);
+					if (nRead == static_cast<ssize_t>(sizeof(childErrno)) && childErrno != 0) {
+						STRNCPY(execError, strerror(childErrno), sizeof(execError) - 1);
+						LOG("[%s] child exec failed for \"%s\": %s (%d)", __func__, args[0].c_str(), execError, childErrno);
+						return execError;
+					}
+				}
+				return nullptr;
+			}
+
+			// Child (pid == 0): keep errPipe[1] open (FD_CLOEXEC closes it automatically on execvp success).
+			if (hasPipe)
+				close(errPipe[0]);
+
+			std::array<std::string, (sizeof(args) / sizeof(args[0])) + 1> childArgValues;
+			std::array<char*, (sizeof(args) / sizeof(args[0])) + 1> childArgPtrs = { nullptr };
+			for (size_t i = 0; i < args.size(); ++i) {
+				if (args[i].empty())
+					break;
+				childArgValues[i] = args[i];
+				childArgPtrs[i] = childArgValues[i].data();
+			}
+			execvp(args.front().c_str(), childArgPtrs.data());
+			const int execErr = errno;
+			if (hasPipe) {
+				ssize_t ignored = write(errPipe[1], &execErr, sizeof(execErr));
+				(void)ignored;
+				close(errPipe[1]);
+			}
+			_exit(127);
 			#endif
 		}
 

@@ -57,6 +57,10 @@ public:
 	bool UpdateAnimParams() override;
 
 	virtual int GetProjectilesCount() const = 0;
+	virtual bool GetDynamicLightParams(
+		float3& outPosA, float3& outPosB, float3& outColor,
+		float& outRadius, float& outIntensity, bool& outIsCapsule
+	) const { return false; }
 
 	// override WorldObject::SetVelocityAndSpeed so
 	// we can keep <dir> in sync with speed-vector

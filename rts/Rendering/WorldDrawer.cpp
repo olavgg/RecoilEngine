@@ -28,6 +28,8 @@
 #include "Rendering/SmoothHeightMeshDrawer.h"
 #include "Rendering/InMapDrawView.h"
 #include "Rendering/ShadowHandler.h"
+#include "Rendering/UniformConstants.h"
+#include "Rendering/Vulkan/VkRenderer.h"
 #include "Rendering/Map/InfoTexture/IInfoTextureHandler.h"
 #include "Rendering/Models/IModelParser.h"
 #include "Rendering/Models/3DModelVAO.hpp"
@@ -155,6 +157,7 @@ void CWorldDrawer::InitPost() const
 	{
 		ISky::GetSky()->SetupFog();
 	}
+	vkRenderer.Init();
 	lock = {}; //unlock
 }
 
@@ -212,6 +215,7 @@ void CWorldDrawer::Kill()
 	DepthBufferCopy::Kill();
 	LuaObjectDrawer::Kill();
 	SmoothHeightMeshDrawer::FreeInstance();
+	vkRenderer.Kill();
 
 	numUpdates = 0;
 }
@@ -223,20 +227,25 @@ void CWorldDrawer::Update(bool newSimFrame)
 {
 	SCOPED_TIMER("Update::WorldDrawer");
 
-	LuaObjectDrawer::Update(numUpdates == 0);
-	readMap->UpdateDraw(numUpdates == 0);
+	const bool vkActive = vkRenderer.IsActive();
+	const bool vkSkipForGen = vkActive && !newSimFrame && vkRenderer.IsNextFrameGenerated();
 
-	if (globalRendering->drawGround) {
-		ZoneScopedN("GroundDrawer::Update");
-		(readMap->GetGroundDrawer())->Update();
+	if (!vkSkipForGen) {
+		LuaObjectDrawer::Update(numUpdates == 0);
+		readMap->UpdateDraw(numUpdates == 0);
+
+		if (globalRendering->drawGround && (!vkActive || numUpdates == 0)) {
+			ZoneScopedN("GroundDrawer::Update");
+			(readMap->GetGroundDrawer())->Update();
+		}
+		// XXX: done in CGame, needs to get updated even when !doDrawWorld
+		// (it updates unitdrawpos which is used for maximized minimap too)
+		// unitDrawer->Update();
+		// lineDrawer.UpdateLineStipple();
+		CUnitDrawer::UpdateStatic();
+		CFeatureDrawer::UpdateStatic();
+		projectileDrawer->UpdateDrawFlags();
 	}
-	// XXX: done in CGame, needs to get updated even when !doDrawWorld
-	// (it updates unitdrawpos which is used for maximized minimap too)
-	// unitDrawer->Update();
-	// lineDrawer.UpdateLineStipple();
-	CUnitDrawer::UpdateStatic();
-	CFeatureDrawer::UpdateStatic();
-	projectileDrawer->UpdateDrawFlags();
 
 	if (newSimFrame) {
 		projectileDrawer->UpdateTextures();
@@ -261,13 +270,47 @@ void CWorldDrawer::Update(bool newSimFrame)
 void CWorldDrawer::GenerateIBLTextures() const
 {
 
-	if (shadowHandler.ShadowsLoaded()) {
+	if (shadowHandler.ShadowsLoaded() && !vkRenderer.HandlesShadows()) {
 		SCOPED_TIMER("Draw::World::CreateShadows");
 		SCOPED_GL_DEBUGGROUP("Draw::World::CreateShadows");
 
 		game->SetDrawMode(CGame::gameShadowDraw);
 		shadowHandler.CreateShadows();
 		game->SetDrawMode(CGame::gameNormalDraw);
+	} else if (shadowHandler.ShadowsLoaded() && vkRenderer.HandlesShadows()) {
+		// Clear OpenGL's unused $shadow depth texture to 1.0 once so BAR's GL4 decal shader doesn't
+		// self-darken to 0.5 everywhere; Vulkan/RTX shadows are composited onto decals in Draw().
+		static GLuint clearedShadowTex = 0;
+		const GLuint curShadowTex = shadowHandler.GetShadowTextureID();
+		if (curShadowTex != 0 && curShadowTex != clearedShadowTex) {
+			GLint prevFbo = 0;
+			glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevFbo);
+			GLuint tmpFbo = 0;
+			glGenFramebuffers(1, &tmpFbo);
+			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, tmpFbo);
+			glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, curShadowTex, 0);
+			glDrawBuffer(GL_NONE);
+			GLboolean prevDepthMask = GL_TRUE;
+			glGetBooleanv(GL_DEPTH_WRITEMASK, &prevDepthMask);
+			glDepthMask(GL_TRUE);
+			glClearDepth(1.0);
+			glClear(GL_DEPTH_BUFFER_BIT);
+			glDepthMask(prevDepthMask);
+			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+			glDeleteFramebuffers(1, &tmpFbo);
+			clearedShadowTex = curShadowTex;
+		}
+	}
+
+	if (vkRenderer.IsActive()) {
+		SCOPED_GL_DEBUGGROUP("Draw::World::UpdateMisc");
+		const bool sunDirUpd = ISky::GetSky()->GetLight()->Update();
+		const bool sunLightUpd = sunLighting->IsUpdated();
+		ISky::GetSky()->IsUpdated();
+		const bool waterUpd = waterRendering->IsUpdated();
+		if (sunDirUpd || sunLightUpd || waterUpd)
+			vkRenderer.NotifySunOrShadingChanged();
+		return;
 	}
 
 	{
@@ -317,8 +360,12 @@ void CWorldDrawer::Draw() const
 	SCOPED_GL_DEBUGGROUP("Draw::World");
 
 	const auto& sky = ISky::GetSky();
-	glClearColor(sky->fogColor.x, sky->fogColor.y, sky->fogColor.z, 0.0f);
-	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+	if (!vkRenderer.IsActive()) {
+		glClearColor(sky->fogColor.x, sky->fogColor.y, sky->fogColor.z, 0.0f);
+		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+	} else {
+		glClear(GL_STENCIL_BUFFER_BIT);
+	}
 
 	glDepthMask(GL_TRUE);
 	glEnable(GL_DEPTH_TEST);
@@ -326,6 +373,45 @@ void CWorldDrawer::Draw() const
 	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
 	camera->Update();
+
+	if (vkRenderer.RenderWorld()) {
+		UniformConstants::GetInstance().UpdateMatrices();
+		UniformConstants::GetInstance().Bind();
+		camera->LoadMatrices();
+		eventHandler.DrawPreDecals();
+		// Match OpenGL pre-unit overlay blend/depth state for BuildSquare, selection rings & range circles
+		glEnable(GL_BLEND);
+		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+		glDepthFunc(GL_LEQUAL);
+		{
+			SCOPED_GL_DEBUGGROUP("Draw::World::SelectedUnits");
+			selectedUnitsHandler.Draw();
+		}
+		eventHandler.DrawWorldPreUnit();
+		{
+			SCOPED_TIMER("Draw::OpaqueObjects::Debug");
+			SCOPED_GL_DEBUGGROUP("Draw::OpaqueObjects::Debug");
+			DebugColVolDrawer::Draw();
+			DebugVisibilityDrawer::DrawWorld();
+			pathDrawer->DrawAll();
+		}
+		DrawAlphaObjects();
+		if (globalRendering->drawWater && readMap->HasVisibleWater()) {
+			eventHandler.DrawWaterPost();
+		}
+		{
+			SCOPED_TIMER("Draw::World::DrawWorld");
+			SCOPED_GL_DEBUGGROUP("Draw::World::DrawWorld");
+#ifndef HEADLESS
+			vkRenderer.GetOverlayRenderer().MarkPostUnitPhase();
+#endif
+			eventHandler.DrawWorld();
+		}
+		DrawMiscObjects();
+		DrawBelowWaterOverlay();
+		glDisable(GL_FOG);
+		return;
+	}
 
 	DrawOpaqueObjects();
 	DrawAlphaObjects();
@@ -411,7 +497,7 @@ void CWorldDrawer::DrawAlphaObjects() const
 	static const double belowPlaneEq[4] = {0.0f, -1.0f, 0.0f, 0.0f};
 	static const double abovePlaneEq[4] = {0.0f,  1.0f, 0.0f, 0.0f};
 
-	const bool hasWaterRendering = globalRendering->drawWater && readMap->HasVisibleWater();
+	const bool hasWaterRendering = globalRendering->drawWater && readMap->HasVisibleWater() && !vkRenderer.HandlesWater();
 
 	{
 		SCOPED_TIMER("Draw::World::Models::Alpha");
@@ -425,15 +511,21 @@ void CWorldDrawer::DrawAlphaObjects() const
 			glEnable(GL_CLIP_PLANE3);
 		}
 
-		// draw alpha-objects below water surface (farthest)
-		unitDrawer->DrawAlphaPass(false);
-		featureDrawer->DrawAlphaPass(false);
+		// draw alpha-objects below water surface (farthest); Zero-GL Vulkan draws these natively in its HDR pass
+		if (!vkRenderer.IsActive()) {
+			unitDrawer->DrawAlphaPass(false);
+			featureDrawer->DrawAlphaPass(false);
+		}
 	}
 	{
 		SCOPED_TIMER("Draw::World::Particles");
 		SCOPED_GL_DEBUGGROUP("Draw::World::Particles");
-		projectileDrawer->DrawAlpha(!hasWaterRendering, true, false, false);
-		NanoParticles::Draw(!hasWaterRendering, true, false, false);
+		if (!vkRenderer.HandlesParticles())
+			projectileDrawer->DrawAlpha(!hasWaterRendering, true, false, false);
+		else
+			eventHandler.DrawWorldPreParticles(true, true, false, false);
+		if (!vkRenderer.HandlesNanoParticles())
+			NanoParticles::Draw(!hasWaterRendering, true, false, false);
 
 		if (hasWaterRendering)
 			glDisable(GL_CLIP_PLANE3);

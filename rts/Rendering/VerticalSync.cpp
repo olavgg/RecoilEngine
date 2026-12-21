@@ -7,6 +7,9 @@
 #include "System/SpringMath.h"
 #include "System/Config/ConfigHandler.h"
 #include "System/Log/ILog.h"
+#ifndef HEADLESS
+#include "Vulkan/VkRenderer.h"
+#endif
 
 #include <SDL_video.h>
 
@@ -49,8 +52,13 @@ void CVerticalSync::ConfigNotify(const std::string& key, const std::string& valu
 
 void CVerticalSync::Toggle()
 {
+	int curInterval = SDL_GL_GetSwapInterval();
+#ifndef HEADLESS
+	if (vkRenderer.IsZeroGLMode())
+		curInterval = interval;
+#endif
 	// no-arg switch, select smallest interval
-	switch (std::clamp(SDL_GL_GetSwapInterval(), -1, 1)) {
+	switch (std::clamp(curInterval, -1, 1)) {
 		case -1: { SetInterval( 0); } break;
 		case  0: { SetInterval(+1); } break;
 		case +1: { SetInterval(-1); } break;
@@ -70,6 +78,13 @@ void CVerticalSync::SetInterval(int i)
 
 	#if defined HEADLESS
 	return;
+	#else
+	if (vkRenderer.IsZeroGLMode()) {
+		effectiveInterval = interval;
+		const char* modeName = (interval < 0) ? "adaptive" : ((interval > 0) ? "standard" : "disabled");
+		LOG("[VSync::%s] interval=%d (%s, Vulkan swapchain)", __func__, interval, modeName);
+		return;
+	}
 	#endif
 
 	// adaptive (delay swap iff frame-rate > vblank-rate)

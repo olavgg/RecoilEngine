@@ -1,0 +1,120 @@
+#version 460
+/* This file is part of the Spring engine (GPL v2 or later), see LICENSE.html */
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_mesh_shader : require
+#extension GL_EXT_nonuniform_qualifier : require
+#include "vk_common.glsl"
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uBindlessTex[];
+layout(set = 1, binding = 0) uniform FrameUBOBinding { FrameUBOData ubo; };
+
+struct TerrainTaskPayload {
+	// Packed: [31:28]=stitchMask (4b), [27:24]=lod (4b), [23:12]=patchZ (12b), [11:0]=patchX (12b)
+	uint patchData[32];
+};
+taskPayloadSharedEXT TerrainTaskPayload payload;
+
+shared uint sVisibleCount;
+
+vec2 AlignHeightUV(vec2 mapUV, vec2 hmSize) {
+	return (clamp(mapUV, vec2(0.0), vec2(1.0)) * (hmSize - 1.0) + 0.5) / hmSize;
+}
+
+uint CalcBasePatchLod(uint px, uint pz, uint hSlot, vec2 hmSize, vec2 mapQuads) {
+	// Crack-free adaptive LOD for default raster terrain (8x8 heightmap quads per patch):
+	// Near/cliffs = lod 8 (exact 1:1 8-elmo heightmap!), mid = lod 4 (2x), far = lod 2 (4x).
+	// Distance thresholds are 1600 elmos apart (> max 64+900 neighbor delta), guaranteeing max 2:1 ratio across every edge!
+	vec2 quadCenter = min((vec2(px, pz) + 0.5) * 8.0, mapQuads);
+	vec2 uvC = quadCenter / max(mapQuads, vec2(1.0));
+	vec2 duv = vec2(4.0) / max(mapQuads, vec2(1.0));
+	float hC = textureLod(uBindlessTex[nonuniformEXT(hSlot)], AlignHeightUV(uvC, hmSize), 0.0).r;
+	float hL = textureLod(uBindlessTex[nonuniformEXT(hSlot)], AlignHeightUV(uvC - vec2(duv.x, 0.0), hmSize), 0.0).r;
+	float hR = textureLod(uBindlessTex[nonuniformEXT(hSlot)], AlignHeightUV(uvC + vec2(duv.x, 0.0), hmSize), 0.0).r;
+	float hD = textureLod(uBindlessTex[nonuniformEXT(hSlot)], AlignHeightUV(uvC - vec2(0.0, duv.y), hmSize), 0.0).r;
+	float hU = textureLod(uBindlessTex[nonuniformEXT(hSlot)], AlignHeightUV(uvC + vec2(0.0, duv.y), hmSize), 0.0).r;
+	float slopeSpan = max(max(abs(hL - hC), abs(hR - hC)), max(abs(hD - hC), abs(hU - hC)));
+	vec2 centerXZ = uvC * ubo.mapSize.xy;
+	float dist = length(vec3(centerXZ.x, hC, centerXZ.y) - ubo.cameraPos.xyz);
+	float effDist = dist - min(slopeSpan * 28.0, 900.0);
+	if (effDist < 1500.0) return 8u;
+	if (effDist < 3100.0) return 4u;
+	return 2u;
+}
+
+bool AabbOutsideFrustum(vec3 bmin, vec3 bmax) {
+	for (int i = 0; i < 6; ++i) {
+		vec4 p = ubo.frustumPlanes[i];
+		vec3 pVert = mix(bmin, bmax, greaterThanEqual(p.xyz, vec3(0.0)));
+		if (dot(p.xyz, pVert) + p.w < 0.0)
+			return true;
+	}
+	return false;
+}
+
+void main() {
+	uint tid = gl_LocalInvocationID.x;
+	uint patchX = gl_WorkGroupID.x * 32u + tid;
+	uint patchZ = gl_WorkGroupID.y;
+
+	if (tid == 0u) {
+		sVisibleCount = 0u;
+	}
+	barrier();
+
+	uint hSlot = ubo.featureFlags.z;
+	vec2 hmSize = vec2(textureSize(uBindlessTex[nonuniformEXT(hSlot)], 0));
+	uvec2 mapQuadsU = max(uvec2(hmSize) - uvec2(1u), uvec2(1u));
+	vec2 mapQuads = vec2(mapQuadsU);
+
+	bool isWaterRefl = (ubo.waterClipPlane.y > 0.5);
+	uint patchSpanQuads = 8u;
+	uint patchesX = (mapQuadsU.x + patchSpanQuads - 1u) / patchSpanQuads;
+	uint patchesZ = (mapQuadsU.y + patchSpanQuads - 1u) / patchSpanQuads;
+
+	if (patchX < patchesX && patchZ < patchesZ) {
+		vec2 quadToWorld = ubo.mapSize.xy / max(mapQuads, vec2(1.0));
+		vec2 minXZ = vec2(patchX * patchSpanQuads, patchZ * patchSpanQuads) * quadToWorld;
+		vec2 maxXZ = min(vec2((patchX + 1u) * patchSpanQuads, (patchZ + 1u) * patchSpanQuads), mapQuads) * quadToWorld;
+		vec3 bmin = vec3(minXZ.x, ubo.heightBounds.x, minXZ.y);
+		vec3 bmax = vec3(maxXZ.x, ubo.heightBounds.y, maxXZ.y);
+
+		if (!AabbOutsideFrustum(bmin, bmax)) {
+			bool keepPatch = true;
+			uint lod = 8u;
+			uint stitchMask = 0u;
+			if (isWaterRefl) {
+				// Fast reflection pass: cull fully submerged patches and render hills/cliffs at uniform lod=2 (16x faster!)
+				vec2 uvMin = vec2(patchX * 8u, patchZ * 8u) / max(mapQuads, vec2(1.0));
+				vec2 uvMax = min(vec2((patchX + 1u) * 8u, (patchZ + 1u) * 8u), mapQuads) / max(mapQuads, vec2(1.0));
+				vec2 uvMid = 0.5 * (uvMin + uvMax);
+				float maxH = textureLod(uBindlessTex[nonuniformEXT(hSlot)], AlignHeightUV(uvMid, hmSize), 0.0).r;
+				maxH = max(maxH, textureLod(uBindlessTex[nonuniformEXT(hSlot)], AlignHeightUV(vec2(uvMin.x, uvMin.y), hmSize), 0.0).r);
+				maxH = max(maxH, textureLod(uBindlessTex[nonuniformEXT(hSlot)], AlignHeightUV(vec2(uvMax.x, uvMin.y), hmSize), 0.0).r);
+				maxH = max(maxH, textureLod(uBindlessTex[nonuniformEXT(hSlot)], AlignHeightUV(vec2(uvMin.x, uvMax.y), hmSize), 0.0).r);
+				maxH = max(maxH, textureLod(uBindlessTex[nonuniformEXT(hSlot)], AlignHeightUV(vec2(uvMax.x, uvMax.y), hmSize), 0.0).r);
+				if (maxH < -6.0) {
+					keepPatch = false;
+				} else {
+					lod = 2u;
+				}
+			} else {
+				lod = CalcBasePatchLod(patchX, patchZ, hSlot, hmSize, mapQuads);
+				if (lod > 2u) {
+					if (patchX > 0u && CalcBasePatchLod(patchX - 1u, patchZ, hSlot, hmSize, mapQuads) < lod) stitchMask |= 1u;
+					if (patchX + 1u < patchesX && CalcBasePatchLod(patchX + 1u, patchZ, hSlot, hmSize, mapQuads) < lod) stitchMask |= 2u;
+					if (patchZ > 0u && CalcBasePatchLod(patchX, patchZ - 1u, hSlot, hmSize, mapQuads) < lod) stitchMask |= 4u;
+					if (patchZ + 1u < patchesZ && CalcBasePatchLod(patchX, patchZ + 1u, hSlot, hmSize, mapQuads) < lod) stitchMask |= 8u;
+				}
+			}
+			if (keepPatch) {
+				uint slot = atomicAdd(sVisibleCount, 1u);
+				payload.patchData[slot] = (stitchMask << 28u) | (lod << 24u) | ((patchZ & 0xFFFu) << 12u) | (patchX & 0xFFFu);
+			}
+		}
+	}
+
+	barrier();
+	EmitMeshTasksEXT(sVisibleCount, 1u, 1u);
+}
