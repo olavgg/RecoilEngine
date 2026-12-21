@@ -2,8 +2,10 @@
 
 #include <cstring> // mem{set,cpy}
 
+#include "fmt/printf.h"
 #include "xsimd/xsimd.hpp"
 #include "SMFReadMap.h"
+#include "SMFMapCache.h"
 #include "SMFGroundTextures.h"
 #include "SMFGroundDrawer.h"
 #include "SMFFormat.h"
@@ -11,6 +13,7 @@
 #include "Map/Ground.h"
 #include "Game/Camera.h"
 #include "Game/CameraHandler.h"
+#include "Game/GameSetup.h"
 #include "Game/LoadScreen.h"
 #include "Rendering/GlobalRendering.h"
 #include "Rendering/Env/WaterRendering.h"
@@ -25,11 +28,14 @@
 #include "Rendering/Shaders/ShaderHandler.h"
 #include "Rendering/Shaders/Shader.h"
 #include "Rendering/Map/InfoTexture/IInfoTextureHandler.h"
+#include "Rendering/Textures/AtlasCache.h"
 #include "Rendering/Textures/Bitmap.h"
 #include "System/Config/ConfigHandler.h"
 #include "System/EventHandler.h"
 #include "System/Exceptions.h"
 #include "System/FileSystem/FileHandler.h"
+#include "System/FileSystem/FileSystem.h"
+#include "System/Platform/byteorder.h"
 #include "System/Threading/ThreadPool.h"
 #include "System/SpringMath.h"
 #include "System/SafeUtil.h"
@@ -44,6 +50,8 @@ using std::max;
 CONFIG(bool, GroundNormalTextureHighPrecision).deprecated(true);
 CONFIG(float, SMFTexAniso).defaultValue(4.0f).minimumValue(0.0f);
 CONFIG(float, SSMFTexAniso).defaultValue(4.0f).minimumValue(0.0f);
+CONFIG(bool, UseMapFastCache).defaultValue(true).description("Cache decoded map tiles and textures locally for fast repeat map loads.");
+CONFIG(int, MapFastCacheMaxSizeMB).defaultValue(2048).minimumValue(256).maximumValue(32768).description("Maximum disk size (MB) of the local fast map cache.");
 
 
 
@@ -62,8 +70,25 @@ CSMFReadMap::CSMFReadMap(const std::string& mapName): CEventClient("[CSMFReadMap
 
 	//auto lock = CLoadLock::GetUniqueLock();
 
+	SMFMapCache::RefreshConfigCache();
+	mapCacheKey = SMFMapCache::GetCurrentMapKey();
+	SMFMapCache::TouchMapDir(mapCacheKey);
+
 	mapFile.Close();
-	mapFile.Open(mapName);
+	{
+		// Only serve or write the map-keyed .smf cache when neither a loose raw file
+		// nor a mod/mutator archive overrides the map's .smf.
+		const bool smfOverridden = CFileHandler::FileExists(mapName, SPRING_VFS_RAW)
+			|| CFileHandler::FileExists(mapName, SPRING_VFS_MOD);
+		std::vector<std::uint8_t> cachedSmf;
+		if (!smfOverridden && SMFMapCache::TryLoadSmf(mapCacheKey, cachedSmf)) {
+			mapFile.OpenFromBuffer(mapName, std::move(cachedSmf));
+		} else {
+			mapFile.Open(mapName);
+			if (!smfOverridden && mapFile.GetFileHandler()->IsBuffered())
+				SMFMapCache::SaveSmf(mapCacheKey, mapFile.GetFileHandler()->GetBuffer());
+		}
+	}
 
 	haveSpecularTexture = !(mapInfo->smf.specularTexName.empty());
 	haveSplatDetailDistribTexture = (!mapInfo->smf.splatDetailTexName.empty() && !mapInfo->smf.splatDistrTexName.empty());
@@ -80,32 +105,331 @@ CSMFReadMap::CSMFReadMap(const std::string& mapName): CEventClient("[CSMFReadMap
 
 	ParseHeader();
 	LoadHeightMap();
+	mapFile.ReadFeatureInfo();
+
+	// Launch async decompression of .smt tiles, skybox, and SMF rendering textures
+	// before CReadMap::Initialize() and Game::LoadDefs() so heavy LZMA2 / image decodes
+	// overlap with heightmap init, gamedata, radar icon, and sound loading.
+	StartAsyncTilePrefetch();
+	ISky::StartAsyncSkyBoxPreload();
+	StartAsyncMapTexturesPrefetch();
+
 	CReadMap::Initialize();
 
 	ConfigureTexAnisotropyLevels();
 	{
+		CBitmap minimapBM;
+		const bool minimapOk = !mapInfo->smf.minimapTexName.empty()
+			&& SMFMapCache::LoadBitmapCached(mapCacheKey, mapInfo->smf.minimapTexName, minimapBM);
+
 		auto lock = CLoadLock::GetUniqueLock();
 
-		LoadMinimap();
-
-		CreateSpecularTex();
-		CreateSplatDetailTextures();
-		CreateGrassTex();
-		CreateDetailTex();
+		LoadMinimap(&minimapBM, minimapOk);
 		CreateShadingTex();
 		CreateNormalTex();
 		CreateHeightMapTex();
 		CreateShadingGL();
 	}
-
-	mapFile.ReadFeatureInfo();
 }
 
 CSMFReadMap::~CSMFReadMap()
 {
+	if (prefetchedTilesFuture.valid())
+		prefetchedTilesFuture.wait();
+	WaitPrefetchedTextures();
+
 	shadingFBO = nullptr;
 	shaderHandler->ReleaseProgramObject("[CSMFReadMap]", "ShadingShader");
 	mapFile.Close();
+}
+
+void CSMFReadMap::StartAsyncMapTexturesPrefetch()
+{
+	std::vector<std::pair<int, std::string>> jobs;
+	jobs.reserve(SLOT_COUNT);
+
+	auto enqueue = [&jobs](int slot, const std::string& texName) {
+		if (!texName.empty())
+			jobs.emplace_back(slot, texName);
+	};
+
+	if (haveSpecularTexture) {
+		enqueue(SLOT_SPECULAR,        mapInfo->smf.specularTexName);
+		enqueue(SLOT_SKY_REFLECT,     mapInfo->smf.skyReflectModTexName);
+		enqueue(SLOT_BLEND_NORMALS,   mapInfo->smf.blendNormalsTexName);
+		enqueue(SLOT_LIGHT_EMISSION,  mapInfo->smf.lightEmissionTexName);
+		enqueue(SLOT_PARALLAX_HEIGHT, mapInfo->smf.parallaxHeightTexName);
+	}
+	if (haveSplatDetailDistribTexture || haveSplatNormalDistribTexture) {
+		enqueue(SLOT_SPLAT_DETAIL, mapInfo->smf.splatDetailTexName);
+		enqueue(SLOT_SPLAT_DISTR,  mapInfo->smf.splatDistrTexName);
+		if (haveSplatNormalDistribTexture) {
+			for (size_t i = 0; i < mapInfo->smf.splatDetailNormalTexNames.size() && i < NUM_SPLAT_DETAIL_NORMALS; ++i) {
+				enqueue(SLOT_SPLAT_NORMAL_0 + static_cast<int>(i), mapInfo->smf.splatDetailNormalTexNames[i]);
+			}
+		}
+	}
+	enqueue(SLOT_GRASS,  mapInfo->smf.grassShadingTexName);
+	enqueue(SLOT_DETAIL, mapInfo->smf.detailTexName);
+
+	prefetchedMapTexFutures.clear();
+	prefetchedMapTexFutures.reserve(jobs.size());
+
+	// Cap total bitmap pool bytes held by prefetched textures to 1/3 of TextureMemPoolSize
+	// so minimap, radar icons, and skybox always have generous headroom. Any texture beyond
+	// the budget (or hitting std::bad_alloc) is deferred and decoded one-at-a-time in
+	// FinalizePrefetchedTextures() after all preloaded bitmaps have been uploaded and freed.
+	static constexpr size_t MAX_ASYNC_MAP_TEX_WORKERS = 4u;
+	const int poolMB = (configHandler != nullptr) ? std::max(64, configHandler->GetInt("TextureMemPoolSize")) : 512;
+	const size_t maxPrefetchBytes = static_cast<size_t>(std::max(32, poolMB / 3)) * 1024u * 1024u;
+	auto heldBytes = std::make_shared<std::atomic<size_t>>(0u);
+	auto sharedJobs = std::make_shared<std::vector<std::pair<int, std::string>>>(std::move(jobs));
+	auto nextIdx = std::make_shared<std::atomic<size_t>>(0u);
+	const size_t numWorkers = std::min(MAX_ASYNC_MAP_TEX_WORKERS, sharedJobs->size());
+
+	for (size_t w = 0; w < numWorkers; ++w) {
+		prefetchedMapTexFutures.push_back(std::async(std::launch::async, [sharedJobs, nextIdx, heldBytes, maxPrefetchBytes, key = mapCacheKey]() {
+			std::vector<PrefetchedMapTex> batch;
+			while (true) {
+				const size_t idx = nextIdx->fetch_add(1u, std::memory_order_relaxed);
+				if (idx >= sharedJobs->size())
+					break;
+				PrefetchedMapTex res;
+				res.slot = (*sharedJobs)[idx].first;
+				res.texName = (*sharedJobs)[idx].second;
+				if (heldBytes->load(std::memory_order_relaxed) >= maxPrefetchBytes) {
+					res.deferred = true;
+					batch.push_back(std::move(res));
+					continue;
+				}
+				try {
+					res.bitmap = std::make_shared<CBitmap>();
+					res.ok = SMFMapCache::LoadBitmapCached(key, res.texName, *res.bitmap);
+					if (res.ok && !res.bitmap->Empty()) {
+						const size_t sz = res.bitmap->GetMemSize();
+						const size_t prev = heldBytes->fetch_add(sz, std::memory_order_relaxed);
+						if (prev > 0 && prev + sz > maxPrefetchBytes) {
+							heldBytes->fetch_sub(sz, std::memory_order_relaxed);
+							res.bitmap.reset();
+							res.ok = false;
+							res.deferred = true;
+						}
+					}
+				} catch (const std::bad_alloc&) {
+					res.bitmap.reset();
+					res.ok = false;
+					res.deferred = true;
+				}
+				batch.push_back(std::move(res));
+			}
+			return batch;
+		}));
+	}
+}
+
+void CSMFReadMap::WaitPrefetchedTextures()
+{
+	for (auto& fut : prefetchedMapTexFutures) {
+		if (fut.valid())
+			fut.wait();
+	}
+	prefetchedMapTexFutures.clear();
+}
+
+void CSMFReadMap::FinalizePrefetchedTextures()
+{
+	if (mapTexturesFinalized)
+		return;
+	mapTexturesFinalized = true;
+
+	const spring_time t0 = spring_gettime();
+	std::array<CBitmap, SLOT_COUNT> preloadedBMs;
+	std::array<bool, SLOT_COUNT> preloadedOk{};
+	std::array<bool, SLOT_COUNT> preloadedDeferred{};
+	bool anyDeferred = false;
+
+	for (auto& fut : prefetchedMapTexFutures) {
+		if (!fut.valid())
+			continue;
+		std::vector<PrefetchedMapTex> batch = fut.get();
+		for (auto& res : batch) {
+			if (res.slot < 0 || res.slot >= SLOT_COUNT)
+				continue;
+			if (res.deferred) {
+				preloadedDeferred[res.slot] = true;
+				anyDeferred = true;
+			} else if (res.bitmap != nullptr) {
+				preloadedBMs[res.slot] = std::move(*res.bitmap);
+				preloadedOk[res.slot] = res.ok;
+			}
+		}
+	}
+	prefetchedMapTexFutures.clear();
+	LobbyPreloader::CancelPending();
+	const spring_time t1 = spring_gettime();
+
+	// Pass 0 uploads and immediately frees every prefetched bitmap so the bitmap pool is
+	// completely empty before Pass 1 decodes any budget-deferred or OOM-retried textures one by one.
+	CreateSpecularTex(&preloadedBMs[SLOT_SPECULAR], &preloadedOk[SLOT_SPECULAR], &preloadedDeferred[SLOT_SPECULAR], false);
+	const spring_time t2 = spring_gettime();
+	CreateSplatDetailTextures(&preloadedBMs[SLOT_SPLAT_DETAIL], &preloadedOk[SLOT_SPLAT_DETAIL], &preloadedDeferred[SLOT_SPLAT_DETAIL], false);
+	const spring_time t3 = spring_gettime();
+	CreateGrassTex(&preloadedBMs[SLOT_GRASS], preloadedOk[SLOT_GRASS], preloadedDeferred[SLOT_GRASS], false);
+	CreateDetailTex(&preloadedBMs[SLOT_DETAIL], preloadedOk[SLOT_DETAIL], preloadedDeferred[SLOT_DETAIL], false);
+
+	if (anyDeferred) {
+		CreateSpecularTex(nullptr, nullptr, &preloadedDeferred[SLOT_SPECULAR], true);
+		CreateSplatDetailTextures(nullptr, nullptr, &preloadedDeferred[SLOT_SPLAT_DETAIL], true);
+		CreateGrassTex(nullptr, false, preloadedDeferred[SLOT_GRASS], true);
+		CreateDetailTex(nullptr, false, preloadedDeferred[SLOT_DETAIL], true);
+	}
+	SMFMapCache::EnforceCacheBudget(mapCacheKey);
+	const spring_time t4 = spring_gettime();
+
+	LOG("[CSMFReadMap::%s] wait=%.1fms specular=%.1fms splat=%.1fms grass+detail=%.1fms",
+		__func__,
+		(t1 - t0).toMilliSecsf(),
+		(t2 - t1).toMilliSecsf(),
+		(t3 - t2).toMilliSecsf(),
+		(t4 - t3).toMilliSecsf());
+}
+
+void CSMFReadMap::StartAsyncTilePrefetch()
+{
+	const SMFHeader& header = mapFile.GetHeader();
+	if ((mapDims.mapx != header.mapx) || (mapDims.mapy != header.mapy) || (tileCount <= 0))
+		return;
+
+	CFileHandler* ifs = mapFile.GetFileHandler();
+	if (ifs == nullptr)
+		return;
+
+	ifs->Seek(header.tilesPtr);
+
+	MapTileHeader tileHeader;
+	CSMFMapFile::ReadMapTileHeader(tileHeader, *ifs);
+
+	struct SmtReadJob {
+		std::string primaryPath;
+		std::string fallbackPath;
+		int numSmallTiles = 0;
+		int fileIndex = 0;
+	};
+
+	std::vector<SmtReadJob> jobs;
+	jobs.reserve(std::max(0, tileHeader.numTileFiles));
+
+	const std::string& smfDir = FileSystem::GetDirectory(gameSetup->MapFileName());
+	const CMapInfo::smf_t& smf = mapInfo->smf;
+	const bool smtHeaderOverride = (!smf.smtFileNames.empty() && smf.smtFileNames.size() == static_cast<size_t>(tileHeader.numTileFiles));
+
+	for (int a = 0; a < tileHeader.numTileFiles; ++a) {
+		int numSmallTiles = 0;
+		char fileNameBuffer[256] = {0};
+
+		ifs->Read(&numSmallTiles, sizeof(int));
+		ifs->ReadString(&fileNameBuffer[0], sizeof(char) * (sizeof(fileNameBuffer) - 1));
+		swabDWordInPlace(numSmallTiles);
+
+		const std::string smtFileName = fileNameBuffer;
+		const std::string primaryPath = (!smtHeaderOverride) ? (smfDir + smtFileName) : (smfDir + smf.smtFileNames[a]);
+		const std::string fallbackPath = (!smtHeaderOverride) ? smtFileName : smf.smtFileNames[a];
+		jobs.push_back({primaryPath, fallbackPath, numSmallTiles, a});
+	}
+
+	std::vector<int> localTileMap(tileCount);
+	ifs->Read(localTileMap.data(), tileCount * sizeof(int));
+	for (int i = 0; i < tileCount; ++i) {
+		swabDWordInPlace(localTileMap[i]);
+	}
+
+	const int totalTiles = tileHeader.numTiles;
+	const size_t expectedTilesBytes = static_cast<size_t>(totalTiles) * SMALL_TILE_SIZE;
+	const size_t expectedTileMapCount = static_cast<size_t>(tileCount);
+	uint64_t smtFilesHash = 14695981039346656037ull;
+	bool hasRawSmtOverride = false;
+	for (const auto& job : jobs) {
+		smtFilesHash = SMFMapCache::HashString64(job.primaryPath, smtFilesHash);
+		smtFilesHash = SMFMapCache::HashString64(job.fallbackPath, smtFilesHash);
+		smtFilesHash = SMFMapCache::HashU64(static_cast<uint64_t>(job.numSmallTiles), smtFilesHash);
+		if (CFileHandler::FileExists(job.primaryPath, SPRING_VFS_RAW)
+			|| CFileHandler::FileExists(job.fallbackPath, SPRING_VFS_RAW)
+			|| CFileHandler::FileExists(job.primaryPath, SPRING_VFS_MOD)
+			|| CFileHandler::FileExists(job.fallbackPath, SPRING_VFS_MOD))
+			hasRawSmtOverride = true;
+	}
+	prefetchedTilesFuture = std::async(std::launch::async, [jobs = std::move(jobs), localTileMap = std::move(localTileMap), key = mapCacheKey, expectedTilesBytes, expectedTileMapCount, smtFilesHash, hasRawSmtOverride]() mutable {
+		PrefetchedTiles out;
+
+		if (!hasRawSmtOverride && SMFMapCache::TryLoadTiles(key, expectedTilesBytes, expectedTileMapCount, smtFilesHash, out.tiles, out.tileMap)) {
+			out.valid = true;
+			return out;
+		}
+
+		out.tiles.assign(expectedTilesBytes, 0);
+		out.tileMap = std::move(localTileMap);
+
+		size_t curTile = 0;
+		bool hadMissingTileFile = false;
+		for (const auto& job : jobs) {
+			std::string usedPath = job.primaryPath;
+			CFileHandler tileFile(usedPath);
+			if (!tileFile.FileExists()) {
+				usedPath = job.fallbackPath;
+				tileFile.Open(usedPath);
+			}
+
+			if (!tileFile.FileExists()) {
+				hadMissingTileFile = true;
+				LOG_L(L_WARNING,
+					"[SMFGroundTextures::LoadTiles] could not find .smt tile-file %d (\"%s\"; ALL %d SMALL TILES WILL BE MADE RED)",
+					job.fileIndex, usedPath.c_str(), job.numSmallTiles
+				);
+				std::memset(&out.tiles[curTile * SMALL_TILE_SIZE], 0xaa, static_cast<size_t>(job.numSmallTiles) * SMALL_TILE_SIZE);
+				curTile += static_cast<size_t>(job.numSmallTiles);
+				continue;
+			}
+
+			TileFileHeader tfh;
+			CSMFMapFile::ReadMapTileFileHeader(tfh, tileFile);
+
+			if (std::strcmp(tfh.magic, "spring tilefile") != 0 || tfh.version != 1 || tfh.tileSize != 32 || tfh.compressionType != 1) {
+				out.errorMsg = fmt::sprintf(
+					"[SMFGroundTextures::LoadTiles] tile-file %d (path=\"%s\" magic=\"%s\" version=%d tileSize=%d comprType=%d) does not match .smt format",
+					job.fileIndex, usedPath.c_str(), tfh.magic, tfh.version, tfh.tileSize, tfh.compressionType
+				);
+				return out;
+			}
+
+			tileFile.Read(&out.tiles[curTile * SMALL_TILE_SIZE], static_cast<size_t>(job.numSmallTiles) * SMALL_TILE_SIZE);
+			curTile += static_cast<size_t>(job.numSmallTiles);
+		}
+
+		if (!hadMissingTileFile && !hasRawSmtOverride) {
+			SMFMapCache::SaveTiles(key, smtFilesHash, out.tiles, out.tileMap);
+			SMFMapCache::EnforceCacheBudget(key);
+		}
+
+		out.valid = true;
+		return out;
+	});
+}
+
+bool CSMFReadMap::TakePrefetchedTiles(std::vector<char>& outTiles, std::vector<int>& outTileMap)
+{
+	if (!prefetchedTilesFuture.valid())
+		return false;
+
+	PrefetchedTiles res = prefetchedTilesFuture.get();
+	if (!res.errorMsg.empty())
+		throw content_error(res.errorMsg);
+
+	if (!res.valid)
+		return false;
+
+	outTiles = std::move(res.tiles);
+	outTileMap = std::move(res.tileMap);
+	return true;
 }
 
 
@@ -158,15 +482,23 @@ void CSMFReadMap::LoadHeightMap()
 }
 
 
-void CSMFReadMap::LoadMinimap()
+void CSMFReadMap::LoadMinimap(CBitmap* preloadedBM, bool preloadedOk)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
-	CBitmap minimapTexBM;
+	if (preloadedBM != nullptr) {
+		if (preloadedOk) {
+			minimapTex.SetRawTexID(preloadedBM->CreateTexture());
+			minimapTex.SetRawSize(int2(preloadedBM->xsize, preloadedBM->ysize));
+			return;
+		}
+	} else {
+		CBitmap minimapTexBM;
 
-	if (minimapTexBM.Load(mapInfo->smf.minimapTexName)) {
-		minimapTex.SetRawTexID(minimapTexBM.CreateTexture());
-		minimapTex.SetRawSize(int2(minimapTexBM.xsize, minimapTexBM.ysize));
-		return;
+		if (minimapTexBM.Load(mapInfo->smf.minimapTexName)) {
+			minimapTex.SetRawTexID(minimapTexBM.CreateTexture());
+			minimapTex.SetRawSize(int2(minimapTexBM.xsize, minimapTexBM.ysize));
+			return;
+		}
 	}
 
 	// the minimap is a static texture
@@ -189,81 +521,131 @@ void CSMFReadMap::LoadMinimap()
 	}
 }
 
-void CSMFReadMap::CreateSpecularTex()
+void CSMFReadMap::CreateSpecularTex(CBitmap* preloadedBMs, const bool* preloadedOk, const bool* deferred, bool deferredPass)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
 	if (!haveSpecularTexture)
 		return;
 
-	{
-		CBitmap specularTexBM;
+	auto shouldRun = [&](int idx) -> bool {
+		if (deferred == nullptr)
+			return !deferredPass;
+		return deferredPass ? deferred[idx] : !deferred[idx];
+	};
+	auto loadSafe = [&](const std::string& name, CBitmap& bm) -> bool {
+		try {
+			return SMFMapCache::LoadBitmapCached(mapCacheKey, name, bm);
+		} catch (const std::bad_alloc&) {
+			bm = CBitmap();
+			return false;
+		}
+	};
+
+	if (shouldRun(0)) {
+		CBitmap fallbackBM;
+		CBitmap& specularTexBM = (preloadedBMs != nullptr) ? preloadedBMs[0] : fallbackBM;
+		const bool ok = (preloadedBMs != nullptr) ? preloadedOk[0] : loadSafe(mapInfo->smf.specularTexName, specularTexBM);
 
 		// maps wants specular lighting, but no moderation
-		if (!specularTexBM.Load(mapInfo->smf.specularTexName)) {
+		if (!ok) {
 			LOG_L(L_WARNING, "[CSMFReadMap::%s] Invalid SMF specularTex %s. Creating fallback texture", __func__, mapInfo->smf.specularTexName.c_str());
 			specularTexBM.AllocDummy(SColor(255, 255, 255, 255));
 		}
 
-		specularTex.SetRawTexID(specularTexBM.CreateTexture());
+		specularTex.SetRawTexID(AtlasCache::CreateMapTextureCached(mapCacheKey, mapInfo->smf.specularTexName, specularTexBM));
 		specularTex.SetRawSize(int2(specularTexBM.xsize, specularTexBM.ysize));
+		if (preloadedBMs != nullptr)
+			preloadedBMs[0] = CBitmap();
 	}
 
-	{
-		CBitmap skyReflectModTexBM;
+	if (shouldRun(1)) {
+		CBitmap fallbackBM;
+		CBitmap& skyReflectModTexBM = (preloadedBMs != nullptr) ? preloadedBMs[1] : fallbackBM;
+		const bool ok = (preloadedBMs != nullptr) ? preloadedOk[1] : loadSafe(mapInfo->smf.skyReflectModTexName, skyReflectModTexBM);
 
 		// no default 1x1 textures for these
-		if (skyReflectModTexBM.Load(mapInfo->smf.skyReflectModTexName)) {
-			skyReflectModTex.SetRawTexID(skyReflectModTexBM.CreateTexture());
+		if (ok) {
+			skyReflectModTex.SetRawTexID(AtlasCache::CreateMapTextureCached(mapCacheKey, mapInfo->smf.skyReflectModTexName, skyReflectModTexBM));
 			skyReflectModTex.SetRawSize(int2(skyReflectModTexBM.xsize, skyReflectModTexBM.ysize));
 		}
+		if (preloadedBMs != nullptr)
+			preloadedBMs[1] = CBitmap();
 	}
 
-	{
-		CBitmap blendNormalsTexBM;
+	if (shouldRun(2)) {
+		CBitmap fallbackBM;
+		CBitmap& blendNormalsTexBM = (preloadedBMs != nullptr) ? preloadedBMs[2] : fallbackBM;
+		const bool ok = (preloadedBMs != nullptr) ? preloadedOk[2] : loadSafe(mapInfo->smf.blendNormalsTexName, blendNormalsTexBM);
 
-		if (blendNormalsTexBM.Load(mapInfo->smf.blendNormalsTexName)) {
-			blendNormalsTex.SetRawTexID(blendNormalsTexBM.CreateTexture());
+		if (ok) {
+			blendNormalsTex.SetRawTexID(AtlasCache::CreateMapTextureCached(mapCacheKey, mapInfo->smf.blendNormalsTexName, blendNormalsTexBM));
 			blendNormalsTex.SetRawSize(int2(blendNormalsTexBM.xsize, blendNormalsTexBM.ysize));
 		}
+		if (preloadedBMs != nullptr)
+			preloadedBMs[2] = CBitmap();
 	}
 
-	{
-		CBitmap lightEmissionTexBM;
+	if (shouldRun(3)) {
+		CBitmap fallbackBM;
+		CBitmap& lightEmissionTexBM = (preloadedBMs != nullptr) ? preloadedBMs[3] : fallbackBM;
+		const bool ok = (preloadedBMs != nullptr) ? preloadedOk[3] : loadSafe(mapInfo->smf.lightEmissionTexName, lightEmissionTexBM);
 
-		if (lightEmissionTexBM.Load(mapInfo->smf.lightEmissionTexName)) {
-			lightEmissionTex.SetRawTexID(lightEmissionTexBM.CreateTexture());
+		if (ok) {
+			lightEmissionTex.SetRawTexID(AtlasCache::CreateMapTextureCached(mapCacheKey, mapInfo->smf.lightEmissionTexName, lightEmissionTexBM));
 			lightEmissionTex.SetRawSize(int2(lightEmissionTexBM.xsize, lightEmissionTexBM.ysize));
 		}
+		if (preloadedBMs != nullptr)
+			preloadedBMs[3] = CBitmap();
 	}
 
-	{
-		CBitmap parallaxHeightTexBM;
+	if (shouldRun(4)) {
+		CBitmap fallbackBM;
+		CBitmap& parallaxHeightTexBM = (preloadedBMs != nullptr) ? preloadedBMs[4] : fallbackBM;
+		const bool ok = (preloadedBMs != nullptr) ? preloadedOk[4] : loadSafe(mapInfo->smf.parallaxHeightTexName, parallaxHeightTexBM);
 
-		if (parallaxHeightTexBM.Load(mapInfo->smf.parallaxHeightTexName)) {
-			parallaxHeightTex.SetRawTexID(parallaxHeightTexBM.CreateTexture());
+		if (ok) {
+			parallaxHeightTex.SetRawTexID(AtlasCache::CreateMapTextureCached(mapCacheKey, mapInfo->smf.parallaxHeightTexName, parallaxHeightTexBM));
 			parallaxHeightTex.SetRawSize(int2(parallaxHeightTexBM.xsize, parallaxHeightTexBM.ysize));
 		}
+		if (preloadedBMs != nullptr)
+			preloadedBMs[4] = CBitmap();
 	}
 }
 
-void CSMFReadMap::CreateSplatDetailTextures()
+void CSMFReadMap::CreateSplatDetailTextures(CBitmap* preloadedBMs, const bool* preloadedOk, const bool* deferred, bool deferredPass)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
 	if (!haveSplatDetailDistribTexture && !haveSplatNormalDistribTexture)
 		return;
 
-	if (haveSplatNormalDistribTexture && !haveSplatDetailDistribTexture) {
+	auto shouldRun = [&](int idx) -> bool {
+		if (deferred == nullptr)
+			return !deferredPass;
+		return deferredPass ? deferred[idx] : !deferred[idx];
+	};
+	auto loadSafe = [&](const std::string& name, CBitmap& bm) -> bool {
+		try {
+			return SMFMapCache::LoadBitmapCached(mapCacheKey, name, bm);
+		} catch (const std::bad_alloc&) {
+			bm = CBitmap();
+			return false;
+		}
+	};
+
+	if (!deferredPass && haveSplatNormalDistribTexture && !haveSplatDetailDistribTexture) {
 		LOG_L(L_DEBUG, "[CSMFReadMap::%s] DNTS active without complete classic splat pair; using fallback splatDetailTex/splatDistrTex", __func__);
 	}
 
-	{
-		CBitmap splatDetailTexBM;
+	if (shouldRun(0)) {
+		CBitmap fallbackBM;
+		CBitmap& splatDetailTexBM = (preloadedBMs != nullptr) ? preloadedBMs[0] : fallbackBM;
 		const bool haveSplatDetailTexName = !mapInfo->smf.splatDetailTexName.empty();
+		const bool ok = haveSplatDetailTexName && ((preloadedBMs != nullptr) ? preloadedOk[0] : loadSafe(mapInfo->smf.splatDetailTexName, splatDetailTexBM));
 
 		// if a map supplies an intensity- AND a distribution-texture for
 		// detail-splat blending, the regular detail-texture is not used
 		// default detail-texture should be all-grey
-		if (!haveSplatDetailTexName || !splatDetailTexBM.Load(mapInfo->smf.splatDetailTexName)) {
+		if (!ok) {
 			if (haveSplatDetailTexName) {
 				LOG_L(L_WARNING, "[CSMFReadMap::%s] Invalid SMF splatDetailTex %s. Creating fallback texture", __func__, mapInfo->smf.splatDetailTexName.c_str());
 			} else {
@@ -275,13 +657,17 @@ void CSMFReadMap::CreateSplatDetailTextures()
 
 		splatDetailTex.SetRawTexID(splatDetailTexBM.CreateMipMapTexture(texAnisotropyLevels[true], 0.0f, 0));
 		splatDetailTex.SetRawSize(int2(splatDetailTexBM.xsize, splatDetailTexBM.ysize));
+		if (preloadedBMs != nullptr)
+			preloadedBMs[0] = CBitmap();
 	}
 
-	{
-		CBitmap splatDistrTexBM;
+	if (shouldRun(1)) {
+		CBitmap fallbackBM;
+		CBitmap& splatDistrTexBM = (preloadedBMs != nullptr) ? preloadedBMs[1] : fallbackBM;
 		const bool haveSplatDistrTexName = !mapInfo->smf.splatDistrTexName.empty();
+		const bool ok = haveSplatDistrTexName && ((preloadedBMs != nullptr) ? preloadedOk[1] : loadSafe(mapInfo->smf.splatDistrTexName, splatDistrTexBM));
 
-		if (!haveSplatDistrTexName || !splatDistrTexBM.Load(mapInfo->smf.splatDistrTexName)) {
+		if (!ok) {
 			if (haveSplatDistrTexName) {
 				LOG_L(L_WARNING, "[CSMFReadMap::%s] Invalid SMF splatDistrTex %s. Creating fallback texture", __func__, mapInfo->smf.splatDistrTexName.c_str());
 			} else {
@@ -291,8 +677,12 @@ void CSMFReadMap::CreateSplatDetailTextures()
 			splatDistrTexBM.AllocDummy(SColor(255, 0, 0, 0));
 		}
 
-		splatDistrTex.SetRawTexID(splatDistrTexBM.CreateMipMapTexture(texAnisotropyLevels[true], 0.0f, 0));
+		GL::TextureCreationParams tcp;
+		tcp.aniso = texAnisotropyLevels[true];
+		splatDistrTex.SetRawTexID(AtlasCache::CreateMapTextureCached(mapCacheKey, mapInfo->smf.splatDistrTexName, splatDistrTexBM, tcp));
 		splatDistrTex.SetRawSize(int2(splatDistrTexBM.xsize, splatDistrTexBM.ysize));
+		if (preloadedBMs != nullptr)
+			preloadedBMs[1] = CBitmap();
 	}
 
 	// only load the splat detail normals if any of them are defined and present
@@ -304,10 +694,14 @@ void CSMFReadMap::CreateSplatDetailTextures()
 	for (size_t i = 0; i < mapInfo->smf.splatDetailNormalTexNames.size(); i++) {
 		if (i == NUM_SPLAT_DETAIL_NORMALS)
 			break;
+		if (!shouldRun(static_cast<int>(2 + i)))
+			continue;
 
-		CBitmap splatDetailNormalTextureBM;
+		CBitmap fallbackBM;
+		CBitmap& splatDetailNormalTextureBM = (preloadedBMs != nullptr) ? preloadedBMs[2 + i] : fallbackBM;
+		const bool ok = (preloadedBMs != nullptr) ? preloadedOk[2 + i] : loadSafe(mapInfo->smf.splatDetailNormalTexNames[i], splatDetailNormalTextureBM);
 
-		if (!splatDetailNormalTextureBM.Load(mapInfo->smf.splatDetailNormalTexNames[i])) {
+		if (!ok) {
 			splatDetailNormalTextureBM.Alloc(1, 1, 4);
 			splatDetailNormalTextureBM.GetRawMem()[0] = 127; // RGB is packed standard normal map
 			splatDetailNormalTextureBM.GetRawMem()[1] = 127;
@@ -318,42 +712,78 @@ void CSMFReadMap::CreateSplatDetailTextures()
 		splatNormalTextures[i].SetRawTexID(splatDetailNormalTextureBM.CreateMipMapTexture(texAnisotropyLevels[true], 0.0f, 0));
 		splatNormalTextures[i].SetRawSize(int2(splatDetailNormalTextureBM.xsize, splatDetailNormalTextureBM.ysize));
 		loadedSplatNormals += (splatNormalTextures[i].GetID() != 0);
+		if (preloadedBMs != nullptr)
+			preloadedBMs[2 + i] = CBitmap();
 	}
 
-	LOG_L(L_DEBUG, "[CSMFReadMap::%s] Loaded %u DNTS splat normal textures", __func__, loadedSplatNormals);
-
+	if (loadedSplatNormals > 0)
+		LOG_L(L_DEBUG, "[CSMFReadMap::%s] Loaded %u DNTS splat normal textures", __func__, loadedSplatNormals);
 }
 
 
-void CSMFReadMap::CreateGrassTex()
+void CSMFReadMap::CreateGrassTex(CBitmap* preloadedBM, bool preloadedOk, bool deferred, bool deferredPass)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
-	grassShadingTex.SetRawTexID(minimapTex.GetID());
-	grassShadingTex.SetRawSize(int2(1024, 1024));
-
-	CBitmap grassShadingTexBM;
-
-	if (!grassShadingTexBM.Load(mapInfo->smf.grassShadingTexName))
+	if (!deferredPass) {
+		grassShadingTex.SetRawTexID(minimapTex.GetID());
+		grassShadingTex.SetRawSize(int2(1024, 1024));
+	}
+	if (deferredPass ? !deferred : deferred)
 		return;
 
-	// override minimap
-	grassShadingTex.SetRawTexID(grassShadingTexBM.CreateMipMapTexture());
-	grassShadingTex.SetRawSize(int2(grassShadingTexBM.xsize, grassShadingTexBM.ysize));
+	CBitmap fallbackBM;
+	CBitmap& grassShadingTexBM = (preloadedBM != nullptr) ? *preloadedBM : fallbackBM;
+	bool ok = false;
+	if (preloadedBM != nullptr) {
+		ok = preloadedOk;
+	} else {
+		try {
+			ok = SMFMapCache::LoadBitmapCached(mapCacheKey, mapInfo->smf.grassShadingTexName, grassShadingTexBM);
+		} catch (const std::bad_alloc&) {
+			grassShadingTexBM = CBitmap();
+			ok = false;
+		}
+	}
+
+	if (ok) {
+		// override minimap
+		grassShadingTex.SetRawTexID(grassShadingTexBM.CreateMipMapTexture());
+		grassShadingTex.SetRawSize(int2(grassShadingTexBM.xsize, grassShadingTexBM.ysize));
+	}
+	if (preloadedBM != nullptr)
+		*preloadedBM = CBitmap();
 }
 
 
-void CSMFReadMap::CreateDetailTex()
+void CSMFReadMap::CreateDetailTex(CBitmap* preloadedBM, bool preloadedOk, bool deferred, bool deferredPass)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
-	CBitmap detailTexBM;
+	if (deferredPass ? !deferred : deferred)
+		return;
 
-	if (!detailTexBM.Load(mapInfo->smf.detailTexName)) {
+	CBitmap fallbackBM;
+	CBitmap& detailTexBM = (preloadedBM != nullptr) ? *preloadedBM : fallbackBM;
+	bool ok = false;
+	if (preloadedBM != nullptr) {
+		ok = preloadedOk;
+	} else {
+		try {
+			ok = SMFMapCache::LoadBitmapCached(mapCacheKey, mapInfo->smf.detailTexName, detailTexBM);
+		} catch (const std::bad_alloc&) {
+			detailTexBM = CBitmap();
+			ok = false;
+		}
+	}
+
+	if (!ok) {
 		LOG_L(L_WARNING, "[CSMFReadMap::%s] Invalid SMF detailTex %s. Creating fallback texture", __func__, mapInfo->smf.detailTexName.c_str());
 		detailTexBM.AllocDummy({127, 127, 127, 0});
 	}
 
 	detailTex.SetRawTexID(detailTexBM.CreateMipMapTexture(texAnisotropyLevels[false], 0.0f, 0));
 	detailTex.SetRawSize(int2(detailTexBM.xsize, detailTexBM.ysize));
+	if (preloadedBM != nullptr)
+		*preloadedBM = CBitmap();
 }
 
 
@@ -1026,7 +1456,7 @@ bool CSMFReadMap::SetLuaTexture(const MapTextureData& td) {
 	return true;
 }
 
-void CSMFReadMap::InitGroundDrawer() { groundDrawer = new CSMFGroundDrawer(this); }
+void CSMFReadMap::InitGroundDrawer() { FinalizePrefetchedTextures(); groundDrawer = new CSMFGroundDrawer(this); }
 void CSMFReadMap::KillGroundDrawer() { spring::SafeDelete(groundDrawer); }
 
 // not placed in header since type CSMFGroundDrawer is only forward-declared there

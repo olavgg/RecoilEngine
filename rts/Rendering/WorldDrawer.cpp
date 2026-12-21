@@ -82,6 +82,7 @@ void CWorldDrawer::InitPost() const
 {
 	char buf[512] = {0};
 
+	modelsFinalized = false;
 	CModelsLock::SetThreadSafety(true);
 	const bool preloadMode = configHandler->GetBool("PreloadModels");
 	{
@@ -155,25 +156,36 @@ void CWorldDrawer::InitPost() const
 		ISky::GetSky()->SetupFog();
 	}
 	lock = {}; //unlock
-	{
-		loadscreen->SetLoadMessage("Finalizing Models");
-		modelLoader.DrainPreloadFutures(0);
-		auto& mv = S3DModelVAO::GetInstance();
-		if (preloadMode) {
-			{
-				auto lock = CLoadLock::GetUniqueLock();
-				mv.UploadVBOs();
-			}
-			mv.SetSafeToDeleteVectors();
-			modelLoader.LogErrors();
-			CModelsLock::SetThreadSafety(false); //all models are already preloaded
+}
+
+void CWorldDrawer::FinalizeModels() const
+{
+	if (modelsFinalized)
+		return;
+	modelsFinalized = true;
+
+	const bool preloadMode = configHandler->GetBool("PreloadModels");
+	loadscreen->SetLoadMessage("Finalizing Models");
+	modelLoader.DrainPreloadFutures(0);
+	auto& mv = S3DModelVAO::GetInstance();
+	if (preloadMode) {
+		{
+			auto lock = CLoadLock::GetUniqueLock();
+			mv.UploadVBOs();
 		}
+		mv.SetSafeToDeleteVectors();
+		modelLoader.LogErrors();
+		CModelsLock::SetThreadSafety(false); //all models are already preloaded
 	}
 }
 
 
 void CWorldDrawer::Kill()
 {
+	modelLoader.DrainPreloadFutures(0);
+	CModelsLock::SetThreadSafety(false);
+	modelsFinalized = false;
+
 	infoTextureHandler = nullptr;
 
 	IWater::KillWater();

@@ -5,9 +5,12 @@
 #include <assert.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cinttypes>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 
 #include "System/Threading/ThreadPool.h"
@@ -19,12 +22,17 @@
 #include "Utils/PathSpeedModInfoSystemUtils.h"
 
 #include "Game/GameSetup.h"
+#include "Game/GameVersion.h"
 #include "Game/LoadScreen.h"
 #include "Map/MapInfo.h"
+#include "Map/ReadMap.h"
+#include "Map/SMF/SMFMapCache.h"
 
 #include "Sim/Misc/GlobalSynced.h"
+#include "Sim/Misc/GroundBlockingObjectMap.h"
 #include "Sim/Misc/ModInfo.h"
 #include "Sim/Misc/TeamHandler.h"
+#include "Sim/Misc/YardmapStatusEffectsMap.h"
 #include "Sim/MoveTypes/MoveDefHandler.h"
 #include "Sim/MoveTypes/MoveMath/MoveMath.h"
 #include "Sim/Objects/SolidObject.h"
@@ -384,6 +392,315 @@ void QTPFS::PathManager::InitStatic() {
     >(registry, "internal registry");
 }
 
+namespace {
+
+struct QTPFSCacheHeader {
+	uint32_t magic;
+	uint32_t version;
+	uint32_t numLayers;
+	uint32_t maxDepth;
+	uint32_t pfsCheckSum;
+	uint32_t reserved;
+	uint64_t payloadHash;
+};
+
+static constexpr uint32_t QTPFS_CACHE_MAGIC = 0x50545152u; // "RQTP"
+static constexpr uint32_t QTPFS_CACHE_VERSION = 4u;
+static constexpr uint64_t QTPFS_CACHE_MAX_TOTAL_BYTES = 512ull * 1024ull * 1024ull;
+
+static uint64_t HashBytesFast(const void* data, size_t len, uint64_t seed) {
+	uint64_t h = seed;
+	const uint8_t* p = static_cast<const uint8_t*>(data);
+	size_t i = 0;
+	for (; i + 8 <= len; i += 8) {
+		uint64_t w;
+		std::memcpy(&w, p + i, sizeof(w));
+		h ^= w;
+		h *= 0x9e3779b97f4a7c15ull;
+		h ^= (h >> 30);
+	}
+	for (; i < len; ++i) {
+		h ^= p[i];
+		h *= 1099511628211ull;
+	}
+	return h;
+}
+
+static std::string ComputeQTPFSCacheKey(int rootSize) {
+	if (!SMFMapCache::IsEnabled())
+		return {};
+
+	uint64_t h = 14695981039346656037ull;
+	h = SMFMapCache::HashU64(QTPFS_CACHE_VERSION, h);
+	h = SMFMapCache::HashString64(SpringVersion::GetFull(), h);
+	h = SMFMapCache::HashU64(static_cast<uint64_t>(mapDims.mapx), h);
+	h = SMFMapCache::HashU64(static_cast<uint64_t>(mapDims.mapy), h);
+	h = SMFMapCache::HashU64(static_cast<uint64_t>(rootSize), h);
+	h = SMFMapCache::HashU64(static_cast<uint64_t>(QTPFS::NodeLayer::NUM_SPEEDMOD_BINS), h);
+	{
+		uint32_t minB = 0, maxB = 0;
+		std::memcpy(&minB, &QTPFS::NodeLayer::MIN_SPEEDMOD_VALUE, sizeof(minB));
+		std::memcpy(&maxB, &QTPFS::NodeLayer::MAX_SPEEDMOD_VALUE, sizeof(maxB));
+		h = SMFMapCache::HashU64(minB, h);
+		h = SMFMapCache::HashU64(maxB, h);
+	}
+	h = SMFMapCache::HashU64(static_cast<uint64_t>(QTPFS::QTNode::MinSizeX()), h);
+	h = SMFMapCache::HashU64(static_cast<uint64_t>(QTPFS::QTNode::MinSizeZ()), h);
+	h = SMFMapCache::HashU64(static_cast<uint64_t>(QTPFS_MAP_DAMAGE_SIZE), h);
+	h = SMFMapCache::HashU64(static_cast<uint64_t>(QTPFS_MAX_NETPOINTS_PER_NODE_EDGE), h);
+	h = SMFMapCache::HashU64(static_cast<uint64_t>(POOL_TOTAL_SIZE), h);
+
+	const unsigned int numMoveDefs = moveDefHandler.GetNumMoveDefs();
+	h = SMFMapCache::HashU64(numMoveDefs, h);
+	h = SMFMapCache::HashU64(moveDefHandler.GetCheckSum(), h);
+	for (unsigned int i = 0; i < numMoveDefs; ++i) {
+		const MoveDef* md = moveDefHandler.GetMoveDefByPathType(i);
+		const unsigned char* minByte = reinterpret_cast<const unsigned char*>(&md->speedModClass);
+		const unsigned char* maxByte = reinterpret_cast<const unsigned char*>(&md->flowMapping) + sizeof(md->flowMapping);
+		h = SMFMapCache::HashBytes64(minByte, static_cast<size_t>(maxByte - minByte), h);
+		h = SMFMapCache::HashU64(md->preferShortestPath ? 1u : 0u, h);
+	}
+
+	// Hash synced heightmap, typemap, and terrain speeds
+	const float* cornerHM = readMap->GetCornerHeightMapSynced();
+	const size_t hmCount = static_cast<size_t>(mapDims.mapxp1) * static_cast<size_t>(mapDims.mapyp1);
+	h = HashBytesFast(cornerHM, hmCount * sizeof(float), h);
+
+	const unsigned char* typeMap = readMap->GetTypeMapSynced();
+	const size_t tmCount = static_cast<size_t>(mapDims.hmapx) * static_cast<size_t>(mapDims.hmapy);
+	h = HashBytesFast(typeMap, tmCount, h);
+
+	for (int i = 0; i < CMapInfo::NUM_TERRAIN_TYPES; ++i) {
+		const auto& tt = mapInfo->terrainTypes[i];
+		const float speeds[4] = { tt.tankSpeed, tt.kbotSpeed, tt.hoverSpeed, tt.shipSpeed };
+		h = HashBytesFast(speeds, sizeof(speeds), h);
+	}
+
+	// Hash ground blocking objects (features placed on map before QTPFS finalize)
+	h = SMFMapCache::HashU64(groundBlockingObjectMap.CalcChecksum(), h);
+	const unsigned int numSquares = static_cast<unsigned int>(mapDims.mapSquares);
+	for (unsigned int sq = 0; sq < numSquares; ++sq) {
+		const auto cell = groundBlockingObjectMap.GetCellUnsafeConst(sq);
+		if (cell.empty())
+			continue;
+		h = SMFMapCache::HashU64(sq, h);
+		const size_t n = cell.size();
+		h = SMFMapCache::HashU64(n, h);
+		for (size_t k = 0; k < n; ++k) {
+			const CSolidObject* obj = cell[k];
+			if (obj == nullptr)
+				continue;
+			const float vals[5] = { obj->pos.x, obj->pos.y, obj->pos.z, obj->height, obj->crushResistance };
+			h = HashBytesFast(vals, sizeof(vals), h);
+			h = SMFMapCache::HashU64(static_cast<uint64_t>(obj->xsize) | (static_cast<uint64_t>(obj->zsize) << 16) | (static_cast<uint64_t>(obj->physicalState) << 32), h);
+		}
+	}
+
+	if (yardmapStatusEffectsMap.HasAnyFlagsInRect(0, 0, mapDims.mapxm1, mapDims.mapym1, 0xFF)) {
+		for (int z = 0; z < mapDims.mapy; ++z) {
+			for (int x = 0; x < mapDims.mapx; ++x) {
+				const uint8_t st = yardmapStatusEffectsMap.GetMapState(x, z);
+				if (st != 0)
+					h = SMFMapCache::HashU64((static_cast<uint64_t>(z) << 32) | (static_cast<uint64_t>(x) << 8) | st, h);
+			}
+		}
+	}
+
+	return "qtpfs_" + SMFMapCache::FormatHash64(h);
+}
+
+static void EnforceQTPFSCacheBudget(const std::filesystem::path& dir, const std::string& keepName) {
+	std::error_code ec;
+	if (!std::filesystem::exists(dir, ec))
+		return;
+
+	struct Entry {
+		std::filesystem::path path;
+		std::string name;
+		uint64_t bytes = 0;
+		std::filesystem::file_time_type mtime{};
+	};
+
+	std::vector<Entry> entries;
+	uint64_t totalBytes = 0;
+
+	for (const auto& f : std::filesystem::directory_iterator(dir, ec)) {
+		if (!f.is_regular_file(ec))
+			continue;
+		const uint64_t sz = f.file_size(ec);
+		if (ec)
+			continue;
+		entries.push_back({ f.path(), f.path().filename().string(), sz, f.last_write_time(ec) });
+		totalBytes += sz;
+	}
+
+	if (totalBytes <= QTPFS_CACHE_MAX_TOTAL_BYTES)
+		return;
+
+	std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+		return a.mtime < b.mtime;
+	});
+
+	for (const auto& e : entries) {
+		if (totalBytes <= QTPFS_CACHE_MAX_TOTAL_BYTES)
+			break;
+		if (e.name == keepName)
+			continue;
+		std::filesystem::remove(e.path, ec);
+		if (!ec)
+			totalBytes = (totalBytes > e.bytes) ? (totalBytes - e.bytes) : 0;
+	}
+}
+
+static bool TryLoadNodeLayersFromCache(
+	const std::string& cacheKey,
+	std::vector<QTPFS::NodeLayer>& nodeLayers,
+	std::uint32_t& outExpectedCheckSum
+) {
+	if (cacheKey.empty())
+		return false;
+
+	const std::string writeRoot = SMFMapCache::GetWriteRoot();
+	if (writeRoot.empty())
+		return false;
+
+	const std::string path = writeRoot + "cache/qtpfs/" + cacheKey + ".bin";
+	std::error_code ec;
+	if (!std::filesystem::is_regular_file(path, ec) || ec)
+		return false;
+
+	const uint64_t fileSize = std::filesystem::file_size(path, ec);
+	if (ec || fileSize < sizeof(QTPFSCacheHeader) || fileSize > QTPFS_CACHE_MAX_TOTAL_BYTES)
+		return false;
+
+	std::ifstream ifs(path, std::ios::binary);
+	if (!ifs.is_open())
+		return false;
+
+	std::vector<uint8_t> raw(static_cast<size_t>(fileSize));
+	ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(fileSize));
+	if (!ifs)
+		return false;
+
+	QTPFSCacheHeader hdr{};
+	std::memcpy(&hdr, raw.data(), sizeof(hdr));
+	if (hdr.magic != QTPFS_CACHE_MAGIC || hdr.version != QTPFS_CACHE_VERSION
+		|| hdr.numLayers != nodeLayers.size() || hdr.maxDepth == 0 || hdr.maxDepth > 15)
+	{
+		return false;
+	}
+
+	const size_t tableBytes = static_cast<size_t>(hdr.numLayers) * 2 * sizeof(uint64_t);
+	if (sizeof(QTPFSCacheHeader) + tableBytes > raw.size())
+		return false;
+
+	const uint64_t gotHash = SMFMapCache::HashBytes64(raw.data() + sizeof(QTPFSCacheHeader), raw.size() - sizeof(QTPFSCacheHeader));
+	if (gotHash != hdr.payloadHash) {
+		std::filesystem::remove(path, ec);
+		return false;
+	}
+
+	std::vector<std::pair<uint64_t, uint64_t>> slices(hdr.numLayers);
+	std::memcpy(slices.data(), raw.data() + sizeof(QTPFSCacheHeader), tableBytes);
+
+	for (uint32_t i = 0; i < hdr.numLayers; ++i) {
+		const uint64_t off = slices[i].first;
+		const uint64_t len = slices[i].second;
+		if (off > raw.size() || len > raw.size() - off)
+			return false;
+	}
+
+	QTPFS::QTNode::MAX_DEPTH = hdr.maxDepth;
+
+	std::atomic<bool> allOk{ true };
+	for_mt(0, static_cast<int>(hdr.numLayers), [&nodeLayers, &raw, &slices, &allOk](const int layerIdx) {
+		const uint64_t off = slices[layerIdx].first;
+		const uint64_t len = slices[layerIdx].second;
+		if (!nodeLayers[layerIdx].DeserializeFromCacheBuffer(raw.data() + off, static_cast<size_t>(len)))
+			allOk.store(false, std::memory_order_relaxed);
+	});
+
+	if (!allOk.load(std::memory_order_acquire))
+		return false;
+
+	outExpectedCheckSum = hdr.pfsCheckSum;
+	return true;
+}
+
+static void SaveNodeLayersToCache(
+	const std::string& cacheKey,
+	const std::vector<QTPFS::NodeLayer>& nodeLayers,
+	std::uint32_t pfsCheckSum
+) {
+	if (cacheKey.empty() || nodeLayers.empty())
+		return;
+
+	const std::string writeRoot = SMFMapCache::GetWriteRoot();
+	if (writeRoot.empty())
+		return;
+
+	const std::string dir = writeRoot + "cache/qtpfs/";
+	if (!FileSystem::CreateDirectory(dir))
+		return;
+
+	const uint32_t numLayers = static_cast<uint32_t>(nodeLayers.size());
+	std::vector<std::vector<uint8_t>> layerBufs(numLayers);
+	for_mt(0, static_cast<int>(numLayers), [&nodeLayers, &layerBufs](const int layerIdx) {
+		nodeLayers[layerIdx].SerializeToCacheBuffer(layerBufs[layerIdx]);
+	});
+
+	const size_t tableBytes = static_cast<size_t>(numLayers) * 2 * sizeof(uint64_t);
+	uint64_t cursor = sizeof(QTPFSCacheHeader) + tableBytes;
+	std::vector<std::pair<uint64_t, uint64_t>> slices(numLayers);
+	for (uint32_t i = 0; i < numLayers; ++i) {
+		slices[i] = { cursor, static_cast<uint64_t>(layerBufs[i].size()) };
+		cursor += layerBufs[i].size();
+	}
+
+	if (cursor > QTPFS_CACHE_MAX_TOTAL_BYTES)
+		return;
+
+	const std::string fileName = cacheKey + ".bin";
+	const std::string path = dir + fileName;
+	const std::string tmpPath = SMFMapCache::UniqueTempPath(path);
+
+	uint64_t payloadHash = SMFMapCache::HashBytes64(slices.data(), tableBytes);
+	for (uint32_t i = 0; i < numLayers; ++i) {
+		if (!layerBufs[i].empty())
+			payloadHash = SMFMapCache::HashBytes64(layerBufs[i].data(), layerBufs[i].size(), payloadHash);
+	}
+
+	std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+	if (!ofs.is_open())
+		return;
+
+	QTPFSCacheHeader hdr{};
+	hdr.magic = QTPFS_CACHE_MAGIC;
+	hdr.version = QTPFS_CACHE_VERSION;
+	hdr.numLayers = numLayers;
+	hdr.maxDepth = QTPFS::QTNode::MAX_DEPTH;
+	hdr.pfsCheckSum = pfsCheckSum;
+	hdr.reserved = 0;
+	hdr.payloadHash = payloadHash;
+
+	ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+	ofs.write(reinterpret_cast<const char*>(slices.data()), static_cast<std::streamsize>(tableBytes));
+	for (uint32_t i = 0; i < numLayers; ++i) {
+		if (!layerBufs[i].empty())
+			ofs.write(reinterpret_cast<const char*>(layerBufs[i].data()), static_cast<std::streamsize>(layerBufs[i].size()));
+	}
+	ofs.close();
+
+	if (ofs.good() && SMFMapCache::AtomicReplaceFile(tmpPath, path)) {
+		EnforceQTPFSCacheBudget(dir, fileName);
+	} else {
+		std::error_code rmEc;
+		std::filesystem::remove(tmpPath, rmEc);
+	}
+}
+
+} // namespace
+
 void QTPFS::PathManager::Load() {
 	RECOIL_DETAILED_TRACY_ZONE;
 	// NOTE: offset *must* start at a non-zero value
@@ -442,15 +759,47 @@ void QTPFS::PathManager::Load() {
 	// numPrevExecutedSearches.resize(teamHandler.ActiveTeams() + 1, 0);
 
 	{
-		const sha512::raw_digest mapCheckSum = archiveScanner->GetArchiveCompleteChecksumBytes(gameSetup->mapName);
-		const sha512::raw_digest modCheckSum = archiveScanner->GetArchiveCompleteChecksumBytes(gameSetup->modName);
+		const std::string qtpfsCacheKey = ComputeQTPFSCacheKey(rootSize);
+		std::uint32_t expectedCacheCheckSum = 0;
+		const unsigned int savedMaxDepth = QTPFS::QTNode::MAX_DEPTH;
+		bool loadedFromCache = TryLoadNodeLayersFromCache(qtpfsCacheKey, nodeLayers, expectedCacheCheckSum);
+		if (!loadedFromCache) {
+			QTPFS::QTNode::MAX_DEPTH = savedMaxDepth;
+			nodeLayers.clear();
+			nodeLayers.resize(numMoveDefs);
+		}
 
-		sha512::hex_digest mapCheckSumHex;
-		sha512::hex_digest modCheckSumHex;
-		sha512::dump_digest(mapCheckSum, mapCheckSumHex);
-		sha512::dump_digest(modCheckSum, modCheckSumHex);
+		auto computePfsCheckSum = [&]() -> std::uint32_t {
+			std::uint32_t sum = 0;
+			maxAllocedNodes = 0;
+			for (unsigned int layerNum = 0; layerNum < nodeLayers.size(); layerNum++) {
+				auto& nodeLayer = nodeLayers[layerNum];
+				for (int i = 0; i < nodeLayer.GetRootNodeCount(); ++i) {
+					auto curRootNode = nodeLayer.GetPoolNode(i);
+					sum ^= curRootNode->GetCheckSum(nodeLayers[layerNum]);
+				}
+				maxAllocedNodes = std::max(nodeLayers[layerNum].GetMaxNodesAlloced(), maxAllocedNodes);
+			}
+			return sum;
+		};
 
-		InitNodeLayersThreaded(MAP_RECTANGLE);
+		if (loadedFromCache) {
+			pfsCheckSum = computePfsCheckSum();
+			if (pfsCheckSum != expectedCacheCheckSum) {
+				LOG_L(L_WARNING, "[QTPFS] cached pfs-checksum mismatch (%08x != %08x), rebuilding", pfsCheckSum, expectedCacheCheckSum);
+				nodeLayers.clear();
+				nodeLayers.resize(numMoveDefs);
+				loadedFromCache = false;
+			} else {
+				LOG("[QTPFS] loaded %u node-layers from cache (%s)", static_cast<unsigned int>(nodeLayers.size()), qtpfsCacheKey.c_str());
+			}
+		}
+
+		if (!loadedFromCache) {
+			InitNodeLayersThreaded(MAP_RECTANGLE);
+			pfsCheckSum = computePfsCheckSum();
+			SaveNodeLayersToCache(qtpfsCacheKey, nodeLayers, pfsCheckSum);
+		}
 
 		// This system syncs the background pathing requests.
 		SyncUpdatedPathsSystem::Init();
@@ -461,28 +810,6 @@ void QTPFS::PathManager::Load() {
 		PathSpeedModInfoSystem::Init();
 		RequeuePathsSystem::Init();
 		RequestPathInternalSystem::Init();
-
-		// NOTE:
-		//   should be sufficient in theory, because if either
-		//   the map or the mod changes then the checksum does
-		//   (should!) as well and we get a cache-miss
-		//   this value is also combined with the tree-sums to
-		//   make it depend on the tesselation code specifics
-		// FIXME:
-		//   assumption is invalid now (Lua inits before we do)
-		pfsCheckSum = 0;
-		// temporary measure until the false-positives around map files is solved.
-			// ((mapCheckSum[0] << 24) | (mapCheckSum[1] << 16) | (mapCheckSum[2] << 8) | (mapCheckSum[3] << 0)) ^
-			// ((modCheckSum[0] << 24) | (modCheckSum[1] << 16) | (modCheckSum[2] << 8) | (modCheckSum[3] << 0));
-
-		for (unsigned int layerNum = 0; layerNum < nodeLayers.size(); layerNum++) {
-			auto& nodeLayer = nodeLayers[layerNum];
-			for (int i = 0; i < nodeLayer.GetRootNodeCount(); ++i){
-				auto curRootNode = nodeLayer.GetPoolNode(i);
-				pfsCheckSum ^= curRootNode->GetCheckSum(nodeLayers[layerNum]);
-			}
-			maxAllocedNodes = std::max(nodeLayers[layerNum].GetMaxNodesAlloced(), maxAllocedNodes);
-		}
 
 		{ SyncedUint tmp(pfsCheckSum); }
 

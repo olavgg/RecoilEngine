@@ -21,6 +21,7 @@ public:
 
 	virtual bool NeedsYFlip() const = 0;
 	virtual bool IsValid() const = 0;
+	virtual bool IsSupported() const { return true; }
 
 	virtual void Init(CMouseCursor::HotSpot hs) = 0;
 	virtual void Kill() = 0;

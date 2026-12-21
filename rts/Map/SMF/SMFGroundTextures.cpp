@@ -102,83 +102,85 @@ void CSMFGroundTextures::LoadTiles(CSMFMapFile& file)
 		throw content_error(err);
 	}
 
-	ifs->Seek(header.tilesPtr);
-
-	MapTileHeader tileHeader;
-	CSMFMapFile::ReadMapTileHeader(tileHeader, *ifs);
-
 	if (smfMap->tileCount <= 0) {
 		std::string err = fmt::sprintf("[SMFGroundTextures::%s] smfMap->tileCount=%d <= 0", __func__, smfMap->tileCount);
 		throw content_error(err);
 	}
 
-	tileMap.clear();
-	tileMap.resize(smfMap->tileCount);
-	tiles.assign(static_cast<size_t>(tileHeader.numTiles) * SMALL_TILE_SIZE, 0);
 	squares.clear();
 	squares.resize(smfMap->numBigTexX * smfMap->numBigTexY);
 
-	bool smtHeaderOverride = false;
+	if (!smfMap->TakePrefetchedTiles(tiles, tileMap)) {
+		ifs->Seek(header.tilesPtr);
 
-	const std::string& smfDir = FileSystem::GetDirectory(gameSetup->MapFileName());
-	const CMapInfo::smf_t& smf = mapInfo->smf;
+		MapTileHeader tileHeader;
+		CSMFMapFile::ReadMapTileHeader(tileHeader, *ifs);
 
-	if (!smf.smtFileNames.empty()) {
-		if (!(smtHeaderOverride = (smf.smtFileNames.size() == tileHeader.numTileFiles))) {
-			LOG_L(L_WARNING, "[SMFGroundTextures::%s] smtFileNames.size()=" _STPF_ " != tileHeader.numTileFiles=%d", __func__, smf.smtFileNames.size(), tileHeader.numTileFiles);
+		tileMap.clear();
+		tileMap.resize(smfMap->tileCount);
+		tiles.assign(static_cast<size_t>(tileHeader.numTiles) * SMALL_TILE_SIZE, 0);
+
+		bool smtHeaderOverride = false;
+
+		const std::string& smfDir = FileSystem::GetDirectory(gameSetup->MapFileName());
+		const CMapInfo::smf_t& smf = mapInfo->smf;
+
+		if (!smf.smtFileNames.empty()) {
+			if (!(smtHeaderOverride = (smf.smtFileNames.size() == tileHeader.numTileFiles))) {
+				LOG_L(L_WARNING, "[SMFGroundTextures::%s] smtFileNames.size()=" _STPF_ " != tileHeader.numTileFiles=%d", __func__, smf.smtFileNames.size(), tileHeader.numTileFiles);
+			}
 		}
-	}
 
-	for (int a = 0, curTile = 0; a < tileHeader.numTileFiles; ++a) {
-		int numSmallTiles = 0;
-		char fileNameBuffer[256] = {0};
+		for (int a = 0, curTile = 0; a < tileHeader.numTileFiles; ++a) {
+			int numSmallTiles = 0;
+			char fileNameBuffer[256] = {0};
 
-		ifs->Read(&numSmallTiles, sizeof(int));
-		ifs->ReadString(&fileNameBuffer[0], sizeof(char) * (sizeof(fileNameBuffer) - 1));
-		swabDWordInPlace(numSmallTiles);
+			ifs->Read(&numSmallTiles, sizeof(int));
+			ifs->ReadString(&fileNameBuffer[0], sizeof(char) * (sizeof(fileNameBuffer) - 1));
+			swabDWordInPlace(numSmallTiles);
 
-		std::string smtFileName = fileNameBuffer;
-		std::string smtFilePath = (!smtHeaderOverride)?
-			(smfDir + smtFileName):
-			(smfDir + smf.smtFileNames[a]);
+			std::string smtFileName = fileNameBuffer;
+			std::string smtFilePath = (!smtHeaderOverride)?
+				(smfDir + smtFileName):
+				(smfDir + smf.smtFileNames[a]);
 
-		CFileHandler tileFile(smtFilePath);
+			CFileHandler tileFile(smtFilePath);
 
-		// try absolute path
-		if (!tileFile.FileExists())
-			tileFile.Open(smtFilePath = (!smtHeaderOverride) ? smtFileName : smf.smtFileNames[a]);
+			// try absolute path
+			if (!tileFile.FileExists())
+				tileFile.Open(smtFilePath = (!smtHeaderOverride) ? smtFileName : smf.smtFileNames[a]);
 
-		if (!tileFile.FileExists()) {
-			LOG_L(L_WARNING,
-				"[SMFGroundTextures::%s] could not find .smt tile-file %d (\"%s\"; ALL %d SMALL TILES WILL BE MADE RED)",
-				__func__, a, smtFilePath.c_str(), numSmallTiles
-			);
+			if (!tileFile.FileExists()) {
+				LOG_L(L_WARNING,
+					"[SMFGroundTextures::%s] could not find .smt tile-file %d (\"%s\"; ALL %d SMALL TILES WILL BE MADE RED)",
+					__func__, a, smtFilePath.c_str(), numSmallTiles
+				);
 
-			memset(&tiles[curTile * SMALL_TILE_SIZE], 0xaa, numSmallTiles * SMALL_TILE_SIZE);
+				memset(&tiles[static_cast<size_t>(curTile) * SMALL_TILE_SIZE], 0xaa, static_cast<size_t>(numSmallTiles) * SMALL_TILE_SIZE);
+				curTile += numSmallTiles;
+				continue;
+			}
+
+			TileFileHeader tfh;
+			CSMFMapFile::ReadMapTileFileHeader(tfh, tileFile);
+
+			if (strcmp(tfh.magic, "spring tilefile") != 0 || tfh.version != 1 || tfh.tileSize != 32 || tfh.compressionType != 1) {
+				std::string err = fmt::sprintf(
+					"[SMFGroundTextures::%s] tile-file %d (path=\"%s\" magic=\"%s\" version=%d tileSize=%d comprType=%d) does not match .smt format",
+					__func__, a, smtFilePath.c_str(), tfh.magic, tfh.version, tfh.tileSize, tfh.compressionType
+				);
+				throw content_error(err);
+			}
+
+			tileFile.Read(&tiles[static_cast<size_t>(curTile) * SMALL_TILE_SIZE], static_cast<size_t>(numSmallTiles) * SMALL_TILE_SIZE);
 			curTile += numSmallTiles;
-			continue;
 		}
 
-		TileFileHeader tfh;
-		CSMFMapFile::ReadMapTileFileHeader(tfh, tileFile);
+		ifs->Read(&tileMap[0], smfMap->tileCount * sizeof(int));
 
-		if (strcmp(tfh.magic, "spring tilefile") != 0 || tfh.version != 1 || tfh.tileSize != 32 || tfh.compressionType != 1) {
-			std::string err = fmt::sprintf(
-				"[SMFGroundTextures::%s] tile-file %d (path=\"%s\" magic=\"%s\" version=%d tileSize=%d comprType=%d) does not match .smt format",
-				__func__, a, smtFilePath.c_str(), tfh.magic, tfh.version, tfh.tileSize, tfh.compressionType
-			);
-			throw content_error(err);
+		for (int i = 0; i < smfMap->tileCount; i++) {
+			swabDWordInPlace(tileMap[i]);
 		}
-
-		for (int b = 0; b < numSmallTiles; ++b) {
-			tileFile.Read(&tiles[(curTile++) * SMALL_TILE_SIZE], SMALL_TILE_SIZE);
-		}
-	}
-
-	ifs->Read(&tileMap[0], smfMap->tileCount * sizeof(int));
-
-	for (int i = 0; i < smfMap->tileCount; i++) {
-		swabDWordInPlace(tileMap[i]);
 	}
 
 

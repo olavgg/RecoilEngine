@@ -93,6 +93,8 @@ namespace GL {
 			UploadSubImage(data, 0, 0, size.x, size.y, level);
 		}
 		void UploadSubImage(const void* data, int xOffset, int yOffset, int width, int height, int level = 0) const;
+		static Texture2D CreateCompressed(uint32_t xsize_, uint32_t ysize_, uint32_t compressedIntFormat_, const TextureCreationParams& tcp_);
+		void UploadCompressedImage(const void* data, int32_t dataSize, int level = 0) const;
 		void ProduceMipmaps() const override;
 		const auto& GetSize() const { return size; }
 	private:
@@ -147,11 +149,13 @@ namespace GL {
 			UploadSubImage(data, layer, 0, 0, size.x, size.y, level);
 		}
 		void UploadSubImage(const void* data, int layer, int xOffset, int yOffset, int width, int height, int level = 0) const;
+		static Texture2DArray CreateCompressed(uint32_t xsize_, uint32_t ysize_, uint32_t numPages_, uint32_t compressedIntFormat_, const TextureCreationParams& tcp_);
+		void UploadCompressedImage(const void* data, int32_t dataSize, int level = 0) const;
 		void ProduceMipmaps() const override;
 		const auto& GetSize() const { return size; }
 		auto GetNumPages() const { return numPages; }
 	private:
 		int2 size;
-		uint32_t numPages;
+		uint32_t numPages = 0;
 	};
 }

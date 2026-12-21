@@ -125,6 +125,15 @@ void CFileHandler::Open(const string& fileName, const string& modes)
 	}
 }
 
+void CFileHandler::OpenFromBuffer(const string& name, std::vector<std::uint8_t>&& buffer)
+{
+	Close();
+	fileName = name;
+	fileBuffer = std::move(buffer);
+	fileSize = static_cast<int>(fileBuffer.size());
+	loadCode = 1;
+}
+
 void CFileHandler::Close()
 {
 	filePos = 0;

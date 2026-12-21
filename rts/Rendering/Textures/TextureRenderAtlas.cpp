@@ -157,8 +157,27 @@ bool CTextureRenderAtlas::AddTexFromFile(const std::string& name, const std::str
 	if (atlasFinalized)
 		return false;
 
-	// doesn't contain the texture already and can't find the file
-	if (!filenameToTexID.contains(fileName) && !CFileHandler::FileExists(fileName, SPRING_VFS_ALL))
+	if (auto it = filenameToTexID.find(fileName); it != filenameToTexID.end()) {
+		const auto uniqueSubTex = UniqueSubTexture(
+			it->second.texID,
+			it->second.stableIdx,
+			subTexCoords
+		);
+		const auto uniqueSubTexStr = uniqueSubTex.GetName();
+
+		if (!atlasAllocator->contains(uniqueSubTexStr)) {
+			int2 subTexSize = {
+				static_cast<int>(it->second.xsize * (subTexCoords.z - subTexCoords.x)),
+				static_cast<int>(it->second.ysize * (subTexCoords.w - subTexCoords.y))
+			};
+			atlasAllocator->AddEntry(uniqueSubTexStr, subTexSize);
+			uniqueSubTextureMap[uniqueSubTexStr] = uniqueSubTex;
+		}
+
+		return nameToUniqueSubTexStr.emplace(name, uniqueSubTexStr).second;
+	}
+
+	if (!CFileHandler::FileExists(fileName, SPRING_VFS_ALL))
 		return false;
 
 	CBitmap bm;
@@ -186,7 +205,7 @@ bool CTextureRenderAtlas::AddTexFromBitmapRaw(const std::string& name, const CBi
 	if (it == filenameToTexID.end()) {
 		// Assign stable index at insertion time so all icons sharing a file get the same index
 		const uint32_t stableIdx = static_cast<uint32_t>(filenameToTexID.size());
-		it = filenameToTexID.emplace(refFileName, FileTexEntry{ bm.CreateMipMapTexture(), stableIdx }).first;
+		it = filenameToTexID.emplace(refFileName, FileTexEntry{ bm.CreateMipMapTexture(), stableIdx, bm.xsize, bm.ysize }).first;
 	}
 
 	const auto uniqueSubTex = UniqueSubTexture(

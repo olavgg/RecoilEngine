@@ -5,6 +5,7 @@
 #include "FontLogSection.h"
 
 #include <cstring> // for memset, memcpy
+#include <future>
 #include <string>
 #include <vector>
 #include <sstream>
@@ -120,6 +121,9 @@ public:
 	}
 
 	~FtLibraryHandler() {
+		#ifdef USE_FONTCONFIG
+		WaitFontconfig();
+		#endif
 		pinnedRecentFonts.clear();
 		FT_Done_FreeType(lib);
 
@@ -143,6 +147,30 @@ public:
 
 	bool InitFontconfig(bool console) {
 		#ifdef USE_FONTCONFIG
+		if (!UseFontConfig())
+			return false;
+
+		WaitFontconfig();
+
+		searchSystemFonts = configHandler->GetBool("UseFontConfigSystemFonts");
+		searchFontAttributes = configHandler->GetBool("FontConfigSearchAttributes");
+		searchApplySubstitutions = configHandler->GetBool("FontConfigApplySubstitutions");
+
+		if (!console) {
+			fcInitFuture = std::async(std::launch::async, [this]() {
+				return InitFontconfigSync(false);
+			});
+			return true;
+		}
+
+		return InitFontconfigSync(true);
+		#else
+		return true;
+		#endif
+	}
+
+	bool InitFontconfigSync(bool console) {
+		#ifdef USE_FONTCONFIG
 		auto LOG_MSG = [console](const std::string& fmt, bool isError, auto&&... args) {
 			if (console) {
 				std::string fmtNL = fmt + "\n";
@@ -158,20 +186,13 @@ public:
 			}
 		};
 
-		if (!UseFontConfig())
-			return false;
-
 		{
-			std::string msg = fmt::sprintf("%s::FontConfigInit (version %d.%d.%d)", __func__, FC_MAJOR, FC_MINOR, FC_REVISION);
+			std::string msg = fmt::sprintf("InitFontconfig::FontConfigInit (version %d.%d.%d)", FC_MAJOR, FC_MINOR, FC_REVISION);
 			ScopedOnceTimer timer(msg);
 			ZoneScopedNC("FtLibraryHandler::FontConfigInit", tracy::Color::Purple);
 
-			searchSystemFonts = configHandler->GetBool("UseFontConfigSystemFonts");
-			searchFontAttributes = configHandler->GetBool("FontConfigSearchAttributes");
-			searchApplySubstitutions = configHandler->GetBool("FontConfigApplySubstitutions");
-
 			FcBool res;
-			std::string errprefix = fmt::sprintf("[%s] Fontconfig(version %d.%d.%d) failed to initialize", __func__, FC_MAJOR, FC_MINOR, FC_REVISION);
+			std::string errprefix = fmt::sprintf("[InitFontconfig] Fontconfig(version %d.%d.%d) failed to initialize", FC_MAJOR, FC_MINOR, FC_REVISION);
 
 			// init configuration
 			FcConfigEnableHome(FcFalse);
@@ -289,23 +310,34 @@ public:
 		if (singleton == nullptr)
 			singleton = std::make_unique<FtLibraryHandler>();
 
+		#ifdef USE_FONTCONFIG
+		singleton->WaitFontconfig();
+		#endif
 		return singleton->config;
 	}
 	static inline bool CanUseFontConfig() {
 		return GetFCConfig() != nullptr;
 	}
 	#ifdef USE_FONTCONFIG
+	void WaitFontconfig() {
+		if (fcInitFuture.valid())
+			fcInitFuture.get();
+	}
 	static FcFontSet *GetGameFontSet() {
+		singleton->WaitFontconfig();
 		return singleton->gameFontSet;
 	}
 	static FcPattern *GetBasePattern() {
+		singleton->WaitFontconfig();
 		return singleton->basePattern;
 	}
 	static void ClearGameFontSet() {
+		singleton->WaitFontconfig();
 		FcFontSetDestroy(singleton->gameFontSet);
 		singleton->gameFontSet = FcFontSetCreate();
 	}
 	static void ClearBasePattern() {
+		singleton->WaitFontconfig();
 		FcPatternDestroy(singleton->basePattern);
 		singleton->basePattern = FcPatternCreate();
 	}
@@ -325,6 +357,7 @@ private:
 	#ifdef USE_FONTCONFIG
 	FcFontSet *gameFontSet;
 	FcPattern *basePattern;
+	std::future<bool> fcInitFuture;
 	#endif
 	bool searchSystemFonts;
 	bool searchFontAttributes;

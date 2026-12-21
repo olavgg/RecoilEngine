@@ -19,8 +19,6 @@
 SoundBuffer::bufferMapT SoundBuffer::bufferMap;
 SoundBuffer::bufferVecT SoundBuffer::buffers;
 
-static std::vector<std::uint8_t> decodeBuffer;
-
 
 #pragma pack(push, 1)
 // Header copied from WavLib by Michael McTernan
@@ -42,17 +40,24 @@ struct WAVHeader
 #pragma pack(pop)
 
 
-bool SoundBuffer::LoadWAV(const std::string& file, const std::vector<std::uint8_t>& buffer)
+SoundBuffer::DecodedData SoundBuffer::DecodeWAV(const std::string& file, const std::vector<std::uint8_t>& buffer)
 {
-	WAVHeader* header = (WAVHeader*)(&buffer[0]);
-
-	if ((buffer.empty()) || memcmp(header->riff, "RIFF", 4) || memcmp(header->wavefmt, "WAVEfmt", 7)) {
+	DecodedData out;
+	if (buffer.size() < sizeof(WAVHeader)) {
 		LOG_L(L_ERROR, "[%s(%s)] invalid header", __func__, file.c_str());
-		return false;
+		return out;
 	}
 
-#define hswabword(c) swabWordInPlace(header->c)
-#define hswabdword(c) swabDWordInPlace(header->c)
+	WAVHeader header;
+	std::memcpy(&header, buffer.data(), sizeof(WAVHeader));
+
+	if (memcmp(header.riff, "RIFF", 4) || memcmp(header.wavefmt, "WAVEfmt", 7)) {
+		LOG_L(L_ERROR, "[%s(%s)] invalid header", __func__, file.c_str());
+		return out;
+	}
+
+#define hswabword(c) swabWordInPlace(header.c)
+#define hswabdword(c) swabDWordInPlace(header.c)
 	hswabword(format_tag);
 	hswabword(channels);
 	hswabword(BlockAlign);
@@ -66,79 +71,68 @@ bool SoundBuffer::LoadWAV(const std::string& file, const std::vector<std::uint8_
 #undef hswabword
 #undef hswabdword
 
-	if (header->format_tag != 1) { // Microsoft PCM format?
+	if (header.format_tag != 1) { // Microsoft PCM format?
 		LOG_L(L_ERROR, "[%s(%s)] invalid format tag", __func__, file.c_str());
-		return false;
+		return out;
 	}
 
 	ALenum format;
-	if (header->channels == 1) {
-		if (header->BitsPerSample == 8) format = AL_FORMAT_MONO8;
-		else if (header->BitsPerSample == 16) format = AL_FORMAT_MONO16;
+	if (header.channels == 1) {
+		if (header.BitsPerSample == 8) format = AL_FORMAT_MONO8;
+		else if (header.BitsPerSample == 16) format = AL_FORMAT_MONO16;
 		else {
-			LOG_L(L_ERROR, "[%s(%s)] invalid number of bits per sample (mono; %d)", __func__, file.c_str(), header->BitsPerSample);
-			return false;
+			LOG_L(L_ERROR, "[%s(%s)] invalid number of bits per sample (mono; %d)", __func__, file.c_str(), header.BitsPerSample);
+			return out;
 		}
 	}
-	else if (header->channels == 2) {
-		if (header->BitsPerSample == 8) format = AL_FORMAT_STEREO8;
-		else if (header->BitsPerSample == 16) format = AL_FORMAT_STEREO16;
+	else if (header.channels == 2) {
+		if (header.BitsPerSample == 8) format = AL_FORMAT_STEREO8;
+		else if (header.BitsPerSample == 16) format = AL_FORMAT_STEREO16;
 		else {
-			LOG_L(L_ERROR, "[%s(%s)] invalid number of bits per sample (stereo; %d)", __func__, file.c_str(), header->BitsPerSample);
-			return false;
+			LOG_L(L_ERROR, "[%s(%s)] invalid number of bits per sample (stereo; %d)", __func__, file.c_str(), header.BitsPerSample);
+			return out;
 		}
 	}
 	else {
-		LOG_L(L_ERROR, "[%s(%s)] invalid number of channels (%d)", __func__, file.c_str(), header->channels);
-		return false;
+		LOG_L(L_ERROR, "[%s(%s)] invalid number of channels (%d)", __func__, file.c_str(), header.channels);
+		return out;
 	}
 
-	if (static_cast<unsigned>(header->datalen) > buffer.size() - sizeof(WAVHeader)) {
+	if (static_cast<unsigned>(header.datalen) > buffer.size() - sizeof(WAVHeader)) {
 		LOG_L(L_ERROR,
 				"[%s(%s)] data length %i greater than actual data length %i",
-				__func__, file.c_str(), header->datalen,
+				__func__, file.c_str(), header.datalen,
 				(int)(buffer.size() - sizeof(WAVHeader)));
 
-//		LOG_L(L_WARNING, "OpenAL: size %d\n", size);
-//		LOG_L(L_WARNING, "OpenAL: sizeof(WAVHeader) %d\n", sizeof(WAVHeader));
-//		LOG_L(L_WARNING, "OpenAL: format_tag %d\n", header->format_tag);
-//		LOG_L(L_WARNING, "OpenAL: channels %d\n", header->channels);
-//		LOG_L(L_WARNING, "OpenAL: BlockAlign %d\n", header->BlockAlign);
-//		LOG_L(L_WARNING, "OpenAL: BitsPerSample %d\n", header->BitsPerSample);
-//		LOG_L(L_WARNING, "OpenAL: totalLength %d\n", header->totalLength);
-//		LOG_L(L_WARNING, "OpenAL: length %d\n", header->length);
-//		LOG_L(L_WARNING, "OpenAL: SamplesPerSec %d\n", header->SamplesPerSec);
-//		LOG_L(L_WARNING, "OpenAL: AvgBytesPerSec %d\n", header->AvgBytesPerSec);
-
-		header->datalen = std::uint32_t(buffer.size() - sizeof(WAVHeader))&(~std::uint32_t((header->BitsPerSample*header->channels)/8 -1));
+		header.datalen = std::uint32_t(buffer.size() - sizeof(WAVHeader))&(~std::uint32_t((header.BitsPerSample*header.channels)/8 -1));
 	}
 
-	if (header->datalen <= 0 || !AlGenBuffer(file, format, &buffer[sizeof(WAVHeader)], header->datalen, header->SamplesPerSec))
-		LOG_L(L_WARNING, "[%s(%s)] failed generating buffer", __func__, file.c_str());
-
-	filename = file;
-	channels = header->channels;
-	length   = float(header->datalen) / (header->channels * header->SamplesPerSec * header->BitsPerSample);
-
-	return true;
+	out.filename = file;
+	out.format = format;
+	out.channels = header.channels;
+	out.rate = header.SamplesPerSec;
+	out.length = float(header.datalen) / (header.channels * header.SamplesPerSec * header.BitsPerSample);
+	if (header.datalen > 0) {
+		out.pcm.assign(buffer.data() + sizeof(WAVHeader), buffer.data() + sizeof(WAVHeader) + header.datalen);
+	}
+	out.ok = true;
+	return out;
 }
 
-bool SoundBuffer::LoadVorbis(const std::string& file, const std::vector<std::uint8_t>& buffer)
+SoundBuffer::DecodedData SoundBuffer::DecodeVorbis(const std::string& file, const std::vector<std::uint8_t>& buffer)
 {
+	DecodedData out;
 	OggDecoder decoder;
-	const bool loaded = decoder.LoadData(buffer.data(), buffer.size());
-	if (!loaded) {
-		return false;
-	}
+	if (!decoder.LoadData(buffer.data(), buffer.size()))
+		return out;
 
 	ALenum format;
-
 	switch (decoder.GetChannels()) {
 		case  1: { format = AL_FORMAT_MONO16  ; } break;
 		case  2: { format = AL_FORMAT_STEREO16; } break;
 		default: {
 			LOG_L(L_ERROR, "[%s(%s)] invalid number of channels (%i)", __func__, file.c_str(), decoder.GetChannels());
-			return false;
+			return out;
 		}
 	}
 
@@ -146,22 +140,22 @@ bool SoundBuffer::LoadVorbis(const std::string& file, const std::vector<std::uin
 	int section = 0;
 	long read = 0;
 
-	decodeBuffer.resize(DECODE_BUFFER_SIZE);
+	out.pcm.resize(DECODE_BUFFER_SIZE);
 
 	do {
 		// enlarge buffer so ov_read has enough space
-		if ((4 * pos) > (3 * decodeBuffer.size()))
-			decodeBuffer.resize(decodeBuffer.size() * 2);
-		switch ((read = decoder.Read(&decodeBuffer[pos], decodeBuffer.size() - pos, 0, 2, 1, &section))) {
+		if ((4 * pos) > (3 * out.pcm.size()))
+			out.pcm.resize(out.pcm.size() * 2);
+		switch ((read = decoder.Read(&out.pcm[pos], out.pcm.size() - pos, 0, 2, 1, &section))) {
 			case OV_HOLE:
 				LOG_L(L_WARNING, "[%s(%s)] garbage or corrupt page in stream (non-fatal)", __func__, file.c_str());
 				continue; // read next
 			case OV_EBADLINK:
 				LOG_L(L_WARNING, "[%s(%s)] corrupted stream", __func__, file.c_str());
-				return false; // abort
+				return DecodedData{}; // abort
 			case OV_EINVAL:
 				LOG_L(L_WARNING, "[%s(%s)] corrupted headers", __func__, file.c_str());
-				return false; // abort
+				return DecodedData{}; // abort
 			default:
 				break; // all good
 		}
@@ -169,58 +163,87 @@ bool SoundBuffer::LoadVorbis(const std::string& file, const std::vector<std::uin
 		pos += read;
 	} while (read > 0); // read == 0 indicated EOF, read < 0 is error
 
-	if (!AlGenBuffer(file, format, &decodeBuffer[0], pos, decoder.GetRate()))
-		LOG_L(L_WARNING, "[%s(%s)] failed generating buffer", __func__, file.c_str());
-
-	filename = file;
-	channels = decoder.GetChannels();
-	length   = decoder.GetTotalTime();
-	return true;
+	out.pcm.resize(pos);
+	out.filename = file;
+	out.format = format;
+	out.channels = decoder.GetChannels();
+	out.rate = decoder.GetRate();
+	out.length = decoder.GetTotalTime();
+	out.ok = true;
+	return out;
 }
 
-bool SoundBuffer::LoadMp3(const std::string& file, const std::vector<std::uint8_t>& buffer)
+SoundBuffer::DecodedData SoundBuffer::DecodeMp3(const std::string& file, const std::vector<std::uint8_t>& buffer)
 {
+	DecodedData out;
 	auto decoder = Mp3Decoder();
-	const bool loaded = decoder.LoadData(buffer.data(), buffer.size());
-	if (!loaded) {
-		return false;
-	}
+	if (!decoder.LoadData(buffer.data(), buffer.size()))
+		return out;
 
 	ALenum format;
-
 	switch (decoder.GetChannels()) {
 		case  1: { format = AL_FORMAT_MONO16  ; } break;
 		case  2: { format = AL_FORMAT_STEREO16; } break;
 		default: {
 			LOG_L(L_ERROR, "[%s(%s)] invalid number of channels (%i)", __func__, file.c_str(), decoder.GetChannels());
-			return false;
+			return out;
 		}
 	}
 
 	size_t pos = 0;
 	long read = 0;
 
-	decodeBuffer.resize(DECODE_BUFFER_SIZE);
+	out.pcm.resize(DECODE_BUFFER_SIZE);
 
 	do {
-		if ((4 * pos) > (3 * decodeBuffer.size()))
-			decodeBuffer.resize(decodeBuffer.size() * 2);
-		read = decoder.Read(&decodeBuffer[pos], decodeBuffer.size() - pos, 0, 0, 0, 0);
+		if ((4 * pos) > (3 * out.pcm.size()))
+			out.pcm.resize(out.pcm.size() * 2);
+		read = decoder.Read(&out.pcm[pos], out.pcm.size() - pos, 0, 0, 0, 0);
 		if (read < 0) {
 			LOG_L(L_WARNING, "[%s(%s)] corrupt page in stream: %ld", __func__, file.c_str(), read);
-			return false; // abort
+			return DecodedData{}; // abort
 		}
 
 		pos += read;
 	} while (read > 0); // read == 0 indicated EOF, read < 0 is error
 
-	if (!AlGenBuffer(file, format, &decodeBuffer[0], pos, decoder.GetRate()))
-		LOG_L(L_WARNING, "[%s(%s)] failed generating buffer", __func__, file.c_str());
+	out.pcm.resize(pos);
+	out.filename = file;
+	out.format = format;
+	out.channels = decoder.GetChannels();
+	out.rate = decoder.GetRate();
+	out.length = decoder.GetTotalTime();
+	out.ok = true;
+	return out;
+}
 
-	filename = file;
-	channels = decoder.GetChannels();
-	length   = decoder.GetTotalTime();
+bool SoundBuffer::UploadDecoded(const DecodedData& decoded)
+{
+	if (!decoded.ok)
+		return false;
+
+	if (decoded.pcm.empty() || !AlGenBuffer(decoded.filename, decoded.format, decoded.pcm.data(), decoded.pcm.size(), decoded.rate))
+		LOG_L(L_WARNING, "[%s(%s)] failed generating buffer", __func__, decoded.filename.c_str());
+
+	filename = decoded.filename;
+	channels = decoded.channels;
+	length   = decoded.length;
 	return true;
+}
+
+bool SoundBuffer::LoadWAV(const std::string& file, const std::vector<std::uint8_t>& buffer)
+{
+	return UploadDecoded(DecodeWAV(file, buffer));
+}
+
+bool SoundBuffer::LoadVorbis(const std::string& file, const std::vector<std::uint8_t>& buffer)
+{
+	return UploadDecoded(DecodeVorbis(file, buffer));
+}
+
+bool SoundBuffer::LoadMp3(const std::string& file, const std::vector<std::uint8_t>& buffer)
+{
+	return UploadDecoded(DecodeMp3(file, buffer));
 }
 
 bool SoundBuffer::AlGenBuffer(const std::string& file, ALenum format, const std::uint8_t* data, size_t datalength, int rate)

@@ -9,6 +9,7 @@
 
 #include "LuaVFS.h"
 #include "LuaInclude.h"
+#include "LuaBytecodeCache.h"
 #include "LuaHandle.h"
 #include "LuaHashString.h"
 #include "LuaIO.h"
@@ -18,6 +19,9 @@
 #include "System/FileSystem/ArchiveScanner.h"
 #include "System/FileSystem/VFSHandler.h"
 #include "System/FileSystem/FileSystem.h"
+#include "System/LobbyPreloader.h"
+#include "Game/Game.h"
+#include "Lua/LuaMenu.h"
 #include "System/Log/ILog.h"
 #include "System/StringUtil.h"
 #include "System/TimeProfiler.h"
@@ -341,7 +345,7 @@ int LuaVFS::Include(lua_State* L, bool synced)
 	}
 
 	LuaUtils::TracyRemoveAlsoExtras(fileData.data());
-	if ((luaError = luaL_loadbuffer(L, fileData.c_str(), fileData.size(), fileName.c_str())) != 0) {
+	if ((luaError = LuaBytecodeCache::LoadBufferCached(L, fileData.c_str(), fileData.size(), fileName.c_str())) != 0) {
 		const auto buf = fmt::format("[LuaVFS::{}(synced={})][loadbuf] file={} error={} ({}) cenv={} vfsmode={}", __func__, synced, fileName, luaError, lua_tostring(L, -1), hasCustomEnv, mode);
 		lua_pushlstring(L, buf.c_str(), buf.size());
 		lua_error(L);
@@ -659,6 +663,15 @@ int LuaVFS::UseArchive(lua_State* L)
 	const CArchiveScanner::ArchiveData& archiveData = archiveScanner->GetArchiveData(archiveName);
 	if (archiveData.IsEmpty())
 		luaL_error(L, "[VFS::%s] archive \"%s\" not found", __func__, archiveName.c_str());
+
+	// When the lobby (LuaMenu) inspects a map or game archive before Start, warm it in the background
+	if (luaMenu != nullptr && game == nullptr) {
+		if (archiveData.GetModType() == modtype::map) {
+			LobbyPreloader::RequestPreloadMap(archiveName);
+		} else if (archiveData.GetModType() == modtype::primary) {
+			LobbyPreloader::RequestPreloadGame(archiveName);
+		}
+	}
 
 	constexpr int funcIndex = 2;
 	if (!lua_isfunction(L, funcIndex))

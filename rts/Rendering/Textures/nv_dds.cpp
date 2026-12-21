@@ -158,8 +158,10 @@
 //         GL_UNSIGNED_BYTE, image[0].get_mipmap(i));
 // }
 
+#include <algorithm>
 #include <cstring>
 #include <cassert>
+#include <utility>
 
 #include <nowide/cstdio.hpp>
 
@@ -366,10 +368,21 @@ bool CDDSImage::load(string filename, bool flipImage)
 		ddsh10.miscFlags2 = swabDWord(ddsh10.miscFlags2);
 	}
 
-	// if in VFS, read post-header data directly from buffer
+	// read post-header data once into fileBuf (both VFS-buffered and raw files)
 	if (file.IsBuffered()) {
 		fileBuf = std::move(file.GetBuffer());
 		filePos = file.GetPos();
+	} else {
+		const int curPos = file.GetPos();
+		const int totalSize = file.FileSize();
+		if (totalSize > curPos && curPos >= 0) {
+			const int remaining = totalSize - curPos;
+			fileBuf.resize(static_cast<size_t>(remaining));
+			const int nread = file.Read(fileBuf.data(), remaining);
+			if (nread != remaining)
+				fileBuf.clear();
+			filePos = 0;
+		}
 	}
 #endif
 
@@ -571,6 +584,8 @@ bool CDDSImage::load(string filename, bool flipImage)
 
 			fileBuf.clear();
 		} else {
+			if (static_cast<size_t>(filePos) + size > fileBuf.size())
+				return false;
 			img.create(width, height, depth, size, fileBuf.data() + filePos);
 			filePos += size;
 		}
@@ -618,6 +633,8 @@ bool CDDSImage::load(string filename, bool flipImage)
 
 				fileBuf.clear();
 			} else {
+				if (static_cast<size_t>(filePos) + size > fileBuf.size())
+					return false;
 				mipmap.create(w, h, d, size, fileBuf.data() + filePos);
 				filePos += size;
 			}
@@ -1127,6 +1144,7 @@ void CDDSImage::flip(CSurface &surface) const
 
         unsigned int imagesize = surface.get_size()/surface.get_depth();
         linesize = imagesize / surface.get_height();
+        std::vector<unsigned char> rowBuf(linesize);
 
         for (unsigned int n = 0; n < surface.get_depth(); n++)
         {
@@ -1136,7 +1154,9 @@ void CDDSImage::flip(CSurface &surface) const
 
             for (unsigned int i = 0; i < (surface.get_height() >> 1); i++)
             {
-                swap(bottom, top, linesize);
+                memcpy(rowBuf.data(), bottom, linesize);
+                memcpy(bottom, top, linesize);
+                memcpy(top, rowBuf.data(), linesize);
 
                 top += linesize;
                 bottom -= linesize;
@@ -1177,6 +1197,7 @@ void CDDSImage::flip(CSurface &surface) const
         }
 
         linesize = xblocks * blocksize;
+        std::vector<unsigned char> rowBuf(linesize);
 
         DXTColBlock *top;
         DXTColBlock *bottom;
@@ -1189,7 +1210,9 @@ void CDDSImage::flip(CSurface &surface) const
             (this->*flipblocks)(top, xblocks);
             (this->*flipblocks)(bottom, xblocks);
 
-            swap(bottom, top, linesize);
+            memcpy(rowBuf.data(), bottom, linesize);
+            memcpy(bottom, top, linesize);
+            memcpy(top, rowBuf.data(), linesize);
         }
     }
 }
@@ -1206,17 +1229,13 @@ void CDDSImage::flip_texture(CTexture &texture) const
 }
 
 ///////////////////////////////////////////////////////////////////////////////
-// swap to sections of memory
+// swap two sections of memory without heap allocations
 void CDDSImage::swap(void *byte1, void *byte2, unsigned int size) const
 {
 	RECOIL_DETAILED_TRACY_ZONE;
-    unsigned char *tmp = new unsigned char[size];
-
-    memcpy(tmp, byte1, size);
-    memcpy(byte1, byte2, size);
-    memcpy(byte2, tmp, size);
-
-    delete [] tmp;
+    unsigned char *a = static_cast<unsigned char*>(byte1);
+    unsigned char *b = static_cast<unsigned char*>(byte2);
+    std::swap_ranges(a, a + size, b);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -1228,8 +1247,8 @@ void CDDSImage::flip_blocks_dxtc1(DXTColBlock *line, unsigned int numBlocks) con
 
     for (unsigned int i = 0; i < numBlocks; i++)
     {
-        swap(&curblock->row[0], &curblock->row[3], sizeof(unsigned char));
-        swap(&curblock->row[1], &curblock->row[2], sizeof(unsigned char));
+        std::swap(curblock->row[0], curblock->row[3]);
+        std::swap(curblock->row[1], curblock->row[2]);
 
         curblock++;
     }
@@ -1247,13 +1266,13 @@ void CDDSImage::flip_blocks_dxtc3(DXTColBlock *line, unsigned int numBlocks) con
     {
         alphablock = reinterpret_cast<DXT3AlphaBlock*>(curblock);
 
-        swap(&alphablock->row[0], &alphablock->row[3], sizeof(unsigned short));
-        swap(&alphablock->row[1], &alphablock->row[2], sizeof(unsigned short));
+        std::swap(alphablock->row[0], alphablock->row[3]);
+        std::swap(alphablock->row[1], alphablock->row[2]);
 
         curblock++;
 
-        swap(&curblock->row[0], &curblock->row[3], sizeof(unsigned char));
-        swap(&curblock->row[1], &curblock->row[2], sizeof(unsigned char));
+        std::swap(curblock->row[0], curblock->row[3]);
+        std::swap(curblock->row[1], curblock->row[2]);
 
         curblock++;
     }
@@ -1336,8 +1355,8 @@ void CDDSImage::flip_blocks_dxtc5(DXTColBlock *line, unsigned int numBlocks) con
 
         curblock++;
 
-        swap(&curblock->row[0], &curblock->row[3], sizeof(unsigned char));
-        swap(&curblock->row[1], &curblock->row[2], sizeof(unsigned char));
+        std::swap(curblock->row[0], curblock->row[3]);
+        std::swap(curblock->row[1], curblock->row[2]);
 
         curblock++;
     }

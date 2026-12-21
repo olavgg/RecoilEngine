@@ -42,6 +42,7 @@
 #include "System/FileSystem/ArchiveScanner.h"
 #include "System/FileSystem/FileSystem.h"
 #include "System/FileSystem/VFSHandler.h"
+#include "System/LobbyPreloader.h"
 #include "System/LoadSave/DemoRecorder.h"
 #include "System/LoadSave/DemoReader.h"
 #include "System/LoadSave/LoadSaveHandler.h"
@@ -254,6 +255,7 @@ void CPreGame::AddMapArchivesToVFS(const CGameSetup* setup)
 
 	// load map archive
 	vfsHandler->AddArchiveWithDeps(setup->mapName, false);
+	LobbyPreloader::RequestPreloadMap(setup->mapName);
 }
 
 void CPreGame::AddModArchivesToVFS(const CGameSetup* setup)
@@ -270,6 +272,7 @@ void CPreGame::AddModArchivesToVFS(const CGameSetup* setup)
 
 	// load game archive
 	vfsHandler->AddArchiveWithDeps(setup->modName, false);
+	LobbyPreloader::RequestPreloadGame(setup->modName);
 
 	modFileName = archiveScanner->ArchiveFromName(setup->modName);
 }

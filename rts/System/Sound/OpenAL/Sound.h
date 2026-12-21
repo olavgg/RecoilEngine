@@ -4,6 +4,8 @@
 #define _SOUND_H_
 
 #include <atomic>
+#include <deque>
+#include <future>
 #include <string>
 #include <vector>
 #include <al.h>
@@ -11,6 +13,7 @@
 #include <SDL.h>
 
 #include "System/Sound/ISound.h"
+#include "SoundBuffer.h"
 #include "System/float3.h"
 #include "System/UnorderedMap.hpp"
 #include "System/UnorderedSet.hpp"
@@ -74,6 +77,7 @@ public:
 	int GetFrameSize() const { return frameSize; }
 
 	std::vector<std::string> GetSoundDevices() override;
+	void StopAsyncPreload() override;
 private:
 	typedef spring::unordered_map<std::string, std::string> SoundItemNameMap;
 	typedef spring::unordered_map<std::string, SoundItemNameMap> SoundItemDefsMap;
@@ -90,6 +94,7 @@ private:
 
 	void Update();
 	void UpdateListenerReal();
+	void ProcessAsyncPreloadedSounds();
 
 	int GetMaxMonoSources(ALCdevice* device, int cfgMaxSounds);
 	void GenSources(int alMaxSounds);
@@ -141,6 +146,20 @@ private:
 	std::atomic<bool> updateListener = {false};
 	std::atomic<bool> soundThreadQuit = {false};
 	std::atomic<bool> canLoadDefs = {false};
+
+	struct AsyncDecodedSound {
+		std::string path;
+		SoundBuffer::DecodedData decoded;
+		bool fileMissing = false;
+		bool unknownExt = false;
+		std::string ext;
+	};
+	spring::mutex asyncPreloadMutex;
+	std::deque<AsyncDecodedSound> asyncDecodedQueue;
+	std::vector<std::string> asyncPreloadNames;
+	std::vector<std::future<void>> asyncPreloadWorkers;
+	std::atomic<uint32_t> asyncPreloadActiveWorkers = {0};
+	std::atomic<bool> asyncPreloadCancel = {false};
 };
 
 #endif // _SOUND_H_

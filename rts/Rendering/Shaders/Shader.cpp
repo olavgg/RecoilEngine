@@ -1,6 +1,7 @@
 /* This file is part of the Spring engine (GPL v2 or later), see LICENSE.html */
 
 #include "Rendering/Shaders/Shader.h"
+#include "Rendering/Shaders/ShaderBinaryCache.h"
 #include "Rendering/Shaders/ShaderHandler.h"
 #include "Rendering/Shaders/LuaShaderContainer.h"
 #include "Rendering/Shaders/GLSLCopyState.h"
@@ -645,40 +646,92 @@ namespace Shader {
 
 		// recompile if not found in cache (id 0)
 		if (objID == 0) {
+			const bool useBinCache = ShaderBinaryCache::IsSupported();
+			ShaderBinaryCache::Key binKey;
+
+			if (useBinCache) {
+				ShaderBinaryCache::Hasher hasher;
+				hasher.UpdateString("glsl");
+				hasher.UpdateU32(static_cast<uint32_t>(shaderObjs.size()));
+				for (const IShaderObject* so : shaderObjs) {
+					hasher.UpdateU32(so->GetType());
+					hasher.UpdateString(so->GetRawDefs());
+					hasher.UpdateString(so->GetModDefs());
+					hasher.UpdateString(so->GetSrcText());
+				}
+
+				std::vector<std::pair<std::string, uint32_t>> sortedAttribs(attribLocations.begin(), attribLocations.end());
+				std::sort(sortedAttribs.begin(), sortedAttribs.end());
+				hasher.UpdateU32(static_cast<uint32_t>(sortedAttribs.size()));
+				for (const auto& [attrName, attrIdx] : sortedAttribs) {
+					hasher.UpdateString(attrName);
+					hasher.UpdateU32(attrIdx);
+				}
+
+				std::vector<std::pair<std::string, uint32_t>> sortedOutputs(outputLocations.begin(), outputLocations.end());
+				std::sort(sortedOutputs.begin(), sortedOutputs.end());
+				hasher.UpdateU32(static_cast<uint32_t>(sortedOutputs.size()));
+				for (const auto& [outName, outIdx] : sortedOutputs) {
+					hasher.UpdateString(outName);
+					hasher.UpdateU32(outIdx);
+				}
+
+				binKey = hasher.Finalize();
+			}
+
 			objID = glCreateProgram();
 
-			bool shadersValid = true;
-			for (IShaderObject*& so: shaderObjs) {
-				assert(dynamic_cast<GLSLShaderObject*>(so));
-
-				auto gso = static_cast<GLSLShaderObject*>(so);
-				auto obj = gso->CompileShaderObject();
-
-				if (obj->valid) {
-					glAttachShader(objID, obj->id);
-				} else {
-					shadersValid = false;
+			bool loadedFromBinCache = false;
+			if (useBinCache) {
+				loadedFromBinCache = ShaderBinaryCache::TryLoadBinary(objID, "eng", binKey);
+				if (!loadedFromBinCache) {
+					glDeleteProgram(objID);
+					objID = glCreateProgram();
 				}
 			}
 
-			if (!shadersValid)
-				return;
+			if (loadedFromBinCache) {
+				valid = true;
+			} else {
+				bool shadersValid = true;
+				for (IShaderObject*& so: shaderObjs) {
+					assert(dynamic_cast<GLSLShaderObject*>(so));
 
-			for (const auto& [name, index] : attribLocations) {
-				glBindAttribLocation(objID, index, name.c_str());
-			}
+					auto gso = static_cast<GLSLShaderObject*>(so);
+					auto obj = gso->CompileShaderObject();
 
-			for (const auto& [name, index] : outputLocations) {
-				glBindFragDataLocation(objID, index, name.c_str());
-			}
+					if (obj->valid) {
+						glAttachShader(objID, obj->id);
+					} else {
+						shadersValid = false;
+					}
+				}
 
-			glLinkProgram(objID);
+				if (!shadersValid)
+					return;
 
-			valid = glslIsValid(objID);
-			log += glslGetLog(objID);
+				for (const auto& [name, index] : attribLocations) {
+					glBindAttribLocation(objID, index, name.c_str());
+				}
 
-			if (!IsValid() && logReporting) {
-				LOG_L(L_WARNING, "[GLSL-PO::%s] program-object name: %s, link-log:\n%s\n", __func__, name.c_str(), log.c_str());
+				for (const auto& [name, index] : outputLocations) {
+					glBindFragDataLocation(objID, index, name.c_str());
+				}
+
+				if (useBinCache)
+					ShaderBinaryCache::PrepareForBinaryRetrieval(objID);
+
+				glLinkProgram(objID);
+
+				valid = glslIsValid(objID);
+				log += glslGetLog(objID);
+
+				if (IsValid() && useBinCache)
+					ShaderBinaryCache::SaveBinary(objID, "eng", binKey);
+
+				if (!IsValid() && logReporting) {
+					LOG_L(L_WARNING, "[GLSL-PO::%s] program-object name: %s, link-log:\n%s\n", __func__, name.c_str(), log.c_str());
+				}
 			}
 
 			#ifdef _DEBUG
@@ -726,13 +779,14 @@ namespace Shader {
 			}
 		}
 
-		// FIXME: fails on ATI, see https://springrts.com/mantis/view.php?id=4715
-		if (validate && (!globalRendering->haveAMD && !globalRendering->haveIntel))
-			Validate();
-
-		// copy full program state from old to new program (uniforms etc.)
+		// Copy full program state (uniforms, sampler unit bindings) before validation so
+		// samplers do not collide on unit 0 during glValidateProgram.
 		if (IsValid())
 			GLSLCopyState(objID, oldValid ? oldProgID : 0, &uniformStates);
+
+		// FIXME: fails on ATI, see https://springrts.com/mantis/view.php?id=4715
+		if (validate && IsValid() && (!globalRendering->haveAMD && !globalRendering->haveIntel))
+			Validate();
 
 		// delete old program when not further used
 		if (deleteOldShader)

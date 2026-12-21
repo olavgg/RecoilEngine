@@ -58,6 +58,7 @@
 
 
 #include "LuaInclude.h"
+#include "LuaBytecodeCache.h"
 
 #include "lib/luasocket/src/luasocket.h"
 
@@ -539,7 +540,7 @@ bool CLuaHandle::LoadCode(lua_State* L, std::string code, const string& debug)
 	const LuaUtils::ScopedDebugTraceBack traceBack(L);
 
 	LuaUtils::TracyRemoveAlsoExtras(code.data());
-	const int error = luaL_loadbuffer(L, code.c_str(), code.size(), debug.c_str());
+	const int error = LuaBytecodeCache::LoadBufferCached(L, code.c_str(), code.size(), debug.c_str());
 
 	if (error != 0) {
 		LOG_L(L_ERROR, "[%s::%s] error=%i (%s) debug=%s msg=%s", name.c_str(), __func__, error, LuaErrorString(error), debug.c_str(), lua_tostring(L, -1));
@@ -585,6 +586,8 @@ int CLuaHandle::LoadStringData(lua_State* L)
 
 	auto handle = GetHandle(L);
 
+	// Never cache dynamic loadstring/LoadStringData chunks: untrusted scripts could otherwise
+	// pollute the shared cache or probe cached entries.
 	if (luaL_loadbuffer_privileged(L, str, len, chunkname, handle->GetDevMode()) != 0) {
 		lua_pushnil(L);
 		lua_insert(L, -2);

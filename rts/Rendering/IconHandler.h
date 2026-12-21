@@ -117,8 +117,10 @@ namespace icon {
 
 			void DumpAtlasTextures(const std::string& fileExt = "png") const;
 		private:
-			bool UpdateAtlasData(size_t atlasIdx);
+			bool UpdateAtlasData(size_t atlasIdx, bool* hadOomFailure = nullptr);
 			bool CreateAtlasTexture(size_t atlasIdx);
+			bool TryLoadCachedAtlas(size_t atlasIdx, std::string& outCacheKey);
+			void SaveCachedAtlas(size_t atlasIdx, const std::string& cacheKey) const;
 			void LoadIcons(const std::string& filename);
 		private:
 			static constexpr int DEFAULT_NUM_OF_TEXTURE_LEVELS = 4;

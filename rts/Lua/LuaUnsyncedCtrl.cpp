@@ -5,6 +5,7 @@
 #include "Game/Camera/DollyController.h"
 #include "LuaConfig.h"
 #include "LuaInclude.h"
+#include "LuaIO.h"
 #include "LuaHandle.h"
 #include "LuaHashString.h"
 #include "LuaMenu.h"
@@ -38,6 +39,7 @@
 #include "Game/UI/MiniMap.h"
 #include "Game/UI/MouseHandler.h"
 #include "System/Input/PointerWarp.h"
+#include "System/LobbyPreloader.h"
 #include "Game/UI/Groups/Group.h"
 #include "Game/UI/Groups/GroupHandler.h"
 #include "Map/MapInfo.h"
@@ -279,6 +281,8 @@ bool LuaUnsyncedCtrl::PushEntries(lua_State* L)
 
 	REGISTER_LUA_CFUNC(Reload);
 	REGISTER_LUA_CFUNC(Restart);
+	REGISTER_LUA_CFUNC(PreloadMap);
+	REGISTER_LUA_CFUNC(PreloadGame);
 	REGISTER_LUA_CFUNC(Start);
 	REGISTER_LUA_CFUNC(Quit);
 
@@ -2739,6 +2743,11 @@ int LuaUnsyncedCtrl::SetUnitDefImage(lua_State* L)
 int LuaUnsyncedCtrl::ExtractModArchiveFile(lua_State* L)
 {
 	const string path = luaL_checkstring(L, 1);
+
+	if (!LuaIO::IsSimplePath(path) || !LuaIO::SafeWritePath(path)) {
+		luaL_error(L, "cannot extract file \"%s\": unsafe path", path.c_str());
+		return 0;
+	}
 
 	CFileHandler vfsFile(path, SPRING_VFS_ZIP);
 	CFileHandler rawFile(path, SPRING_VFS_RAW);
@@ -5481,6 +5490,32 @@ int LuaUnsyncedCtrl::SetWindowMaximized(lua_State* L)
 int LuaUnsyncedCtrl::Reload(lua_State* L)
 {
 	return (ReloadOrRestart("", luaL_checkstring(L, 1), false));
+}
+
+
+/*** @function Spring.PreloadMap
+ * @param mapName string Map archive name to warm in the background while in the lobby.
+ * @return nil
+ */
+int LuaUnsyncedCtrl::PreloadMap(lua_State* L)
+{
+	const char* mapName = luaL_checkstring(L, 1);
+	if (mapName != nullptr && mapName[0] != '\0')
+		LobbyPreloader::RequestPreloadMap(mapName);
+	return 0;
+}
+
+
+/*** @function Spring.PreloadGame
+ * @param gameName string Game archive name to warm in the background while in the lobby.
+ * @return nil
+ */
+int LuaUnsyncedCtrl::PreloadGame(lua_State* L)
+{
+	const char* gameName = luaL_checkstring(L, 1);
+	if (gameName != nullptr && gameName[0] != '\0')
+		LobbyPreloader::RequestPreloadGame(gameName);
+	return 0;
 }
 
 

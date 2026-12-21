@@ -30,6 +30,7 @@ namespace QTPFS {
 
 	struct INode {
 			friend SearchNode;
+			friend struct NodeLayer;
 	public:
 		struct NeighbourPoints {
 			int nodeId;

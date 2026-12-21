@@ -17,6 +17,7 @@
 #include "System/StringUtil.h"
 #include "System/TypeToStr.h"
 #include "Rendering/GlobalRendering.h"
+#include "Rendering/Shaders/ShaderBinaryCache.h"
 #include "Rendering/Models/ModelsMemStorage.h"
 #include "Rendering/Models/ModelsMemStorageDefs.h"
 #include "Rendering/UniformConstants.h"
@@ -673,89 +674,141 @@ int LuaShaders::CreateShader(lua_State* L)
 
 	CLuaHandle::GetActiveShaders(L).errorLog.clear();
 
-	bool success;
-	const GLuint vertObj = CompileObject(L, shdrDefs, vertSrcs, GL_VERTEX_SHADER, success);
+	const bool useBinCache = ShaderBinaryCache::IsSupported();
+	ShaderBinaryCache::Key binKey;
 
-	if (!success)
-		return 0;
+	if (useBinCache) {
+		ShaderBinaryCache::Hasher hasher;
+		hasher.UpdateString("lua");
+		auto hashVec = [&hasher](const std::vector<std::string>& vec) {
+			hasher.UpdateU32(static_cast<uint32_t>(vec.size()));
+			for (const auto& s : vec)
+				hasher.UpdateString(s);
+		};
+		hashVec(shdrDefs);
+		hashVec(vertSrcs);
+		hashVec(tcsSrcs);
+		hashVec(tesSrcs);
+		hashVec(geomSrcs);
+		hashVec(fragSrcs);
+		hashVec(compSrcs);
 
-	const GLuint tcsObj = CompileObject(L, shdrDefs,  tcsSrcs, GL_TESS_CONTROL_SHADER, success);
+		if (!geomSrcs.empty()) {
+			constexpr const char* geoParamNames[] = { "geoInputType", "geoOutputType", "geoOutputVerts" };
+			for (const char* pName : geoParamNames) {
+				lua_getfield(L, 1, pName);
+				if (lua_israwnumber(L, -1)) {
+					hasher.UpdateU32(1u);
+					hasher.UpdateU32(static_cast<uint32_t>(lua_toint(L, -1)));
+				} else {
+					hasher.UpdateU32(0u);
+				}
+				lua_pop(L, 1);
+			}
+		}
 
-	if (!success) {
-		glDeleteShader(vertObj);
-		return 0;
+		binKey = hasher.Finalize();
 	}
 
-	const GLuint tesObj = CompileObject(L, shdrDefs,  tesSrcs,  GL_TESS_EVALUATION_SHADER, success);
-
-	if (!success) {
-		glDeleteShader(vertObj);
-		glDeleteShader(tcsObj);
-		return 0;
+	GLuint prog = 0;
+	bool loadedFromBinCache = false;
+	if (useBinCache) {
+		prog = glCreateProgram();
+		loadedFromBinCache = ShaderBinaryCache::TryLoadBinary(prog, "lua", binKey);
+		if (!loadedFromBinCache) {
+			glDeleteProgram(prog);
+			prog = 0;
+		}
 	}
-	const GLuint geomObj = CompileObject(L, shdrDefs, geomSrcs, GL_GEOMETRY_SHADER, success);
-
-	if (!success) {
-		glDeleteShader(vertObj);
-		glDeleteShader(tcsObj);
-		glDeleteShader(tesObj);
-		return 0;
-	}
-
-	const GLuint fragObj = CompileObject(L, shdrDefs, fragSrcs, GL_FRAGMENT_SHADER, success);
-
-	if (!success) {
-		glDeleteShader(vertObj);
-		glDeleteShader(tcsObj);
-		glDeleteShader(tesObj);
-		glDeleteShader(geomObj);
-		return 0;
-	}
-
-	const GLuint compObj = CompileObject(L, shdrDefs, compSrcs, GL_COMPUTE_SHADER, success);
-
-	if (!success)
-		return 0;
-
-	const GLuint prog = glCreateProgram();
 
 	Program p(prog);
+	GLint linkStatus = GL_TRUE;
+	GLint validStatus = GL_FALSE;
 
-	if (vertObj != 0) {
-		glAttachShader(prog, vertObj);
-		p.objects.emplace_back(vertObj, GL_VERTEX_SHADER);
+	if (!loadedFromBinCache) {
+		bool success;
+		const GLuint vertObj = CompileObject(L, shdrDefs, vertSrcs, GL_VERTEX_SHADER, success);
+
+		if (!success)
+			return 0;
+
+		const GLuint tcsObj = CompileObject(L, shdrDefs,  tcsSrcs, GL_TESS_CONTROL_SHADER, success);
+
+		if (!success) {
+			glDeleteShader(vertObj);
+			return 0;
+		}
+
+		const GLuint tesObj = CompileObject(L, shdrDefs,  tesSrcs,  GL_TESS_EVALUATION_SHADER, success);
+
+		if (!success) {
+			glDeleteShader(vertObj);
+			glDeleteShader(tcsObj);
+			return 0;
+		}
+		const GLuint geomObj = CompileObject(L, shdrDefs, geomSrcs, GL_GEOMETRY_SHADER, success);
+
+		if (!success) {
+			glDeleteShader(vertObj);
+			glDeleteShader(tcsObj);
+			glDeleteShader(tesObj);
+			return 0;
+		}
+
+		const GLuint fragObj = CompileObject(L, shdrDefs, fragSrcs, GL_FRAGMENT_SHADER, success);
+
+		if (!success) {
+			glDeleteShader(vertObj);
+			glDeleteShader(tcsObj);
+			glDeleteShader(tesObj);
+			glDeleteShader(geomObj);
+			return 0;
+		}
+
+		const GLuint compObj = CompileObject(L, shdrDefs, compSrcs, GL_COMPUTE_SHADER, success);
+
+		if (!success)
+			return 0;
+
+		prog = glCreateProgram();
+		p.id = prog;
+
+		if (vertObj != 0) {
+			glAttachShader(prog, vertObj);
+			p.objects.emplace_back(vertObj, GL_VERTEX_SHADER);
+		}
+
+		if (tcsObj != 0) {
+			glAttachShader(prog, tcsObj);
+			p.objects.emplace_back(tcsObj, GL_TESS_CONTROL_SHADER);
+		}
+		if (tesObj != 0) {
+			glAttachShader(prog, tesObj);
+			p.objects.emplace_back(tesObj, GL_TESS_EVALUATION_SHADER);
+		}
+
+		if (geomObj != 0) {
+			glAttachShader(prog, geomObj);
+			p.objects.emplace_back(geomObj, GL_GEOMETRY_SHADER);
+			ApplyGeometryParameters(L, 1, prog); // done before linking
+		}
+
+		if (fragObj != 0) {
+			glAttachShader(prog, fragObj);
+			p.objects.emplace_back(fragObj, GL_FRAGMENT_SHADER);
+		}
+
+		if (compObj != 0) {
+			glAttachShader(prog, compObj);
+			p.objects.emplace_back(compObj, GL_COMPUTE_SHADER);
+		}
+
+		if (useBinCache)
+			ShaderBinaryCache::PrepareForBinaryRetrieval(prog);
+
+		glLinkProgram(prog);
+		glGetProgramiv(prog, GL_LINK_STATUS, &linkStatus);
 	}
-
-	if (tcsObj != 0) {
-		glAttachShader(prog, tcsObj);
-		p.objects.emplace_back(tcsObj, GL_TESS_CONTROL_SHADER);
-	}
-	if (tesObj != 0) {
-		glAttachShader(prog, tesObj);
-		p.objects.emplace_back(tesObj, GL_TESS_EVALUATION_SHADER);
-	}
-
-	if (geomObj != 0) {
-		glAttachShader(prog, geomObj);
-		p.objects.emplace_back(geomObj, GL_GEOMETRY_SHADER);
-		ApplyGeometryParameters(L, 1, prog); // done before linking
-	}
-
-	if (fragObj != 0) {
-		glAttachShader(prog, fragObj);
-		p.objects.emplace_back(fragObj, GL_FRAGMENT_SHADER);
-	}
-
-	if (compObj != 0) {
-		glAttachShader(prog, compObj);
-		p.objects.emplace_back(compObj, GL_COMPUTE_SHADER);
-	}
-
-	GLint linkStatus;
-	GLint validStatus;
-
-	glLinkProgram(prog);
-	glGetProgramiv(prog, GL_LINK_STATUS, &linkStatus);
 
 	// Parse active uniforms and locations
 	GLint currentProgram = FillActiveUniforms(p);
@@ -782,6 +835,9 @@ int LuaShaders::CreateShader(lua_State* L)
 		DeleteProgram(p);
 		return 0;
 	}
+
+	if (useBinCache && !loadedFromBinCache)
+		ShaderBinaryCache::SaveBinary(prog, "lua", binKey);
 
 	// note: index, not raw ID
 	lua_pushnumber(L, shaders.AddProgram(p));

@@ -76,6 +76,8 @@ private:
 	struct FileTexEntry {
 		uint32_t texID;
 		uint32_t stableIdx;
+		int xsize;
+		int ysize;
 	};
 	spring::unordered_map<std::string, FileTexEntry> filenameToTexID;
 	spring::unordered_map<std::string, UniqueSubTexture> uniqueSubTextureMap;

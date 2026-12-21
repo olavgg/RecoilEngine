@@ -7,6 +7,7 @@
 #include "Game/UI/MouseHandler.h"
 #include "Lua/LuaInputReceiver.h"
 #include "Lua/LuaMenu.h"
+#include "System/LobbyPreloader.h"
 #include "System/Config/ConfigHandler.h"
 #include "System/EventHandler.h"
 #include "System/FileSystem/VFSHandler.h"
@@ -60,6 +61,7 @@ bool CLuaMenuController::Reset()
 	vfsHandler->FreeLock();
 
 	mouse->ReloadCursors();
+	LobbyPreloader::WarmGlobalCaches();
 	return true;
 }
 

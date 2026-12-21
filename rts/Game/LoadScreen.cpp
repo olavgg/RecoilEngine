@@ -310,10 +310,12 @@ bool CLoadScreen::Draw()
 		lastDrawTime = now;
 	}
 
+	const spring_time td0 = spring_gettime();
 	globalRendering->drawFrame = std::max(1U, globalRendering->drawFrame + 1);
 	// let LuaMenu keep the lobby connection alive
 	if (luaMenu != nullptr)
 		luaMenu->Update();
+	const spring_time td1 = spring_gettime();
 
 	if (luaIntro != nullptr) {
 		luaIntro->Update();
@@ -321,9 +323,20 @@ bool CLoadScreen::Draw()
 		ClearScreen();
 		luaIntro->DrawLoadScreen();
 	}
+	const spring_time td2 = spring_gettime();
 
 	if (!mtLoading)
 		globalRendering->SwapBuffers(true, false);
+	const spring_time td3 = spring_gettime();
+
+	const float totalMs = (td3 - td0).toMilliSecsf();
+	if (totalMs >= 20.0f) {
+		LOG("[LoadScreen::Draw] total=%.1fms (luaMenu=%.1fms luaIntro=%.1fms swap=%.1fms)",
+			totalMs,
+			(td1 - td0).toMilliSecsf(),
+			(td2 - td1).toMilliSecsf(),
+			(td3 - td2).toMilliSecsf());
+	}
 
 	return true;
 }
@@ -353,5 +366,10 @@ void CLoadScreen::SetLoadMessage(const std::string& text, bool replaceLast)
 		return;
 
 	Update();
-	Draw();
+
+	const spring_time now = spring_gettime();
+	if (lastDrawTime.toNanoSecsi() == 0 || spring_tomsecs(now - lastDrawTime) >= 250) {
+		lastDrawTime = now;
+		Draw();
+	}
 }

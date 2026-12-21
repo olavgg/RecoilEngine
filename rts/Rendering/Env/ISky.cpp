@@ -8,10 +8,14 @@
 #include "Game/Camera.h"
 #include "Game/TraceRay.h"
 #include "Map/MapInfo.h"
+#include "Map/SMF/SMFMapCache.h"
 #include "Rendering/GlobalRendering.h"
 #include "Rendering/Env/DebugCubeMapTexture.h"
 #include "Rendering/GL/myGL.h"
+#include "Rendering/Textures/Bitmap.h"
 #include "System/Config/ConfigHandler.h"
+
+#include <future>
 #include "System/Exceptions.h"
 #include "System/SafeUtil.h"
 #include "System/Log/ILog.h"
@@ -81,12 +85,78 @@ void ISky::SetSky()
 	} catch (const content_error& ex) {
 		LOG_L(L_ERROR, "[ISky::%s] error: %s (falling back to NullSky)", __func__, ex.what());
 		sky = std::make_unique<CNullSky>();
+	} catch (const std::bad_alloc& ex) {
+		LOG_L(L_ERROR, "[ISky::%s] out of texture pool memory (%s) (falling back to NullSky)", __func__, ex.what());
+		sky = std::make_unique<CNullSky>();
 	}
 
 	if (!sky->IsValid()) {
 		LOG_L(L_ERROR, "[ISky::%s] error creating %s (falling back to NullSky)", __func__, sky->GetName().c_str());
 		sky = std::make_unique<CNullSky>();
 	}
+	ClearPreloadedSkyBox();
+}
+
+namespace {
+	struct PreloadedSkyBox {
+		std::string path;
+		CBitmap bitmap;
+		bool loaded = false;
+	};
+	std::future<PreloadedSkyBox> sPreloadedSkyBoxFuture;
+	std::string sPreloadedSkyBoxPath;
+}
+
+void ISky::StartAsyncSkyBoxPreload()
+{
+#ifndef HEADLESS
+	ClearPreloadedSkyBox();
+	if (globalRendering->drawDebugCubeMap || mapInfo == nullptr || mapInfo->atmosphere.skyBox.empty())
+		return;
+
+	sPreloadedSkyBoxPath = "maps/" + mapInfo->atmosphere.skyBox;
+	std::string pathCopy = sPreloadedSkyBoxPath;
+	std::string mapKey = SMFMapCache::GetCurrentMapKey();
+	sPreloadedSkyBoxFuture = std::async(std::launch::async, [path = std::move(pathCopy), key = std::move(mapKey)]() mutable {
+		PreloadedSkyBox out;
+		out.path = std::move(path);
+		try {
+			out.loaded = SMFMapCache::LoadBitmapCached(key, out.path, out.bitmap);
+		} catch (const std::bad_alloc&) {
+			out.bitmap = CBitmap{};
+			out.loaded = false;
+		}
+		return out;
+	});
+#endif
+}
+
+bool ISky::TakePreloadedSkyBox(const std::string& texture, CBitmap& outBitmap)
+{
+	if (!sPreloadedSkyBoxFuture.valid() || sPreloadedSkyBoxPath != texture)
+		return false;
+
+	PreloadedSkyBox res = sPreloadedSkyBoxFuture.get();
+	sPreloadedSkyBoxPath.clear();
+	if (!res.loaded)
+		return false;
+
+	outBitmap = std::move(res.bitmap);
+	return true;
+}
+
+void ISky::ClearPreloadedSkyBox()
+{
+	if (sPreloadedSkyBoxFuture.valid())
+		sPreloadedSkyBoxFuture.wait();
+	sPreloadedSkyBoxFuture = {};
+	sPreloadedSkyBoxPath.clear();
+}
+
+void ISky::KillSky()
+{
+	ClearPreloadedSkyBox();
+	sky = nullptr;
 }
 
 void ISky::SetSkyLuaTexture(const MapTextureData& td)
