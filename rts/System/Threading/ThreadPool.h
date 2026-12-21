@@ -167,6 +167,7 @@ public:
 
 	virtual bool IsAsyncTask() const { return false; }
 	virtual bool IsSliceTask() const { return false; }
+	virtual bool BatchRemainingDecrement() const { return false; }
 	virtual bool ExecuteStep(int tid) = 0;
 	virtual bool SelfDelete() const { return false; }
 	virtual bool IsHighPriority() const { return true; }
@@ -175,7 +176,15 @@ public:
 	uint64_t ExecuteLoop(int tid, bool wffCall, bool measureTime = false) {
 		const spring_time t0 = measureTime ? spring_now() : spring_notime;
 
-		while (ExecuteStep(tid));
+		if (BatchRemainingDecrement()) {
+			int localDone = 0;
+			while (ExecuteStep(tid))
+				++localDone;
+			if (localDone > 0)
+				remainingTasks.fetch_sub(localDone, std::memory_order_release);
+		} else {
+			while (ExecuteStep(tid));
+		}
 
 		const uint64_t dtNs = measureTime ? static_cast<uint64_t>((spring_now() - t0).toNanoSecsi()) : 0u;
 
@@ -207,7 +216,7 @@ public:
 		return dtNs;
 	}
 
-	bool IsFinished() const { assert(remainingTasks.load() >= 0); return (remainingTasks.load(std::memory_order_relaxed) == 0); }
+	bool IsFinished() const { assert(remainingTasks.load() >= 0); return (remainingTasks.load(std::memory_order_acquire) == 0); }
 	bool IsInJobQueue() const { return (inTaskQueue.load(std::memory_order_relaxed)); }
 	bool IsInTaskPool() const { return ((taskPoolMask.load(std::memory_order_relaxed) & (1 << 0)) != 0); }
 	bool IsInPoolUse() const { return ((taskPoolMask.load(std::memory_order_relaxed) & (1 << 1)) != 0); }
@@ -625,7 +634,7 @@ public:
 
 	ForTaskGroup(bool pooled) : ITaskGroup(false, pooled) {}
 
-	void Enqueue(const int from, const int to, const int step, F& func)
+	void Enqueue(const int from, const int to, const int step, std::remove_reference_t<F>& func)
 	{
 		assert(to >= from);
 
@@ -676,27 +685,30 @@ public:
 
 	ForTaskGroup(bool pooled) : ITaskGroup(false, pooled) {}
 
-	void Enqueue(const int from, const int to, const int step, F& func)
+	void Enqueue(const int from, const int to, const int step, std::remove_reference_t<F>& func)
 	{
 		assert(to >= from);
 
-		remainingTasks.store((step == 1) ? (to - from) : ((to - from + step - 1) / step));
-		ctr.store(0);
+		remainingTasks.store((step == 1) ? (to - from) : ((to - from + step - 1) / step), std::memory_order_relaxed);
+		ctr.store(0, std::memory_order_relaxed);
 
 		this->from = from;
 		this->to   = to;
 		this->step = step;
-		this->func = func;
+		this->funcPtr = &func;
 	}
 
 	bool IsSliceTask() const override { return true; }
+	bool BatchRemainingDecrement() const override { return true; }
 	bool ExecuteStep(int tid) override
 	{
+		if (remainingTasks.load(std::memory_order_relaxed) <= 0)
+			return false;
+
 		const int i = from + (step * ctr.fetch_add(1, std::memory_order_relaxed));
 
 		if (i < to) {
-			func(i);
-			remainingTasks -= 1;
+			(*funcPtr)(i);
 			return true;
 		}
 
@@ -704,8 +716,8 @@ public:
 	}
 
 protected:
-	std::atomic<int> ctr;
-	std::function<void(const int)> func;
+	alignas(64) std::atomic<int> ctr;
+	std::remove_reference_t<F>* funcPtr = nullptr;
 
 	int from;
 	int to;
@@ -718,6 +730,12 @@ class ForBackgroundTaskGroup : public ForTaskGroup<F>
 public:
 	ForBackgroundTaskGroup(bool pooled) : ForTaskGroup<F>(pooled) {}
 	bool IsHighPriority() const override { return false; }
+	bool BatchRemainingDecrement() const override { return false; }
+	void Enqueue(const int from, const int to, const int step, std::remove_reference_t<F>& func)
+	{
+		ForTaskGroup<F>::Enqueue(from, to, step, func);
+		bgFunc = func;
+	}
 	bool ShouldReschedule() const override {
 		return (static_cast<int64_t>(this->from) + static_cast<int64_t>(this->step) * this->ctr.load(std::memory_order_relaxed)) < this->to;
 	}
@@ -727,8 +745,8 @@ public:
 		const int i = this->from + (this->step * this->ctr.fetch_add(1, std::memory_order_relaxed));
 
 		if (i < this->to) {
-			this->func(i);
-			this->remainingTasks -= 1;
+			this->bgFunc(i);
+			this->remainingTasks.fetch_sub(1, std::memory_order_release);
 			return (tid == 0); // If the main thread is doing this, then the activity is no longer a background task.
 		}
 
@@ -736,6 +754,9 @@ public:
 		// items to be processed in preference.
 		return false;
 	}
+
+private:
+	std::function<void(const int)> bgFunc;
 };
 
 #endif

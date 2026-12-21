@@ -20,7 +20,10 @@
 
 using namespace MoveTypes;
 
-void GroundMoveSystem::Init() {}
+static bool sGmtEntriesDirty = true;
+
+void GroundMoveSystem::Init() { sGmtEntriesDirty = true; }
+void GroundMoveSystem::MarkEntriesDirty() { sGmtEntriesDirty = true; }
 
 template<typename T, typename F>
 void issue_events(F func)
@@ -51,6 +54,7 @@ void GroundMoveSystem::Update() {
 			assert(moveType != nullptr);
 			gmtEntries[i] = { unit, moveType };
 		}
+		sGmtEntriesDirty = false;
 	};
 
 	auto view0 = Sim::registry.view<GroundMoveType>();
@@ -71,7 +75,7 @@ void GroundMoveSystem::Update() {
 			e.unit->SanityCheck();
 			#endif
 			e.moveType->UpdateTraversalPlan();
-		}, 1, 8);
+		}, 1, std::max(16, adaptChunk / 2));
 	}
 	{
 		SCOPED_TIMER("Sim::Unit::MoveType::2::UpdatePreCollisions");
@@ -156,7 +160,8 @@ void GroundMoveSystem::Update() {
 	{
 		SCOPED_TIMER("Sim::Unit::MoveType::2b::PosAndPreCol");
 		auto view = Sim::registry.view<GroundMoveType>();
-		refreshEntries(view);
+		if (sGmtEntriesDirty || view.size() != gmtEntries.size())
+			refreshEntries(view);
 		const size_t count = gmtEntries.size();
 
 		for_mt_chunk(0, count, [count](const int i) {
@@ -210,7 +215,8 @@ void GroundMoveSystem::Update() {
     {
         SCOPED_TIMER("Sim::Unit::MoveType::3::CollisionDetection");
         auto view = Sim::registry.view<GroundMoveType>();
-        refreshEntries(view);
+        if (sGmtEntriesDirty || view.size() != gmtEntries.size())
+            refreshEntries(view);
         const size_t count = gmtEntries.size();
         if (count >= 16)
             CGroundMoveType::BeginCollisionDetectionPass();
@@ -250,12 +256,14 @@ void GroundMoveSystem::Update() {
 	{
 		SCOPED_TIMER("Sim::Unit::MoveType::5::Update");
 		auto view = Sim::registry.view<GroundMoveType>();
-		refreshEntries(view);
+		if (sGmtEntriesDirty || view.size() != gmtEntries.size())
+			refreshEntries(view);
 		const size_t count = gmtEntries.size();
+		const bool hasUnitMovedWatcher = eventHandler.HasUnitMovedWatcher();
 
 		if (count < 32) {
 			for (size_t i = 0; i < count; ++i) {
-				if (gmtEntries[i].moveType->Update())
+				if (gmtEntries[i].moveType->Update() && hasUnitMovedWatcher)
 					eventHandler.UnitMoved(gmtEntries[i].unit);
 
 				#ifndef NDEBUG
@@ -264,17 +272,20 @@ void GroundMoveSystem::Update() {
 			}
 		} else {
 			static std::vector<uint8_t> unitMoved;
-			unitMoved.resize(count);
+			if (hasUnitMovedWatcher)
+				unitMoved.resize(count);
 
 			{
 				CSyncChecker::ScopedMtSync syncScope(count);
-				for_mt_chunk(0, count, [count](const int i) {
+				for_mt_chunk(0, count, [count, hasUnitMovedWatcher](const int i) {
 					if (static_cast<size_t>(i + 4) < count) {
 						__builtin_prefetch(gmtEntries[i + 4].moveType, 1, 1);
 						__builtin_prefetch(gmtEntries[i + 4].unit, 1, 1);
 					}
 					CSyncChecker::ScopedMtItem syncItem(i);
-					unitMoved[i] = gmtEntries[i].moveType->Update() ? 1 : 0;
+					const bool moved = gmtEntries[i].moveType->Update();
+					if (hasUnitMovedWatcher)
+						unitMoved[i] = moved ? 1 : 0;
 
 					#ifndef NDEBUG
 					gmtEntries[i].unit->SanityCheck();
@@ -282,13 +293,15 @@ void GroundMoveSystem::Update() {
 				}, 1, std::max(64, adaptChunk));
 			}
 
-			for (size_t i = 0; i < count; ++i) {
-				if (unitMoved[i]) {
-					eventHandler.UnitMoved(gmtEntries[i].unit);
+			if (hasUnitMovedWatcher) {
+				for (size_t i = 0; i < count; ++i) {
+					if (unitMoved[i]) {
+						eventHandler.UnitMoved(gmtEntries[i].unit);
+					}
 				}
 			}
 		}
 	}
 }
 
-void GroundMoveSystem::Shutdown() {}
+void GroundMoveSystem::Shutdown() { sGmtEntriesDirty = true; }

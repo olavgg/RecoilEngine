@@ -5,6 +5,7 @@
 #include "GroundMoveType.h"
 #include "MoveDefHandler.h"
 #include "Components/MoveTypesComponents.h"
+#include "Systems/GroundMoveSystem.h"
 #include "ExternalAI/EngineOutHandler.h"
 #include "Game/Camera.h"
 #include "Game/GameHelper.h"
@@ -4000,6 +4001,7 @@ void CGroundMoveType::LeaveTransport()
 
 void CGroundMoveType::Connect() {
 	RECOIL_DETAILED_TRACY_ZONE;
+	GroundMoveSystem::MarkEntriesDirty();
 	Sim::registry.emplace_or_replace<GroundMoveType>(owner->entityReference, owner->id);
 	Sim::registry.emplace_or_replace<FeatureCollisionEvents>(owner->entityReference);
 	Sim::registry.emplace_or_replace<UnitCollisionEvents>(owner->entityReference);
@@ -4014,6 +4016,7 @@ void CGroundMoveType::Connect() {
 
 void CGroundMoveType::Disconnect() {
 	RECOIL_DETAILED_TRACY_ZONE;
+	GroundMoveSystem::MarkEntriesDirty();
 	Sim::registry.remove<GroundMoveType>(owner->entityReference);
 	Sim::registry.remove<FeatureCollisionEvents>(owner->entityReference);
 	Sim::registry.remove<UnitCollisionEvents>(owner->entityReference);

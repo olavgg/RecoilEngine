@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "QuadField.h"
+#include "MtVisitTable.h"
 #include "SimSimd.h"
 #include "Map/ReadMap.h"
 #include "Sim/Misc/CollisionVolume.h"
@@ -599,6 +600,7 @@ void CQuadField::MovedUnit(CUnit* unit)
 			return;
 	}
 
+	MarkColMutationQuads(unit->quads);
 	for (const int qi: unit->quads) {
 		spring::VectorErase(baseQuads[qi].units, unit);
 		EraseTeamUnit(qi, unit);
@@ -616,6 +618,7 @@ void CQuadField::MovedUnit(CUnit* unit)
 void CQuadField::RemoveUnit(CUnit* unit)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+	MarkColMutationQuads(unit->quads);
 	EraseMutatedColObj(sMutatedColUnits, unit);
 	for (const int qi: unit->quads) {
 		spring::VectorErase(baseQuads[qi].units, unit);
@@ -653,6 +656,7 @@ void CQuadField::MovedRepulser(CPlasmaRepulser* repulser)
 			return;
 	}
 
+	MarkColMutationQuads(repulserQuads);
 	for (const int qi: repulserQuads) {
 		spring::VectorErase(baseQuads[qi].repulsers, repulser);
 	}
@@ -667,6 +671,7 @@ void CQuadField::MovedRepulser(CPlasmaRepulser* repulser)
 void CQuadField::RemoveRepulser(CPlasmaRepulser* repulser)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+	MarkColMutationQuads(repulser->GetQuads());
 	EraseMutatedColObj(sMutatedColRepulsers, repulser);
 	for (const int qi: repulser->GetQuads()) {
 		spring::VectorErase(baseQuads[qi].repulsers, repulser);
@@ -736,6 +741,7 @@ void CQuadField::MovedFeature(CFeature* feature, const float3& oldPos)
 		return;
 	}
 
+	MarkColMutationQuads(*qfOld.quads);
 	for (const int qi: *qfOld.quads) {
 		spring::VectorErase(baseQuads[qi].features, feature);
 	}
@@ -753,6 +759,7 @@ void CQuadField::AddFeature(CFeature* feature)
 	RECOIL_DETAILED_TRACY_ZONE;
 	QuadFieldQuery qfQuery;
 	GetQuads(qfQuery, feature->pos, feature->radius);
+	MarkColMutationQuads(*qfQuery.quads);
 
 	MarkColMutationQuads(*qfQuery.quads);
 	RecordMutatedColObj(sMutatedColFeatures, feature);
@@ -768,6 +775,7 @@ void CQuadField::RemoveFeature(CFeature* feature)
 	EraseMutatedColObj(sMutatedColFeatures, feature);
 	QuadFieldQuery qfQuery;
 	GetQuads(qfQuery, feature->pos, feature->radius);
+	MarkColMutationQuads(*qfQuery.quads);
 
 	for (const int qi: *qfQuery.quads) {
 		spring::VectorErase(baseQuads[qi].features, feature);
@@ -838,6 +846,9 @@ void CQuadField::RemoveProjectile(CProjectile* p)
 
 
 
+static MtVisitTable qfUnitVisits;
+static MtVisitTable qfFeatureVisits;
+
 void CQuadField::GetUnits(QuadFieldQuery& qfq, const float3& pos, float radius)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
@@ -845,15 +856,15 @@ void CQuadField::GetUnits(QuadFieldQuery& qfq, const float3& pos, float radius)
 	QuadFieldQuery qfQuery;
 	qfQuery.threadOwner = curThread;
 	GetQuads(qfQuery, pos, radius);
-	const int tempNum = gs->GetMtTempNum(curThread);
+	const bool singleQuad = (qfQuery.quads->size() == 1);
+	const uint32_t visitEpoch = singleQuad ? 0u : qfUnitVisits[curThread].Begin();
 	qfq.units = tempUnits[curThread].ReserveVector();
 
 	for (const int qi: *qfQuery.quads) {
 		for (CUnit* u: baseQuads[qi].units) {
-			if (u->mtTempNum[curThread] == tempNum)
+			if (!singleQuad && !qfUnitVisits[curThread].TryVisit(u->id, visitEpoch))
 				continue;
 
-			u->mtTempNum[curThread] = tempNum;
 			qfq.units->push_back(u);
 		}
 	}
@@ -868,7 +879,8 @@ void CQuadField::GetUnitsExact(QuadFieldQuery& qfq, const float3& pos, float rad
 	QuadFieldQuery qfQuery;
 	qfQuery.threadOwner = curThread;
 	GetQuads(qfQuery, pos, radius);
-	const int tempNum = gs->GetMtTempNum(curThread);
+	const bool singleQuad = (qfQuery.quads->size() == 1);
+	const uint32_t visitEpoch = singleQuad ? 0u : qfUnitVisits[curThread].Begin();
 	qfq.units = tempUnits[curThread].ReserveVector();
 
 	CUnit* batchPtr[8];
@@ -900,10 +912,9 @@ void CQuadField::GetUnitsExact(QuadFieldQuery& qfq, const float3& pos, float rad
 
 	for (const int qi: *qfQuery.quads) {
 		for (CUnit* u: baseQuads[qi].units) {
-			if (u->mtTempNum[curThread] == tempNum)
+			if (!singleQuad && !qfUnitVisits[curThread].TryVisit(u->id, visitEpoch))
 				continue;
 
-			u->mtTempNum[curThread] = tempNum;
 			batchPtr[batchN] = u;
 			batchPx[batchN]  = u->pos.x;
 			batchPy[batchN]  = u->pos.y;
@@ -926,16 +937,15 @@ void CQuadField::GetUnitsExact(QuadFieldQuery& qfq, const float3& mins, const fl
 	QuadFieldQuery qfQuery;
 	qfQuery.threadOwner = curThread;
 	GetQuadsRectangle(qfQuery, mins, maxs);
-	const int tempNum = gs->GetMtTempNum(curThread);
+	const bool singleQuad = (qfQuery.quads->size() == 1);
+	const uint32_t visitEpoch = singleQuad ? 0u : qfUnitVisits[curThread].Begin();
 	qfq.units = tempUnits[curThread].ReserveVector();
 
 	for (const int qi: *qfQuery.quads) {
 		for (CUnit* unit: baseQuads[qi].units) {
 
-			if (unit->mtTempNum[curThread] == tempNum)
+			if (!singleQuad && !qfUnitVisits[curThread].TryVisit(unit->id, visitEpoch))
 				continue;
-
-			unit->mtTempNum[curThread] = tempNum;
 
 			const float3& pos = unit->pos;
 			if (pos.x < mins.x || pos.x > maxs.x)
@@ -958,7 +968,8 @@ void CQuadField::GetFeaturesExact(QuadFieldQuery& qfq, const float3& pos, float 
 	QuadFieldQuery qfQuery;
 	qfQuery.threadOwner = curThread;
 	GetQuads(qfQuery, pos, radius);
-	const int tempNum = gs->GetMtTempNum(curThread);
+	const bool singleQuad = (qfQuery.quads->size() == 1);
+	const uint32_t visitEpoch = singleQuad ? 0u : qfFeatureVisits[curThread].Begin();
 	qfq.features = tempFeatures[curThread].ReserveVector();
 
 	CFeature* batchPtr[8];
@@ -990,10 +1001,9 @@ void CQuadField::GetFeaturesExact(QuadFieldQuery& qfq, const float3& pos, float 
 
 	for (const int qi: *qfQuery.quads) {
 		for (CFeature* f: baseQuads[qi].features) {
-			if (f->mtTempNum[curThread] == tempNum)
+			if (!singleQuad && !qfFeatureVisits[curThread].TryVisit(f->id, visitEpoch))
 				continue;
 
-			f->mtTempNum[curThread] = tempNum;
 			batchPtr[batchN] = f;
 			batchPx[batchN]  = f->pos.x;
 			batchPy[batchN]  = f->pos.y;
@@ -1016,15 +1026,14 @@ void CQuadField::GetFeaturesExact(QuadFieldQuery& qfq, const float3& mins, const
 	QuadFieldQuery qfQuery;
 	qfQuery.threadOwner = curThread;
 	GetQuadsRectangle(qfQuery, mins, maxs);
-	const int tempNum = gs->GetMtTempNum(curThread);
+	const bool singleQuad = (qfQuery.quads->size() == 1);
+	const uint32_t visitEpoch = singleQuad ? 0u : qfFeatureVisits[curThread].Begin();
 	qfq.features = tempFeatures[curThread].ReserveVector();
 
 	for (const int qi: *qfQuery.quads) {
 		for (CFeature* feature: baseQuads[qi].features) {
-			if (feature->mtTempNum[curThread] == tempNum)
+			if (!singleQuad && !qfFeatureVisits[curThread].TryVisit(feature->id, visitEpoch))
 				continue;
-
-			feature->mtTempNum[curThread] = tempNum;
 
 			const float3& pos = feature->pos;
 			if (pos.x < mins.x || pos.x > maxs.x)
@@ -1108,16 +1117,16 @@ void CQuadField::GetSolidsExact(
 	QuadFieldQuery qfQuery;
 	qfQuery.threadOwner = curThread;
 	GetQuads(qfQuery, pos, radius);
-	const int tempNum = gs->GetMtTempNum(curThread);
+	const bool singleQuad = (qfQuery.quads->size() == 1);
+	const uint32_t unitEpoch = singleQuad ? 0u : qfUnitVisits[curThread].Begin();
+	const uint32_t featEpoch = singleQuad ? 0u : qfFeatureVisits[curThread].Begin();
 	qfq.solids = tempSolids[curThread].ReserveVector();
 	
 
 	for (const int qi: *qfQuery.quads) {
 		for (CUnit* u: baseQuads[qi].units) {
-			if (u->mtTempNum[curThread] == tempNum)
+			if (!singleQuad && !qfUnitVisits[curThread].TryVisit(u->id, unitEpoch))
 				continue;
-
-			u->mtTempNum[curThread] = tempNum;
 
 			if (!u->HasPhysicalStateBit(physicalStateBits))
 				continue;
@@ -1130,10 +1139,8 @@ void CQuadField::GetSolidsExact(
 		}
 
 		for (CFeature* f: baseQuads[qi].features) {
-			if (f->mtTempNum[curThread] == tempNum)
+			if (!singleQuad && !qfFeatureVisits[curThread].TryVisit(f->id, featEpoch))
 				continue;
-
-			f->mtTempNum[curThread] = tempNum;
 
 			if (!f->HasPhysicalStateBit(physicalStateBits))
 				continue;
@@ -1393,6 +1400,16 @@ void CQuadField::EndColMutationTracking()
 	sMutatedColRepulsers.clear();
 }
 
+void CQuadField::MarkUnitColQuadsDirty(const CUnit* unit)
+{
+#ifndef UNIT_TEST
+	if (unit != nullptr)
+		MarkColMutationQuads(unit->quads);
+#else
+	(void)unit;
+#endif
+}
+
 bool CQuadField::HasDirtyColQuad(const float3& pos, float radius) const
 {
 	if (!sHasDirtyColQuads)
@@ -1406,6 +1423,32 @@ bool CQuadField::HasDirtyColQuad(const float3& pos, float radius) const
 	for (int z = min.y; z <= max.y; ++z) {
 		const int row = z * numQuadsX;
 		for (int x = min.x; x <= max.x; ++x) {
+			if (sDirtyColQuadEpoch[row + x] == sColMutationEpoch)
+				return true;
+		}
+	}
+
+	return false;
+}
+
+bool CQuadField::HasDirtyColQuadSegment(const float3& posA, const float3& posB, const float3& posC, float pad) const
+{
+	if (!sHasDirtyColQuads)
+		return false;
+
+	const float maxW = float(numQuadsX * quadSizeX);
+	const float maxH = float(numQuadsZ * quadSizeZ);
+	const float minX = std::clamp(std::min({posA.x, posB.x, posC.x}) - pad, 0.0f, maxW);
+	const float maxX = std::clamp(std::max({posA.x, posB.x, posC.x}) + pad, 0.0f, maxW);
+	const float minZ = std::clamp(std::min({posA.z, posB.z, posC.z}) - pad, 0.0f, maxH);
+	const float maxZ = std::clamp(std::max({posA.z, posB.z, posC.z}) + pad, 0.0f, maxH);
+
+	const int2 minQ = WorldPosToQuadField(float3(minX, 0.0f, minZ));
+	const int2 maxQ = WorldPosToQuadField(float3(maxX, 0.0f, maxZ));
+
+	for (int z = minQ.y; z <= maxQ.y; ++z) {
+		const int row = z * numQuadsX;
+		for (int x = minQ.x; x <= maxQ.x; ++x) {
 			if (sDirtyColQuadEpoch[row + x] == sColMutationEpoch)
 				return true;
 		}

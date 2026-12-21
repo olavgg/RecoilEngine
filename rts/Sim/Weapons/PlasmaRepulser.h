@@ -24,6 +24,7 @@ public:
 	bool SupportsMTUpdate() const override final { return false; }
 	void SlowUpdate() override final;
 	SlowUpdatePreResult SlowUpdatePreAutoTarget() override final { SlowUpdate(); return SlowUpdatePreResult::Done; }
+	bool SlowUpdatePreCheck() override final { SlowUpdate(); return false; }
 
 
 	void SetEnabled(bool b) { isEnabled = b; }

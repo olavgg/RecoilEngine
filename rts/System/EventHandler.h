@@ -130,6 +130,7 @@ class CEventHandler
 		bool UnitUnitCollision(const CUnit* collider, const CUnit* collidee);
 		bool UnitFeatureCollision(const CUnit* collider, const CFeature* collidee);
 		void UnitMoved(const CUnit* unit);
+		bool HasUnitMovedWatcher() const { return !listUnitMoved.empty(); }
 		void UnitMoveFailed(const CUnit* unit);
 		void UnitArrivedAtGoal(const CUnit* unit);
 
@@ -176,6 +177,7 @@ class CEventHandler
 		bool MoveCtrlNotify(const CUnit* unit, int data);
 
 		int AllowWeaponTargetCheck(unsigned int attackerID, unsigned int attackerWeaponNum, unsigned int attackerWeaponDefID);
+		bool HasAllowWeaponTargetCheckWatcher() const { return !listAllowWeaponTargetCheck.empty(); }
 		bool HasAllowWeaponTargetWatcher(unsigned int attackerWeaponDefID) const;
 		bool AllowWeaponTarget(
 			unsigned int attackerID,

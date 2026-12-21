@@ -47,11 +47,28 @@ public:
 		NeedsSlavedSync = 2,
 	};
 
+	struct SlowCheckResult {
+		CWeapon* weapon = nullptr;
+		const CUnit* finalTargetUnit = nullptr;
+		bool finalTargetIsUser = false;
+		bool holdValid = true;
+		bool ownerTgtValid = false;
+		bool retFireValid = false;
+		bool hasAllowAutoTry = false;
+		bool allowAutoTryOk = false;
+	};
+
 	virtual void SlowUpdate();
 	/// Runs the sequential part of SlowUpdate; returns NeedsMTAutoTarget if FindAutoTargetMT can run in parallel,
 	/// or NeedsSlavedSync if a slaved weapon did not run its own auto-targeting and should copy slavedTo's target.
 	virtual SlowUpdatePreResult SlowUpdatePreAutoTarget();
-	CUnit* FindAutoTargetMT(int threadNum, std::vector<WeaponTargetCand>& targetCands) const;
+	/// Runs RNG and weapon vector updates for SlowUpdate; returns true if the weapon participates in MT pre-check.
+	virtual bool SlowUpdatePreCheck();
+	void PrecomputeSlowUpdateCheckMT(SlowCheckResult& out) const;
+	SlowUpdatePreResult CommitSlowUpdateCheck(const SlowCheckResult& res);
+	CUnit* FindAutoTargetMT(int threadNum, std::vector<WeaponTargetCand>& targetCands, bool ignoreAvoidTarget = false) const;
+	bool CanAutoTargetMT(bool assumeNoTarget = false) const;
+	bool IsAutoTargetAllowed() const { return AllowWeaponAutoTarget(); }
 	void ApplyAutoTargetResult(CUnit* targetUnit);
 	virtual void Update();
 	virtual bool SupportsMTUpdate() const { return true; }
@@ -71,10 +88,12 @@ public:
 		int reloadStatusSnap = 0;
 		int nextSalvoSnap = 0;
 		int lastAimedFrameSnap = 0;
+		int ownerLastAttackSnap = 0;
 		float rangeSnap = 0.0f;
 		bool angleGoodSnap = false;
 		bool targetUnitDeadSnap = false;
 		bool valid = false;
+		bool ownerTargetProbe = false;
 		bool wantedDirCacheMiss = false;
 		bool newAngleGood = false;
 		bool needAimScript = false;
@@ -85,7 +104,7 @@ public:
 
 	bool CanPrecomputeUpdateMT() const;
 	void PrecomputeUpdateMT(MTUpdatePrecompute& out) const;
-	bool TryCommitPrecomputedUpdate(const MTUpdatePrecompute& pre);
+	bool TryCommitPrecomputedUpdate(const MTUpdatePrecompute& pre, bool unitMutatedPieces = true);
 
 public:
 	bool Attack(const SWeaponTarget& newTarget);

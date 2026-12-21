@@ -5,6 +5,7 @@
 #include "UnitHandler.h"
 #include "Unit.h"
 #include "UnitDefHandler.h"
+#include "CommandAI/MobileCAI.h"
 #include "UnitMemPool.h"
 #include "UnitTypes/Builder.h"
 #include "UnitTypes/ExtractorBuilding.h"
@@ -25,6 +26,7 @@
 #include "Sim/MoveTypes/Systems/UnitTrapCheckSystem.h"
 #include "Sim/Path/IPathManager.h"
 #include "Sim/Weapons/Weapon.h"
+#include "Sim/Weapons/WeaponDef.h"
 #include "System/EventHandler.h"
 #include "System/Log/ILog.h"
 #include "System/SpringMath.h"
@@ -474,40 +476,144 @@ void CUnitHandler::SlowUpdateUnits()
 	static std::vector<CUnit*> mtAutoTargetResults;
 	static std::vector<CWeapon*> slavedWeapons;
 	static std::array<PaddedTargetCands, ThreadPool::MAX_THREADS> mtTargetCands;
+	static std::vector<CMobileCAI::SlowUpdatePrecompute> caiPrecomputes;
 
 	updateBoundingVolumeList.clear();
 	mtAutoTargetWeapons.clear();
 	slavedWeapons.clear();
 
+	// Gate strictly on synced state so ST and MT clients always execute identical target selection.
+	const bool useCaiPreMT = (indCnt >= 32);
+	if (useCaiPreMT) {
+		FlushPieceTreeTransforms();
+		featureHandler.FlushPieceTreeTransforms();
+
+		caiPrecomputes.resize(indCnt);
+		SCOPED_TIMER("Sim::Unit::SlowUpd::CaiPreMT");
+		for_mt_chunk(0, static_cast<int>(indCnt), [this, idxBeg](const int relIdx) {
+			CUnit* unit = activeUnits[idxBeg + static_cast<size_t>(relIdx)];
+			auto& pre = caiPrecomputes[static_cast<size_t>(relIdx)];
+			pre.frame = -1;
+			if (unit->commandAI == nullptr)
+				return;
+			CMobileCAI* mcai = unit->commandAI->AsMobileCAI();
+			if (mcai == nullptr)
+				return;
+			const int tid = ThreadPool::GetThreadNum();
+			mcai->PrecomputeSlowUpdateMT(tid, mtTargetCands[tid].vec, pre);
+		}, 1, 8);
+	}
+
 	{
 		SCOPED_TIMER("Sim::Unit::SlowUpd::UnitST");
+		if (useCaiPreMT)
+			quadField.BeginColMutationTracking();
+
 		for (size_t i = idxBeg; i < idxEnd; ++i) {
 			CUnit* unit = activeUnits[i];
 
+			const float prevHealth = unit->health;
+			const float prevParalyze = unit->paralyzeDamage;
+			const bool prevCloaked = unit->isCloaked;
+			const bool prevNeutral = unit->IsNeutral();
+			const bool prevCrashing = unit->IsCrashing();
+
+			if (useCaiPreMT)
+				CMobileCAI::SetActiveSlowPrecompute(&caiPrecomputes[i - idxBeg]);
 			unit->SanityCheck();
 			unit->SlowUpdate();
+			if (useCaiPreMT) {
+				CMobileCAI::SetActiveSlowPrecompute(nullptr);
+				if (unit->health != prevHealth || unit->paralyzeDamage != prevParalyze
+					|| unit->isCloaked != prevCloaked || unit->IsNeutral() != prevNeutral || unit->IsCrashing() != prevCrashing)
+				{
+					quadField.MarkUnitColQuadsDirty(unit);
+				}
+			}
 
 			if (!unit->isDead && unit->localModel.GetBoundariesNeedsRecalc())
 				updateBoundingVolumeList.emplace_back(unit);
 		}
+
+		if (useCaiPreMT)
+			quadField.EndColMutationTracking();
 	}
+
 	{
 		SCOPED_TIMER("Sim::Unit::SlowUpd::WeapPreST");
-		for (size_t i = idxBeg; i < idxEnd; ++i) {
-			CUnit* unit = activeUnits[i];
+		static std::vector<CWeapon::SlowCheckResult> slowChecks;
+		slowChecks.clear();
 
-			if (unit->CanUpdateWeapons()) {
+		// Gate strictly on synced state so gsRNG draw order is identical across ST and MT clients.
+		// Fall back to the interleaved serial loop if any weapon in the batch can invoke a Lua/COB
+		// target callback that might draw from gsRNG between weapons' SlowUpdatePreCheck calls.
+		bool hasBatchTargetCallback = eventHandler.HasAllowWeaponTargetCheckWatcher();
+		if (!hasBatchTargetCallback && indCnt >= 16) {
+			for (size_t i = idxBeg; i < idxEnd && !hasBatchTargetCallback; ++i) {
+				const CUnit* unit = activeUnits[i];
+				if (!unit->CanUpdateWeapons())
+					continue;
+				for (const CWeapon* w : unit->weapons) {
+					if (w->hasTargetWeight || eventHandler.HasAllowWeaponTargetWatcher(w->weaponDef->id)) {
+						hasBatchTargetCallback = true;
+						break;
+					}
+				}
+			}
+		}
+		const bool useWeapCheckMT = (indCnt >= 16) && !hasBatchTargetCallback;
+		if (useWeapCheckMT) {
+			for (size_t i = idxBeg; i < idxEnd; ++i) {
+				CUnit* unit = activeUnits[i];
+				if (!unit->CanUpdateWeapons())
+					continue;
 				for (CWeapon* w : unit->weapons) {
-					const CWeapon::SlowUpdatePreResult res = w->SlowUpdatePreAutoTarget();
-					if (res == CWeapon::SlowUpdatePreResult::NeedsMTAutoTarget) {
-						mtAutoTargetWeapons.push_back(w);
-					} else if (res == CWeapon::SlowUpdatePreResult::NeedsSlavedSync && w->slavedTo != nullptr) {
-						slavedWeapons.push_back(w);
+					if (w->SlowUpdatePreCheck()) {
+						auto& sc = slowChecks.emplace_back();
+						sc.weapon = w;
 					}
 				}
 			}
 
-			unit->SanityCheck();
+			if (!slowChecks.empty()) {
+				FlushPieceTreeTransforms();
+				featureHandler.FlushPieceTreeTransforms();
+
+				const int scChunk = std::clamp(static_cast<int>(slowChecks.size()) / (std::max(1, ThreadPool::GetNumThreads()) * 4), 4, 32);
+				for_mt_chunk(0, slowChecks.size(), [](const int idx) {
+					slowChecks[idx].weapon->PrecomputeSlowUpdateCheckMT(slowChecks[idx]);
+				}, 1, scChunk);
+
+				for (const auto& sc : slowChecks) {
+					const CWeapon::SlowUpdatePreResult res = sc.weapon->CommitSlowUpdateCheck(sc);
+					if (res == CWeapon::SlowUpdatePreResult::NeedsMTAutoTarget) {
+						mtAutoTargetWeapons.push_back(sc.weapon);
+					} else if (res == CWeapon::SlowUpdatePreResult::NeedsSlavedSync && sc.weapon->slavedTo != nullptr) {
+						slavedWeapons.push_back(sc.weapon);
+					}
+				}
+			}
+
+			for (size_t i = idxBeg; i < idxEnd; ++i) {
+				activeUnits[i]->SanityCheck();
+			}
+		} else {
+			for (size_t i = idxBeg; i < idxEnd; ++i) {
+				CUnit* unit = activeUnits[i];
+
+				if (unit->CanUpdateWeapons()) {
+					for (CWeapon* w : unit->weapons) {
+						const CWeapon::SlowUpdatePreResult res = w->SlowUpdatePreAutoTarget();
+						if (res == CWeapon::SlowUpdatePreResult::NeedsMTAutoTarget) {
+							mtAutoTargetWeapons.push_back(w);
+						} else if (res == CWeapon::SlowUpdatePreResult::NeedsSlavedSync && w->slavedTo != nullptr) {
+							slavedWeapons.push_back(w);
+						}
+					}
+				}
+
+				unit->SanityCheck();
+			}
 		}
 	}
 
@@ -647,10 +753,13 @@ void CUnitHandler::UpdateUnitWeapons()
 	featureHandler.FlushPieceTreeTransforms();
 
 	const int wpChunk = std::clamp(static_cast<int>(weaponPrecomputes.size()) / (std::max(1, ThreadPool::GetNumThreads()) * 4), 8, 64);
-	for_mt_chunk(0, weaponPrecomputes.size(), [](const int idx) {
-		auto& pre = weaponPrecomputes[idx];
-		pre.weapon->PrecomputeUpdateMT(pre);
-	}, 1, wpChunk);
+	{
+		SCOPED_TIMER("Sim::Unit::Weapon::PreMT");
+		for_mt_chunk(0, weaponPrecomputes.size(), [](const int idx) {
+			auto& pre = weaponPrecomputes[idx];
+			pre.weapon->PrecomputeUpdateMT(pre);
+		}, 1, wpChunk);
+	}
 
 	quadField.BeginColMutationTracking();
 
@@ -663,12 +772,21 @@ void CUnitHandler::UpdateUnitWeapons()
 		if (!unit->CanUpdateWeapons())
 			continue;
 
+		bool unitMutatedPieces = false;
 		for (CWeapon* w : unit->weapons) {
 			if (preIdx < weaponPrecomputes.size() && weaponPrecomputes[preIdx].weapon == w) {
 				const auto& pre = weaponPrecomputes[preIdx++];
-				if (w->TryCommitPrecomputedUpdate(pre))
+				if (w->TryCommitPrecomputedUpdate(pre, unitMutatedPieces)) {
+					if (!pre.ownerTargetProbe && (pre.needAimScript || (pre.canFire && pre.testedTryTarget && pre.tryTargetOk)))
+						unitMutatedPieces = true;
 					continue;
+				}
+			} else if (w->SupportsMTUpdate() && !w->HaveTarget() && unit->curTarget.type == Target_None && w->salvoLeft == 0 && !w->weaponDef->stockpile) {
+				// Fast-path exact match of base CWeapon::Update() early-out when idle;
+				// subclasses with idle work (CPlasmaRepulser, sweepFire CBeamLaser) return SupportsMTUpdate() == false.
+				continue;
 			}
+			unitMutatedPieces = true;
 			w->Update();
 		}
 	}

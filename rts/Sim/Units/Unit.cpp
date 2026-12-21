@@ -1396,6 +1396,7 @@ void CUnit::ApplyDamage(CUnit* attacker, int paralyzeDamageTime, float& baseDama
 	}
 
 	recentDamage += baseDamage;
+	quadField.MarkUnitColQuadsDirty(this);
 }
 
 void CUnit::DoDamage(
@@ -2734,6 +2735,7 @@ bool CUnit::AttachUnit(CUnit* unit, int piece, bool force)
 	unit->moveType->StopMoving(true, true);
 	unit->CalculateTerrainType();
 	unit->UpdateTerrainType();
+	quadField.MarkUnitColQuadsDirty(unit);
 
 	eventHandler.UnitLoaded(unit, this);
 	commandAI->BuggerOff(pos, -1.0f);
@@ -2758,6 +2760,7 @@ bool CUnit::DetachUnitCore(CUnit* unit)
 		unit->DeleteDeathDependence(this, DEPENDENCE_TRANSPORTER);
 		unit->SetTransporter(nullptr);
 		unit->unloadingTransportId = id;
+		quadField.MarkUnitColQuadsDirty(unit);
 
 		if (dynamic_cast<CHoverAirMoveType*>(moveType) != nullptr)
 			unit->moveType->UseHeading(true);

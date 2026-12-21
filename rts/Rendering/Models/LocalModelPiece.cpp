@@ -83,8 +83,11 @@ LocalModelPiece::~LocalModelPiece()
 void LocalModelPiece::SetDirty() {
 	RECOIL_DETAILED_TRACY_ZONE;
 	dirty = true;
-	if (localModel != nullptr)
+	if (localModel != nullptr) {
 		localModel->MarkPrevPieceTraDirty();
+		if (lmodelPieceIndex >= 0)
+			localModel->NoteDirtyPiece(static_cast<uint32_t>(lmodelPieceIndex));
+	}
 
 	for (LocalModelPiece* child: children) {
 		if (child->dirty)
@@ -360,4 +363,6 @@ void LocalModelPiece::PostLoad()
 	wasUpdated = { true };
 	pieceDirty = true;
 	matDirty = true;
+	if (localModel != nullptr && dirty && lmodelPieceIndex >= 0)
+		localModel->NoteDirtyPiece(static_cast<uint32_t>(lmodelPieceIndex));
 }

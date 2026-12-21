@@ -267,9 +267,25 @@ void CUnitScript::TickAllAnims(int deltaTime)
 	if (anyDone)
 		spring::VectorEraseIfAll(anims, [](const auto& ai) { return ai.done; });
 
-	// Zero-allocation DFS pass: updates every parent transform before its children
-	// (identical result to BFS without per-unit std::deque heap allocations).
-	WalkPieceTransformsDFS(rootPiece, Transform{});
+	// Linear scan over LocalModel::pieces starting at the first dirty piece.
+	// Using parent->GetModelSpaceTransform() resolves any dirty ancestor first so
+	// pieces reparented via Spring.SetUnitPieceParent (parent index > child index) stay exact.
+	if (LocalModel* lm = rootPiece->localModel; lm != nullptr) {
+		auto& lmPieces = lm->pieces;
+		const uint32_t startIdx = lm->ConsumeFirstDirtyPiece();
+		for (size_t idx = startIdx, n = lmPieces.size(); idx < n; ++idx) {
+			LocalModelPiece& lmp = lmPieces[idx];
+			if (!lmp.GetDirty())
+				continue;
+			const Transform& parentTra = (lmp.parent != nullptr) ? lmp.parent->GetModelSpaceTransform() : Transform{};
+			lmp.SetDirtyRaw(false);
+			lmp.SetWasUpdatedRaw(true);
+			lmp.UpdatePieceSpaceTransform();
+			lmp.UpdateModelSpaceTransform(parentTra);
+		}
+	} else {
+		WalkPieceTransformsDFS(rootPiece, Transform{});
+	}
 #ifdef _DEBUG
 	for (auto* p : pieces) {
 		// NOTE: p can actually be nullptr when the cob script mentions pieces that don't exist in the model!

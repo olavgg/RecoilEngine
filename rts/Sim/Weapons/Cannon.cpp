@@ -161,6 +161,15 @@ CWeapon::SlowUpdatePreResult CCannon::SlowUpdatePreAutoTarget()
 	return CWeapon::SlowUpdatePreAutoTarget();
 }
 
+bool CCannon::SlowUpdatePreCheck()
+{
+	RECOIL_DETAILED_TRACY_ZONE;
+	if (weaponDef->highTrajectory == 2 && owner->useHighTrajectory != highTrajectory)
+		highTrajectory = owner->useHighTrajectory;
+
+	return CWeapon::SlowUpdatePreCheck();
+}
+
 
 float3 CCannon::GetWantedDir(const float3& targetVec)
 {
