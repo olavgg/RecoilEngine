@@ -136,6 +136,7 @@ public:
 	static CUnit* GetClosestUnit(const float3& pos, float searchRadius);
 	static CUnit* GetClosestEnemyUnit(const CUnit* excludeUnit, const float3& pos, float searchRadius, int searchAllyteam);
 	static CUnit* GetClosestValidTarget(const float3& pos, float radius, int searchAllyteam, const CMobileCAI* cai);
+	static CUnit* GetClosestValidTargetMT(int threadNum, const float3& pos, float radius, int searchAllyteam, const CMobileCAI* cai);
 	static CUnit* GetClosestEnemyUnitNoLosTest(
 		const CUnit* excludeUnit,
 		const float3& searchPos,
@@ -217,6 +218,7 @@ public:
 		bool synced = false
 	);
 
+	static float GetWeaponTargetScanRadius(const CWeapon* weapon);
 	static size_t GenerateWeaponTargets(const CWeapon* weapon, const CUnit* avoidUnit, std::vector<std::pair<float, CUnit*>>& targets);
 	static size_t GenerateWeaponTargetsMT(int threadNum, const CWeapon* weapon, const CUnit* avoidUnit, std::vector<WeaponTargetCand>& targets);
 

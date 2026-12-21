@@ -7,6 +7,7 @@
 #include "Sim/Misc/YardmapStatusEffectsMap.h"
 #include "Sim/Misc/GlobalSynced.h"
 #include "Sim/Misc/GroundBlockingObjectMap.h"
+#include "Sim/Misc/MtVisitTable.h"
 #include "Sim/MoveTypes/MoveDefHandler.h"
 #include "Sim/MoveTypes/MoveType.h"
 #include "Sim/Objects/SolidObject.h"
@@ -173,7 +174,8 @@ CMoveMath::BlockType CMoveMath::IsBlockedNoSpeedModCheckDiff(const MoveDef& move
 			: MoveTypes::CheckCollisionQuery(&moveDef);
 	colliderInfo.UpdateElevationForPos(int2{newSqr.x, newSqr.y});
 
-	const int tempNum = gs->GetMtTempNum(thread);
+	static MtVisitTable mmRangeVisits;
+	const uint32_t visitEpoch = mmRangeVisits[thread].Begin();
 
 	// footprints are point-symmetric around <xSquare, zSquare>
 	for (int z = zmin; z <= zmax; z += FOOTPRINT_ZSTEP) {
@@ -190,10 +192,8 @@ CMoveMath::BlockType CMoveMath::IsBlockedNoSpeedModCheckDiff(const MoveDef& move
 			for (size_t i = 0, n = cell.size(); i < n; i++) {
 				CSolidObject* collidee = cell[i];
 
-				if (collidee->mtTempNum[thread] == tempNum)
+				if (!mmRangeVisits[thread].TryVisit(collidee->GetBlockingMapID(), visitEpoch))
 					continue;
-
-				collidee->mtTempNum[thread] = tempNum;
 
 				if (((ret |= ObjectBlockType(collidee, &colliderInfo)) & BLOCK_STRUCTURE) == 0)
 					continue;
@@ -447,6 +447,9 @@ CMoveMath::BlockType CMoveMath::RangeIsBlockedMt(int xmin, int xmax, int zmin, i
 	RECOIL_DETAILED_TRACY_ZONE;
 	BlockType ret = BLOCK_NONE;
 
+	static MtVisitTable mmBlockedVisits;
+	const uint32_t visitEpoch = mmBlockedVisits[thread].Begin();
+
 	// footprints are point-symmetric around <xSquare, zSquare>
 	for (int z = zmin; z <= zmax; z += FOOTPRINT_ZSTEP) {
 		const int zOffset = z * mapDims.mapx;
@@ -457,10 +460,8 @@ CMoveMath::BlockType CMoveMath::RangeIsBlockedMt(int xmin, int xmax, int zmin, i
 			for (size_t i = 0, n = cell.size(); i < n; i++) {
 				CSolidObject* collidee = cell[i];
 
-				if (collidee->mtTempNum[thread] == tempNum)
+				if (!mmBlockedVisits[thread].TryVisit(collidee->GetBlockingMapID(), visitEpoch))
 					continue;
-
-				collidee->mtTempNum[thread] = tempNum;
 
 				if (((ret |= ObjectBlockType(collidee, collider)) & BLOCK_STRUCTURE) == 0)
 					continue;

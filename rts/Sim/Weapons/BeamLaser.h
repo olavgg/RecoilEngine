@@ -14,7 +14,7 @@ public:
 	CBeamLaser(CUnit* owner = nullptr, const WeaponDef* def = nullptr);
 
 	void Update() override final;
-	bool SupportsMTUpdate() const override final { return false; }
+	bool SupportsMTUpdate() const override final;
 	void Init() override final;
 
 private:

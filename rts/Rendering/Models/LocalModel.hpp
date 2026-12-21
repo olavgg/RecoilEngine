@@ -82,6 +82,10 @@ struct LocalModel
 	void MarkPrevPieceTraDirty()          { prevPieceTraDirty = true; }
 	bool IsPrevPieceTraDirty()      const { return prevPieceTraDirty; }
 	void ClearPrevPieceTraDirty()         { prevPieceTraDirty = false; }
+
+	void NoteDirtyPiece(uint32_t idx)     { if (idx < firstDirtyPiece) firstDirtyPiece = idx; }
+	uint32_t ConsumeFirstDirtyPiece()     { const uint32_t idx = firstDirtyPiece; firstDirtyPiece = ~0u; return idx; }
+	void ResetFirstDirtyPiece(uint32_t idx = 0u) { firstDirtyPiece = idx; }
 private:
 	LocalModelPiece* CreateLocalModelPieces(const S3DModelPiece* mpParent);
 
@@ -100,4 +104,5 @@ private:
 
 	bool needsBoundariesRecalc = true;
 	bool prevPieceTraDirty = true;
+	uint32_t firstDirtyPiece = 0u;
 };

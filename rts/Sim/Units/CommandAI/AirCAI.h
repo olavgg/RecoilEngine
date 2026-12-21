@@ -33,6 +33,7 @@ public:
 	void ExecuteMove(Command& c) override;
 
 	bool IsValidTarget(const CUnit* enemy, CWeapon* weapon) const override;
+	CMobileCAI* AsMobileCAI() override { return nullptr; }
 
 private:
 	bool AirAutoGenerateTarget(AAirMoveType*);

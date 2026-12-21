@@ -20,6 +20,7 @@
 #include "Sim/Misc/CollisionVolume.h"
 #include "Sim/Misc/GlobalSynced.h"
 #include "Sim/Misc/QuadField.h"
+#include "Sim/Misc/MtVisitTable.h"
 #include "Sim/Misc/TeamHandler.h"
 #include "Rendering/Env/NanoParticles/NanoParticleSystem.h"
 #include "Rendering/Env/Particles/Classes/NanoProjectile.h"
@@ -761,7 +762,10 @@ static SyncedColCandidate FindSyncedCollisionCandidateMT(int threadNum, CProject
 	quadField.GetQuads(qfQuery, ppos0, radius);
 
 	const bool singleQuad = (qfQuery.quads->size() == 1);
-	const int tempNum = singleQuad ? 0 : gs->GetMtTempNum(threadNum);
+	static MtVisitTable phUnitVisits;
+	static MtVisitTable phFeatVisits;
+	const uint32_t unitEpoch = singleQuad ? 0u : phUnitVisits[threadNum].Begin();
+	const uint32_t featEpoch = singleQuad ? 0u : phFeatVisits[threadNum].Begin();
 
 	if (p->weapon) {
 		CWeaponProjectile* wpro = static_cast<CWeaponProjectile*>(p);
@@ -799,11 +803,8 @@ static SyncedColCandidate FindSyncedCollisionCandidateMT(int threadNum, CProject
 
 	for (const int qi: *qfQuery.quads) {
 		for (CUnit* u: quadField.GetQuad(qi).units) {
-			if (!singleQuad) {
-				if (u->mtTempNum[threadNum] == tempNum)
-					continue;
-				u->mtTempNum[threadNum] = tempNum;
-			}
+			if (!singleQuad && !phUnitVisits[threadNum].TryVisit(u->id, unitEpoch))
+				continue;
 
 			const auto* colvol = &u->collisionVolume;
 			const float totRad = radius + colvol->GetBoundingRadius();
@@ -829,11 +830,8 @@ static SyncedColCandidate FindSyncedCollisionCandidateMT(int threadNum, CProject
 	if ((p->GetCollisionFlags() & Collision::NOFEATURES) == 0) {
 		for (const int qi: *qfQuery.quads) {
 			for (CFeature* f: quadField.GetQuad(qi).features) {
-				if (!singleQuad) {
-					if (f->mtTempNum[threadNum] == tempNum)
-						continue;
-					f->mtTempNum[threadNum] = tempNum;
-				}
+				if (!singleQuad && !phFeatVisits[threadNum].TryVisit(f->id, featEpoch))
+					continue;
 
 				const auto* colvol = &f->collisionVolume;
 				const float totRad = radius + colvol->GetBoundingRadius();

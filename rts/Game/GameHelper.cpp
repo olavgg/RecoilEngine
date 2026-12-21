@@ -20,6 +20,7 @@
 #include "Sim/Misc/GroundBlockingObjectMap.h"
 #include "Sim/Misc/LosHandler.h"
 #include "Sim/Misc/QuadField.h"
+#include "Sim/Misc/MtVisitTable.h"
 #include "Sim/Misc/TeamHandler.h"
 #include "Sim/Misc/ModInfo.h"
 #include "Sim/MoveTypes/MoveType.h"
@@ -257,9 +258,16 @@ void CGameHelper::DamageObjectsInExplosionRadius(
 	//   which would overwrite our object cache if we did
 	//   not keep track of end-markers --> certain objects
 	//   would not be damaged AT ALL (!)
-	if (countUnits >= 24 && !ThreadPool::IsInMultiThreadedSection()) {
-		const size_t oldEval = unitEvalCache.size();
-		unitEvalCache.resize(oldEval + countUnits);
+	// Only fan out explosion distance math when enough units are hit to amortize ThreadPool sync cost.
+	// Use a depth-indexed static scratch pool so nested SpawnExplosion calls never allocate or clobber.
+	static constexpr size_t MAX_EXPL_EVAL_DEPTH = 8;
+	static std::array<std::vector<ExplUnitEval>, MAX_EXPL_EVAL_DEPTH> unitEvalDepthPool;
+	static std::array<std::vector<ExplFeatEval>, MAX_EXPL_EVAL_DEPTH> featEvalDepthPool;
+	static size_t explEvalDepth = 0;
+
+	if (countUnits >= 96 && explEvalDepth < MAX_EXPL_EVAL_DEPTH && !ThreadPool::IsInMultiThreadedSection()) {
+		auto& localUnitEvals = unitEvalDepthPool[explEvalDepth++];
+		localUnitEvals.resize(countUnits);
 		const int curFrame = gs->frameNum;
 		const float3 expPos = params.pos;
 		const float expEdgeEffect = params.edgeEffectiveness;
@@ -269,7 +277,7 @@ void CGameHelper::DamageObjectsInExplosionRadius(
 
 		for_mt_chunk(0, static_cast<int>(countUnits), [&](const int idx) {
 			CUnit* unit = unitCache[oldNumUnits + static_cast<unsigned int>(idx)];
-			ExplUnitEval& out = unitEvalCache[oldEval + static_cast<size_t>(idx)];
+			ExplUnitEval& out = localUnitEvals[static_cast<size_t>(idx)];
 			if (ignoreOwner && (unit == owner)) {
 				out.mode = 0;
 				return;
@@ -300,13 +308,9 @@ void CGameHelper::DamageObjectsInExplosionRadius(
 				out.expImpulse = ZeroVector;
 			}
 			out.mode = 1;
-		}, 1, 8);
+		}, 1, 16);
 
 		const float directDistLimit = params.explosionSpeed * DIRECT_EXPLOSION_DAMAGE_SPEED_SCALE;
-		// Snapshot to a local copy before calling Lua-triggering damage so nested SpawnExplosion
-		// calls cannot overwrite or reallocate unitEvalCache out from under this loop.
-		std::vector<ExplUnitEval> localUnitEvals(unitEvalCache.begin() + oldEval, unitEvalCache.end());
-		unitEvalCache.resize(oldEval);
 		for (unsigned int i = 0; i < countUnits; ++i) {
 			const ExplUnitEval ev = localUnitEvals[i];
 			if (ev.mode == 0)
@@ -324,6 +328,7 @@ void CGameHelper::DamageObjectsInExplosionRadius(
 				);
 			}
 		}
+		--explEvalDepth;
 	} else {
 		for (unsigned int n = oldNumUnits; n < newNumUnits; n++)
 			DoExplosionDamage(unitCache[n], params.owner, params.pos, expRad, params.explosionSpeed, params.edgeEffectiveness, params.ignoreOwner, params.damages, weaponDefID, params.projectileID);
@@ -332,9 +337,9 @@ void CGameHelper::DamageObjectsInExplosionRadius(
 	unitCache.resize(oldNumUnits);
 
 	// damage all features within the explosion radius
-	if (countFeatures >= 24 && !ThreadPool::IsInMultiThreadedSection()) {
-		const size_t oldEval = featEvalCache.size();
-		featEvalCache.resize(oldEval + countFeatures);
+	if (countFeatures >= 96 && explEvalDepth < MAX_EXPL_EVAL_DEPTH && !ThreadPool::IsInMultiThreadedSection()) {
+		auto& localFeatEvals = featEvalDepthPool[explEvalDepth++];
+		localFeatEvals.resize(countFeatures);
 		const int curFrame = gs->frameNum;
 		const float3 expPos = params.pos;
 		const float expEdgeEffect = params.edgeEffectiveness;
@@ -342,7 +347,7 @@ void CGameHelper::DamageObjectsInExplosionRadius(
 
 		for_mt_chunk(0, static_cast<int>(countFeatures), [&](const int idx) {
 			CFeature* feature = featureCache[oldNumFeatures + static_cast<unsigned int>(idx)];
-			ExplFeatEval& out = featEvalCache[oldEval + static_cast<size_t>(idx)];
+			ExplFeatEval& out = localFeatEvals[static_cast<size_t>(idx)];
 			const LocalModelPiece* lhp = feature->GetLastHitPiece(curFrame);
 			const CollisionVolume* vol = feature->GetCollisionVolume(lhp);
 			if (lhp != nullptr && (feature->collisionVolume).DefaultToPieceTree()) [[unlikely]] {
@@ -368,10 +373,8 @@ void CGameHelper::DamageObjectsInExplosionRadius(
 				out.expImpulse = ZeroVector;
 			}
 			out.mode = 1;
-		}, 1, 8);
+		}, 1, 16);
 
-		std::vector<ExplFeatEval> localFeatEvals(featEvalCache.begin() + oldEval, featEvalCache.end());
-		featEvalCache.resize(oldEval);
 		for (unsigned int i = 0; i < countFeatures; ++i) {
 			const ExplFeatEval ev = localFeatEvals[i];
 			if (ev.mode == 0)
@@ -383,6 +386,7 @@ void CGameHelper::DamageObjectsInExplosionRadius(
 			}
 			feature->DoDamageScalar(ev.baseDamage, params.damages.paralyzeDamageTime, ev.expImpulse, params.owner, weaponDefID, params.projectileID);
 		}
+		--explEvalDepth;
 	} else {
 		for (unsigned int n = oldNumFeatures; n < newNumFeatures; n++)
 			DoExplosionDamage(featureCache[n], params.owner, params.pos, expRad, params.edgeEffectiveness, params.damages, weaponDefID, params.projectileID);
@@ -803,6 +807,13 @@ namespace {
 
 
 
+float CGameHelper::GetWeaponTargetScanRadius(const CWeapon* weapon)
+{
+	const float aimPosHeight = weapon->aimFromPos.y;
+	const float minMapHeight = std::max(0.0f, readMap->GetCurrMinHeight());
+	return weapon->range + weapon->autoTargetRangeBoost + (aimPosHeight - minMapHeight) * weapon->weaponDef->heightmod;
+}
+
 template<bool useMT, typename TargetVec>
 static size_t GenerateWeaponTargetsImpl(int threadNum, const CWeapon* weapon, const CUnit* avoidUnit, TargetVec& targets)
 {
@@ -816,7 +827,6 @@ static size_t GenerateWeaponTargetsImpl(int threadNum, const CWeapon* weapon, co
 	const float3 testPos;
 
 	const float aimPosHeight = weapon->aimFromPos.y;
-	const float minMapHeight = std::max(0.0f, readMap->GetCurrMinHeight());
 
 	// how much damage the weapon deals over 1 second
 	const float secDamage = weaponDmg->GetDefault() * weapon->salvoSize / weapon->reloadTime * GAME_SPEED;
@@ -829,7 +839,7 @@ static size_t GenerateWeaponTargetsImpl(int threadNum, const CWeapon* weapon, co
 	const float rangeBoost = weapon->autoTargetRangeBoost;
 	// find theoretical maximum range based on height above lowest point on map
 	// const float scanRadius = weapon->GetRange2D(rangeBoost, (minMapHeight - aimPosHeight) * heightMod);
-	const float scanRadius = baseRange + rangeBoost + (aimPosHeight - minMapHeight) * heightMod;
+	const float scanRadius = CGameHelper::GetWeaponTargetScanRadius(weapon);
 
 	// [0] := default, [1,2,3,4,5,6] := target is {avoidee, in bad category, crashing, last attacker, paralyzed, outside unboosted range}
 	constexpr float tgtPriorityMults[] = {1.0f, 10.0f, 100.0f, 1000.0f, 0.5f, 4.0f, 100000.0f};
@@ -850,7 +860,16 @@ static size_t GenerateWeaponTargetsImpl(int threadNum, const CWeapon* weapon, co
 
 	targets.reserve(32);
 
-	const int tempNum = useMT ? gs->GetMtTempNum(threadNum) : gs->GetTempNum();
+	const bool singleQuad = (qfQuery.quads->size() == 1);
+	static MtVisitTable mtUnitVisits;
+	uint32_t visitEpoch = 0u;
+	int tempNum = 0;
+	if constexpr (useMT) {
+		if (!singleQuad)
+			visitEpoch = mtUnitVisits[threadNum].Begin();
+	} else {
+		tempNum = gs->GetTempNum();
+	}
 
 	for (int t = 0; t < teamHandler.ActiveAllyTeams(); ++t) {
 		if (teamHandler.Ally(weaponOwner->allyteam, t))
@@ -861,9 +880,8 @@ static size_t GenerateWeaponTargetsImpl(int threadNum, const CWeapon* weapon, co
 
 			for (CUnit* targetUnit: allyTeamUnits) {
 				if constexpr (useMT) {
-					if (targetUnit->mtTempNum[threadNum] == tempNum)
+					if (!singleQuad && !mtUnitVisits[threadNum].TryVisit(targetUnit->id, visitEpoch))
 						continue;
-					targetUnit->mtTempNum[threadNum] = tempNum;
 				} else {
 					if (targetUnit->tempNum == tempNum)
 						continue;
@@ -994,6 +1012,60 @@ CUnit* CGameHelper::GetClosestValidTarget(const float3& pos, float searchRadius,
 	Query::ClosestValidTarget q(pos, searchRadius, cai);
 	QueryUnits(Filter::Enemy_InLos(nullptr, searchAllyteam), q);
 	return q.GetClosestUnit();
+}
+
+CUnit* CGameHelper::GetClosestValidTargetMT(int threadNum, const float3& pos, float searchRadius, int searchAllyteam, const CMobileCAI* cai)
+{
+	RECOIL_DETAILED_TRACY_ZONE;
+	if (!quadField.MayHaveEnemyUnits(pos, searchRadius, searchAllyteam))
+		return nullptr;
+
+	struct alignas(64) SeenState {
+		std::vector<uint32_t> epochs;
+		uint32_t curEpoch = 0;
+	};
+	static std::array<SeenState, ThreadPool::MAX_THREADS> seenStates;
+
+	const int tid = std::clamp(threadNum, 0, ThreadPool::MAX_THREADS - 1);
+	SeenState& state = seenStates[tid];
+	const size_t maxUnits = unitHandler.MaxUnits();
+	if (state.epochs.size() < maxUnits)
+		state.epochs.resize(maxUnits, 0u);
+	if (++state.curEpoch == 0u) {
+		std::fill(state.epochs.begin(), state.epochs.end(), 0u);
+		state.curEpoch = 1u;
+	}
+	const uint32_t epoch = state.curEpoch;
+
+	QuadFieldQuery qfQuery;
+	quadField.GetQuads(qfQuery, pos, searchRadius);
+
+	Filter::Enemy_InLos filter(nullptr, searchAllyteam);
+	Query::ClosestValidTarget query(pos, searchRadius, cai);
+
+	const int activeAllyTeams = teamHandler.ActiveAllyTeams();
+	for (int t = 0; t < activeAllyTeams; ++t) {
+		if (!filter.Team(t))
+			continue;
+
+		for (const int qi: *qfQuery.quads) {
+			const auto& allyTeamUnits = quadField.GetQuad(qi).teamUnits[t];
+			for (CUnit* u: allyTeamUnits) {
+				const size_t uid = static_cast<size_t>(u->id);
+				if (uid >= state.epochs.size())
+					state.epochs.resize(uid + 64u, 0u);
+				if (state.epochs[uid] == epoch)
+					continue;
+				state.epochs[uid] = epoch;
+
+				if (!filter.Unit(u))
+					continue;
+				query.AddUnit(u);
+			}
+		}
+	}
+
+	return query.GetClosestUnit();
 }
 
 CUnit* CGameHelper::GetClosestEnemyUnitNoLosTest(

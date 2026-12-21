@@ -106,7 +106,9 @@ public:
 
 	void BeginColMutationTracking();
 	void EndColMutationTracking();
+	void MarkUnitColQuadsDirty(const CUnit* unit);
 	bool HasDirtyColQuad(const float3& pos, float radius) const;
+	bool HasDirtyColQuadSegment(const float3& posA, const float3& posB, const float3& posC, float pad = 0.0f) const;
 	bool HasMutatedColObjNear(const float3& pos, float radius) const;
 
 	/**

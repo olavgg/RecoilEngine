@@ -284,9 +284,10 @@ static void WorkerLoop(int tid, bool async)
 	Threading::SetThreadName(IntToString(tid, "worker%i"));
 	#endif
 
-	// Brief read-only workGen spin eliminates futex overhead between back-to-back for_mt
-	// phases without hammering lock-free queues or starving single-core turbo during long ST phases.
-	const auto ourSpinTime = async ? spring_time::fromMicroSecs(0) : spring_time::fromMicroSecs(15);
+	// Keep workers warm across brief serial gaps between back-to-back for_mt phases
+	// using read-only workGen polling, avoiding kernel futex sleep/wake latency per phase
+	// while still sleeping cleanly during pauses or idle frames.
+	const auto ourSpinTime = async ? spring_time::fromMicroSecs(0) : spring_time::fromMicroSecs(400);
 	const auto maxSleepTime = spring_time::fromMilliSecs(30);
 
 	while (!exitFlags[tid]) {

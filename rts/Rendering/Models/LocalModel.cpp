@@ -12,7 +12,8 @@ CR_REG_METADATA(LocalModel, (
 	CR_MEMBER(boundingVolume),
 	CR_IGNORED(luaMaterialData),
 	CR_MEMBER(needsBoundariesRecalc),
-	CR_IGNORED(prevPieceTraDirty)
+	CR_IGNORED(prevPieceTraDirty),
+	CR_IGNORED(firstDirtyPiece)
 ))
 
 /** ****************************************************************************************************
@@ -66,6 +67,7 @@ void LocalModel::SetModel(const S3DModel* model, bool initialize)
 		}
 
 		pieces[0].UpdateChildTransformRec(true);
+		firstDirtyPiece = ~0u;
 		UpdateBoundingVolume();
 		return;
 	}
@@ -81,6 +83,7 @@ void LocalModel::SetModel(const S3DModel* model, bool initialize)
 	// LocalModel::Update is never called, but they might have
 	// baked piece rotations (in the case of .dae)
 	pieces[0].UpdateChildTransformRec(false);
+	firstDirtyPiece = ~0u;
 
 	for (auto& piece : pieces) {
 		piece.SavePrevModelSpaceTransform();

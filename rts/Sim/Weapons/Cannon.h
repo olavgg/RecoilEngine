@@ -38,6 +38,7 @@ public:
 	}
 	void SlowUpdate() override final;
 	SlowUpdatePreResult SlowUpdatePreAutoTarget() override final;
+	bool SlowUpdatePreCheck() override final;
 
 	float GetRange2D(float ydiff, float rbFac, float hbFac) const { return (GetStaticRange2D({range, ydiff}, {projectileSpeed, gravity}, {rbFac, hbFac})); }
 	float GetRange2D(float boost, float ydiff) const override final { return (GetRange2D(ydiff, rangeBoostFactor, heightBoostFactor)) + boost; }

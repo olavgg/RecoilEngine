@@ -12,6 +12,8 @@ public:
 	CBombDropper(CUnit* owner = nullptr, const WeaponDef* def = nullptr, bool useTorps = false);
 
 	float GetPredictedImpactTime(const float3& p) const override final;
+	// CBombDropper::CanFire ignores angleGood and lastRequestedDir, unlike CWeapon::CanFireWithState.
+	bool SupportsMTUpdate() const override final { return false; }
 
 private:
 	bool CanFire(bool ignoreAngleGood, bool ignoreTargetType, bool ignoreRequestedDir) const override final;

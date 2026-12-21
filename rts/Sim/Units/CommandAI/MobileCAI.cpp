@@ -334,6 +334,170 @@ void CMobileCAI::GiveCommandReal(const Command& c, bool fromSynced)
 }
 
 
+static const CMobileCAI::SlowUpdatePrecompute* sActiveSlowPre = nullptr;
+
+void CMobileCAI::SetActiveSlowPrecompute(const SlowUpdatePrecompute* pre)
+{
+	sActiveSlowPre = pre;
+}
+
+void CMobileCAI::PrecomputeSlowUpdateMT(int threadNum, std::vector<WeaponTargetCand>& targetCands, SlowUpdatePrecompute& out) const
+{
+	out.cai = this;
+	out.frame = -1;
+	out.hasClosest = false;
+	out.hasWeaponAuto = false;
+	out.numWeaponAuto = 0;
+	out.closestTarget = nullptr;
+
+	if (gs->paused || owner->isDead || owner->beingBuilt || owner->IsStunned())
+		return;
+
+	bool precomputeIdle = commandQue.empty();
+	bool willClearTargetLock = false;
+	const Command* fightCmd = nullptr;
+	int fightInCmd = inCommand;
+	bool fightTempOrder = tempOrder;
+
+	if (!precomputeIdle) {
+		const Command& c = commandQue.front();
+		bool frontWillFinish = (c.GetTimeOut() < gs->frameNum);
+
+		if (!frontWillFinish) {
+			const int cid = c.GetID();
+			if (cid == CMD_ATTACK || cid == CMD_MANUALFIRE) {
+				if (tempOrder && orderTarget != nullptr && owner->moveState < MOVESTATE_ROAM) {
+					const float3 closestPos = ClosestPointOnLine(commandPos1, commandPos2, owner->pos);
+					const float curTargetDist = LinePointDist(closestPos, commandPos2, orderTarget->pos);
+					const float maxTargetDist = (owner->moveType->GetManeuverLeash() * owner->moveState + owner->maxRange);
+					if (curTargetDist > maxTargetDist)
+						frontWillFinish = true;
+				}
+				if (!frontWillFinish && inCommand == CMD_STOP && c.GetNumParams() == 1) {
+					const CUnit* targetUnit = unitHandler.GetUnit(c.GetParam(0));
+					if (targetUnit == nullptr || targetUnit == owner
+						|| (targetUnit->GetTransporter() != nullptr && !modInfo.targetableTransportedUnits)
+						|| SkipCrashingTarget(targetUnit))
+					{
+						frontWillFinish = true;
+					}
+				}
+				if (!frontWillFinish) {
+					if (targetDied
+						|| (orderTarget != nullptr && (SkipCrashingTarget(orderTarget)
+							|| (!owner->weapons.empty() && !(c.GetOpts() & ALT_KEY) && SkipParalyzeTarget(orderTarget)))))
+					{
+						frontWillFinish = true;
+					}
+				}
+			} else if (cid == CMD_MOVE && c.GetNumParams() >= 3) {
+				const float sqGoalDist = c.GetPos(0).SqDistance2D(owner->pos);
+				if (sqGoalDist < Square(owner->moveType->GetGoalRadius(1.0f))
+					|| owner->moveType->IsAtGoal()
+					|| owner->moveType->progressState == AMoveType::Failed)
+				{
+					frontWillFinish = true;
+				}
+			}
+		}
+
+		if (frontWillFinish) {
+			const bool willRepeat = (repeatOrders && !c.IsInternalOrder() && c.GetID() != CMD_STOP && c.GetID() != CMD_PATROL);
+			if (!willRepeat) {
+				if (commandQue.size() == 1) {
+					precomputeIdle = true;
+					willClearTargetLock = (((c.GetID() == CMD_ATTACK) || (c.GetID() == CMD_MANUALFIRE)) && (c.GetOpts() & META_KEY) == 0);
+				} else {
+					const Command& nextCmd = commandQue[1];
+					if (nextCmd.GetTimeOut() >= gs->frameNum && nextCmd.GetID() == CMD_FIGHT && nextCmd.GetNumParams() >= 3) {
+						fightCmd = &nextCmd;
+						fightInCmd = CMD_STOP;
+						fightTempOrder = false;
+					}
+				}
+			}
+		} else if (c.GetID() == CMD_FIGHT && c.GetNumParams() >= 3) {
+			fightCmd = &c;
+		}
+	}
+
+	if (precomputeIdle) {
+		if (!owner->unitDef->canAttack || owner->weapons.empty()
+			|| owner->fireState < FIRESTATE_FIREATWILL
+			|| (!willClearTargetLock && owner->curTarget.type == Target_Unit)
+			|| gs->frameNum < lastIdleCheck + 10)
+			return;
+
+		bool foundValid = false;
+		for (CWeapon* w: owner->weapons) {
+			const bool willHaveNoTarget = !w->HaveTarget() || (willClearTargetLock && w->GetCurrentTarget() == owner->curTarget);
+			if (!willHaveNoTarget) {
+				const SWeaponTarget& wTgt = w->GetCurrentTarget();
+				if (wTgt.type == Target_Unit && owner->moveState != MOVESTATE_HOLDPOS && IsValidTarget(wTgt.unit, w)) {
+					foundValid = true;
+					break;
+				}
+				continue;
+			}
+			const bool assumeNoTarget = willClearTargetLock || !w->HaveTarget();
+			if (out.numWeaponAuto < SlowUpdatePrecompute::MAX_PRE_WEAPONS && w->CanAutoTargetMT(assumeNoTarget)) {
+				CUnit* wt = w->FindAutoTargetMT(threadNum, targetCands, assumeNoTarget);
+				const uint8_t k = out.numWeaponAuto++;
+				out.weaponPtrs[k] = w;
+				out.weaponTargets[k] = wt;
+				out.weaponAimSnap[k] = w->aimFromPos;
+				out.hasWeaponAuto = true;
+				if (wt != nullptr && owner->moveState != MOVESTATE_HOLDPOS && IsValidTarget(wt, w)) {
+					foundValid = true;
+					break;
+				}
+			} else {
+				break;
+			}
+		}
+
+		if (!foundValid && owner->moveState != MOVESTATE_HOLDPOS) {
+			const float searchRad = owner->maxRange + 200.0f * owner->moveState * owner->moveState;
+			out.searchPos = owner->pos;
+			out.searchRadius = searchRad;
+			out.closestTarget = CGameHelper::GetClosestValidTargetMT(threadNum, owner->pos, searchRad, owner->allyteam, this);
+			out.hasClosest = true;
+		}
+		out.ownerPosSnap = owner->pos;
+		out.frame = gs->frameNum;
+		return;
+	}
+
+	if (fightCmd != nullptr
+		&& owner->unitDef->canAttack && owner->fireState >= FIRESTATE_FIREATWILL
+		&& !owner->weapons.empty() && owner->moveState != MOVESTATE_HOLDPOS)
+	{
+		const Command& c = *fightCmd;
+		const int localInCmd = fightTempOrder ? CMD_FIGHT : fightInCmd;
+		float3 pos1 = commandPos1;
+		float3 pos2 = commandPos2;
+		if (c.GetNumParams() >= 6) {
+			if (localInCmd == CMD_STOP)
+				pos1 = c.GetPos(3);
+		} else {
+			pos1 = ClosestPointOnLine(pos1, pos2, owner->pos);
+			if ((owner->pos - pos1).SqLength2D() > (96.0f * 96.0f))
+				pos1 = owner->pos;
+		}
+		if (localInCmd == CMD_STOP)
+			pos2 = c.GetPos(0);
+
+		const float3 curPosOnLine = ClosestPointOnLine(pos1, pos2, owner->pos);
+		const float searchRad = owner->maxRange + 100.0f * owner->moveState * owner->moveState;
+		out.searchPos = curPosOnLine;
+		out.searchRadius = searchRad;
+		out.closestTarget = CGameHelper::GetClosestValidTargetMT(threadNum, curPosOnLine, searchRad, owner->allyteam, this);
+		out.hasClosest = true;
+		out.ownerPosSnap = owner->pos;
+		out.frame = gs->frameNum;
+	}
+}
+
 void CMobileCAI::SlowUpdate()
 {
 	RECOIL_DETAILED_TRACY_ZONE;
@@ -548,7 +712,20 @@ void CMobileCAI::ExecuteFight(Command& c)
 		const float leashRadius = 100.0f * owner->moveState * owner->moveState;
 		const float searchRadius = owner->maxRange + leashRadius;
 
-		CUnit* enemy = CGameHelper::GetClosestValidTarget(curPosOnLine, searchRadius, owner->allyteam, this);
+		CUnit* enemy = nullptr;
+		{
+			const SlowUpdatePrecompute* pre = sActiveSlowPre;
+			if (pre != nullptr && pre->cai == this && pre->frame == gs->frameNum
+				&& pre->hasClosest && owner->pos == pre->ownerPosSnap
+				&& curPosOnLine == pre->searchPos && searchRadius == pre->searchRadius
+				&& !quadField.HasDirtyColQuad(curPosOnLine, searchRadius)
+				&& (pre->closestTarget == nullptr || (!pre->closestTarget->isDead && IsValidTarget(pre->closestTarget, nullptr))))
+			{
+				enemy = pre->closestTarget;
+			} else {
+				enemy = CGameHelper::GetClosestValidTarget(curPosOnLine, searchRadius, owner->allyteam, this);
+			}
+		}
 
 		if (enemy != nullptr) {
 			PushOrUpdateReturnFight();
@@ -1241,13 +1418,36 @@ bool CMobileCAI::GenerateAttackCmd()
 				newAttackTargetId = tgt->id;
 	} else {
 		if (newAttackTargetId < 0 && owner->fireState >= FIRESTATE_FIREATWILL && (gs->frameNum >= lastIdleCheck + 10)) {
+			const SlowUpdatePrecompute* pre = sActiveSlowPre;
+			const bool preValid = (pre != nullptr && pre->cai == this && pre->frame == gs->frameNum && owner->pos == pre->ownerPosSnap);
+
 			// try getting target from weapons
 			for (CWeapon* w: owner->weapons) {
 				const SWeaponTarget& wTgt = w->GetCurrentTarget();
 
 				// no current target, and nothing to auto-target
-				if (!w->HaveTarget() && !w->AutoTarget())
-					continue;
+				if (!w->HaveTarget()) {
+					bool usedPre = false;
+					bool foundAuto = false;
+					if (preValid && pre->hasWeaponAuto && w->IsAutoTargetAllowed()) {
+						for (uint8_t k = 0; k < pre->numWeaponAuto; ++k) {
+							if (pre->weaponPtrs[k] == w
+								&& w->aimFromPos == pre->weaponAimSnap[k]
+								&& (pre->weaponTargets[k] == nullptr || !pre->weaponTargets[k]->isDead)
+								&& !quadField.HasDirtyColQuad(owner->pos, CGameHelper::GetWeaponTargetScanRadius(w)))
+							{
+								w->ApplyAutoTargetResult(pre->weaponTargets[k]);
+								foundAuto = (pre->weaponTargets[k] != nullptr);
+								usedPre = true;
+								break;
+							}
+						}
+					}
+					if (!usedPre)
+						foundAuto = w->AutoTarget();
+					if (!foundAuto)
+						continue;
+				}
 				// maybe a current target, but invalid type or category etc
 				if (wTgt.type != Target_Unit || !IsValidTarget(wTgt.unit, w))
 					continue;
@@ -1260,7 +1460,15 @@ bool CMobileCAI::GenerateAttackCmd()
 
 			// get target from wherever
 			if (newAttackTargetId < 0) {
-				tgt = CGameHelper::GetClosestValidTarget(owner->pos, searchRadius, owner->allyteam, this);
+				if (preValid && pre->hasClosest
+					&& owner->pos == pre->searchPos && searchRadius == pre->searchRadius
+					&& !quadField.HasDirtyColQuad(owner->pos, searchRadius)
+					&& (pre->closestTarget == nullptr || (!pre->closestTarget->isDead && IsValidTarget(pre->closestTarget, nullptr))))
+				{
+					tgt = pre->closestTarget;
+				} else {
+					tgt = CGameHelper::GetClosestValidTarget(owner->pos, searchRadius, owner->allyteam, this);
+				}
 
 				if (tgt != nullptr && eventHandler.AllowWeaponTarget(owner->id, tgt->id, wpn->weaponNum, wpn->weaponDef->id, nullptr))
 					newAttackTargetId = tgt->id;

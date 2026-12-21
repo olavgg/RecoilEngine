@@ -520,13 +520,18 @@ bool CWeapon::CanFireWithState(bool curAngleGood, const float3& curWantedDir, co
 
 bool CWeapon::CanPrecomputeUpdateMT() const
 {
-	if (!HaveTarget())
-		return false;
-	if (currentTarget.type == Target_Intercept)
-		return false;
 	if (salvoLeft != 0 || weaponDef->stockpile || fastQueryPointUpdate)
 		return false;
 	if (owner->fpsControlPlayer != nullptr)
+		return false;
+
+	if (!HaveTarget()) {
+		if (owner->curTarget.type == Target_None || owner->curTarget.type == Target_Intercept)
+			return false;
+		return true;
+	}
+
+	if (currentTarget.type == Target_Intercept)
 		return false;
 	if (fastAutoRetargeting && currentTarget.unit != nullptr && currentTarget.unit->isDead)
 		return false;
@@ -538,17 +543,38 @@ bool CWeapon::CanPrecomputeUpdateMT() const
 void CWeapon::PrecomputeUpdateMT(MTUpdatePrecompute& out) const
 {
 	out.valid = false;
-	out.targetSnap = currentTarget;
+	out.ownerTargetProbe = false;
 	out.ownerPosSnap = owner->pos;
 	out.aimFromPosSnap = aimFromPos;
 	out.muzzlePosSnap = weaponMuzzlePos;
+	out.ownerLastAttackSnap = owner->lastAttackFrame;
+	out.targetUnitDeadSnap = false;
+
+	if (!HaveTarget()) {
+		const SWeaponTarget& ot = owner->curTarget;
+		if (ot.type == Target_None || ot.type == Target_Intercept)
+			return;
+		out.ownerTargetProbe = true;
+		out.targetSnap = ot;
+		if (ot.type == Target_Unit && ot.unit != nullptr) {
+			out.targetUnitPos = ot.unit->pos;
+			out.targetUnitSpeed = ot.unit->speed;
+			out.targetUnitDeadSnap = ot.unit->isDead;
+		}
+		out.targetPos = GetLeadTargetPos(ot);
+		out.tryTargetOk = TryTarget(out.targetPos, ot);
+		out.testedTryTarget = true;
+		out.valid = true;
+		return;
+	}
+
+	out.targetSnap = currentTarget;
 	out.lastRequestedDirSnap = lastRequestedDir;
 	out.reloadStatusSnap = reloadStatus;
 	out.nextSalvoSnap = nextSalvo;
 	out.lastAimedFrameSnap = lastAimedFrame;
 	out.rangeSnap = range;
 	out.angleGoodSnap = angleGood;
-	out.targetUnitDeadSnap = false;
 	if (currentTarget.type == Target_Unit && currentTarget.unit != nullptr) {
 		out.targetUnitPos = currentTarget.unit->pos;
 		out.targetUnitSpeed = currentTarget.unit->speed;
@@ -571,20 +597,45 @@ void CWeapon::PrecomputeUpdateMT(MTUpdatePrecompute& out) const
 			out.tryTargetOk = TryTarget(out.targetPos, currentTarget, true);
 			out.testedTryTarget = true;
 		}
+	} else if (!fastQueryPointUpdate && CanFireWithState(true, out.wantedDir, out.wantedDir)) {
+		// Precompute TryTarget for weapons that are reloaded and may fire immediately after CallAimingScript.
+		out.tryTargetOk = TryTarget(out.targetPos, currentTarget, true);
+		out.testedTryTarget = true;
 	}
 
 	out.valid = true;
 }
 
-bool CWeapon::TryCommitPrecomputedUpdate(const MTUpdatePrecompute& pre)
+bool CWeapon::TryCommitPrecomputedUpdate(const MTUpdatePrecompute& pre, bool unitMutatedPieces)
 {
 	if (!pre.valid)
 		return false;
 	if (salvoLeft != 0 || fastQueryPointUpdate || weaponDef->stockpile)
 		return false;
-	if (currentTarget != pre.targetSnap)
-		return false;
 	if (owner->pos != pre.ownerPosSnap || aimFromPos != pre.aimFromPosSnap || weaponMuzzlePos != pre.muzzlePosSnap)
+		return false;
+
+	const float colPad = weaponDef->fixedLauncher ? 112.0f : 64.0f;
+
+	if (pre.ownerTargetProbe) {
+		if (unitMutatedPieces || pre.tryTargetOk || HaveTarget() || owner->lastAttackFrame != pre.ownerLastAttackSnap)
+			return false;
+		if (owner->curTarget != pre.targetSnap)
+			return false;
+		if (owner->curTarget.type == Target_Unit) {
+			if (owner->curTarget.unit == nullptr)
+				return false;
+			if (owner->curTarget.unit->isDead != pre.targetUnitDeadSnap)
+				return false;
+			if (owner->curTarget.unit->pos != pre.targetUnitPos || owner->curTarget.unit->speed != pre.targetUnitSpeed)
+				return false;
+		}
+		if (quadField.HasDirtyColQuadSegment(aimFromPos, weaponMuzzlePos, pre.targetPos, colPad))
+			return false;
+		return true;
+	}
+
+	if (currentTarget != pre.targetSnap)
 		return false;
 	if (angleGood != pre.angleGoodSnap || reloadStatus != pre.reloadStatusSnap
 		|| nextSalvo != pre.nextSalvoSnap || range != pre.rangeSnap
@@ -598,7 +649,7 @@ bool CWeapon::TryCommitPrecomputedUpdate(const MTUpdatePrecompute& pre)
 		if (currentTarget.unit->pos != pre.targetUnitPos || currentTarget.unit->speed != pre.targetUnitSpeed)
 			return false;
 	}
-	if (pre.testedTryTarget && quadField.HasDirtyColQuad(aimFromPos, range))
+	if (!pre.needAimScript && pre.testedTryTarget && quadField.HasDirtyColQuadSegment(aimFromPos, weaponMuzzlePos, pre.targetPos, colPad))
 		return false;
 
 	currentTargetPos = pre.targetPos;
@@ -608,7 +659,26 @@ bool CWeapon::TryCommitPrecomputedUpdate(const MTUpdatePrecompute& pre)
 
 	if (pre.needAimScript) {
 		CallAimingScript(!weaponDef->allowNonBlockingAim);
-		UpdateFire();
+		if (CanFire(false, false, false)) {
+			const bool unitUnchanged = (currentTarget.type != Target_Unit)
+				|| (currentTarget.unit != nullptr
+					&& currentTarget.unit->isDead == pre.targetUnitDeadSnap
+					&& currentTarget.unit->pos == pre.targetUnitPos
+					&& currentTarget.unit->speed == pre.targetUnitSpeed);
+			if (pre.testedTryTarget && !fastQueryPointUpdate && unitUnchanged
+				&& currentTarget == pre.targetSnap
+				&& currentTargetPos == pre.targetPos
+				&& aimFromPos == pre.aimFromPosSnap
+				&& weaponMuzzlePos == pre.muzzlePosSnap
+				&& !quadField.HasDirtyColQuadSegment(aimFromPos, weaponMuzzlePos, pre.targetPos, colPad))
+			{
+				if (pre.tryTargetOk && TestTarget(pre.targetPos, currentTarget) && TestRange(pre.targetPos, currentTarget)) {
+					UpdateFireAfterTryTarget();
+				}
+			} else {
+				UpdateFire();
+			}
+		}
 		UpdateSalvo();
 		return true;
 	}
@@ -957,10 +1027,37 @@ bool CWeapon::AutoTargetAllowed()
 	return false;
 }
 
-CUnit* CWeapon::FindAutoTargetMT(int threadNum, std::vector<WeaponTargetCand>& targetCands) const
+bool CWeapon::CanAutoTargetMT(bool assumeNoTarget) const
+{
+	if (hasTargetWeight || eventHandler.HasAllowWeaponTargetWatcher(weaponDef->id) || eventHandler.HasAllowWeaponTargetCheckWatcher())
+		return false;
+	if (weaponDef->noAutoTarget || noAutoTarget)
+		return false;
+	if (owner->fireState < FIRESTATE_FIREATWILL)
+		return false;
+	if (slavedTo != nullptr || weaponDef->interceptor)
+		return false;
+	if (assumeNoTarget)
+		return true;
+	if (!owner->commandAI->CanWeaponAutoTarget(this))
+		return false;
+	if (!HaveTarget() || avoidTarget)
+		return true;
+	if (HaveUnitTarget()) {
+		if (!TryTarget(SWeaponTarget(currentTarget.unit, currentTarget.isUserTarget)))
+			return true;
+		if (!currentTarget.isUserTarget && (currentTarget.unit->category & badTargetCategory))
+			return true;
+	}
+	if (currentTarget.isUserTarget)
+		return false;
+	return (gs->frameNum > (lastTargetRetry + 65));
+}
+
+CUnit* CWeapon::FindAutoTargetMT(int threadNum, std::vector<WeaponTargetCand>& targetCands, bool ignoreAvoidTarget) const
 {
 	RECOIL_DETAILED_TRACY_ZONE;
-	const CUnit* avoidUnit = (avoidTarget && HaveUnitTarget()) ? currentTarget.unit : nullptr;
+	const CUnit* avoidUnit = (!ignoreAvoidTarget && avoidTarget && HaveUnitTarget()) ? currentTarget.unit : nullptr;
 
 	const size_t n = CGameHelper::GenerateWeaponTargetsMT(threadNum, this, avoidUnit, targetCands);
 	if (n == 0)
@@ -1085,6 +1182,136 @@ CWeapon::SlowUpdatePreResult CWeapon::SlowUpdatePreAutoTarget()
 	SlowUpdateCommon();
 
 	if (!AllowWeaponAutoTarget())
+		return (slavedTo != nullptr) ? SlowUpdatePreResult::NeedsSlavedSync : SlowUpdatePreResult::Done;
+
+	if (hasTargetWeight || eventHandler.HasAllowWeaponTargetWatcher(weaponDef->id)) {
+		AutoTargetAllowed();
+		return SlowUpdatePreResult::Done;
+	}
+
+	return SlowUpdatePreResult::NeedsMTAutoTarget;
+}
+
+bool CWeapon::SlowUpdatePreCheck()
+{
+	RECOIL_DETAILED_TRACY_ZONE;
+	errorVectorAdd = (gsRNG.NextVector() - errorVector) * (1.0f / UNIT_SLOWUPDATE_RATE);
+	predictSpeedMod = 1.0f + (gsRNG.NextFloat() - 0.5f) * 2 * ExperienceErrorScale();
+
+	UpdateWeaponPieces();
+	UpdateWeaponVectors();
+	return true;
+}
+
+void CWeapon::PrecomputeSlowUpdateCheckMT(SlowCheckResult& out) const
+{
+	out.finalTargetUnit = nullptr;
+	out.finalTargetIsUser = false;
+	out.holdValid = true;
+	out.ownerTgtValid = false;
+	out.retFireValid = false;
+	out.hasAllowAutoTry = false;
+	out.allowAutoTryOk = false;
+
+	const bool hadTarget = HaveTarget();
+	if (hadTarget)
+		out.holdValid = TryTarget(currentTarget);
+
+	const bool keepCurTarget = hadTarget && (out.holdValid || (noAutoTarget && HavePosTarget() && salvoLeft > 0));
+	SWeaponTarget finalTarget = keepCurTarget ? currentTarget : SWeaponTarget();
+	bool finalTargetProvenValid = hadTarget && out.holdValid;
+
+	if (slavedTo == nullptr && !weaponDef->interceptor) {
+		if (owner->curTarget.type != Target_None) {
+			if (keepCurTarget && owner->curTarget == currentTarget) {
+				out.ownerTgtValid = true;
+			} else if (hadTarget && !out.holdValid && owner->curTarget == currentTarget) {
+				// HoldIfTargetInvalid already ran TryTarget on the exact same target and it returned false.
+				out.ownerTgtValid = false;
+			} else {
+				out.ownerTgtValid = TryTarget(owner->curTarget);
+				if (out.ownerTgtValid) {
+					finalTarget = owner->curTarget;
+					finalTargetProvenValid = true;
+				}
+			}
+		} else if (!keepCurTarget && owner->lastAttacker != nullptr && owner->fireState == FIRESTATE_RETURNFIRE) {
+			const SWeaponTarget attTgt(owner->lastAttacker);
+			out.retFireValid = TryTarget(attTgt);
+			if (out.retFireValid) {
+				finalTarget = attTgt;
+				finalTargetProvenValid = true;
+			}
+		}
+
+		if (finalTarget.type == Target_Unit && finalTarget.unit != nullptr) {
+			out.finalTargetUnit = finalTarget.unit;
+			out.finalTargetIsUser = finalTarget.isUserTarget;
+			out.hasAllowAutoTry = true;
+			if (finalTargetProvenValid && !finalTarget.isManualFire && !finalTarget.isAutoTarget) {
+				out.allowAutoTryOk = true;
+			} else {
+				out.allowAutoTryOk = TryTarget(SWeaponTarget(finalTarget.unit, finalTarget.isUserTarget));
+			}
+		}
+	}
+}
+
+CWeapon::SlowUpdatePreResult CWeapon::CommitSlowUpdateCheck(const SlowCheckResult& res)
+{
+	RECOIL_DETAILED_TRACY_ZONE;
+	if (HaveTarget() && !res.holdValid) {
+		if (!(noAutoTarget && HavePosTarget() && salvoLeft > 0))
+			DropCurrentTarget();
+	}
+
+	if (slavedTo != nullptr) {
+		SetAttackTarget(slavedTo->currentTarget);
+	} else if (weaponDef->interceptor) {
+		UpdateInterceptTarget();
+	} else if (owner->curTarget.type != Target_None) {
+		if (owner->curTarget != currentTarget && res.ownerTgtValid) {
+			SetAttackTarget(owner->curTarget);
+			avoidTarget = false;
+		}
+	} else if (!HaveTarget() && owner->lastAttacker != nullptr && owner->fireState == FIRESTATE_RETURNFIRE) {
+		const SWeaponTarget attTgt(owner->lastAttacker);
+		if (attTgt != currentTarget && res.retFireValid) {
+			SetAttackTarget(attTgt);
+			avoidTarget = false;
+		}
+	}
+
+	bool allowAuto = false;
+	const int checkAllowed = eventHandler.AllowWeaponTargetCheck(owner->id, weaponNum, weaponDef->id);
+	if (checkAllowed >= 0) {
+		allowAuto = (checkAllowed != 0);
+	} else if (weaponDef->noAutoTarget || noAutoTarget || owner->fireState < FIRESTATE_FIREATWILL
+		|| slavedTo != nullptr || weaponDef->interceptor || !owner->commandAI->CanWeaponAutoTarget(this))
+	{
+		allowAuto = false;
+	} else if (!HaveTarget() || avoidTarget) {
+		allowAuto = true;
+	} else if (HaveUnitTarget()) {
+		const bool tryOk = (res.hasAllowAutoTry && currentTarget.unit == res.finalTargetUnit && currentTarget.isUserTarget == res.finalTargetIsUser)
+			? res.allowAutoTryOk
+			: TryTarget(SWeaponTarget(currentTarget.unit, currentTarget.isUserTarget));
+		if (!tryOk) {
+			allowAuto = true;
+		} else if (!currentTarget.isUserTarget && (currentTarget.unit->category & badTargetCategory)) {
+			allowAuto = true;
+		} else if (currentTarget.isUserTarget) {
+			allowAuto = false;
+		} else {
+			allowAuto = (gs->frameNum > (lastTargetRetry + 65));
+		}
+	} else if (currentTarget.isUserTarget) {
+		allowAuto = false;
+	} else {
+		allowAuto = (gs->frameNum > (lastTargetRetry + 65));
+	}
+
+	if (!allowAuto)
 		return (slavedTo != nullptr) ? SlowUpdatePreResult::NeedsSlavedSync : SlowUpdatePreResult::Done;
 
 	if (hasTargetWeight || eventHandler.HasAllowWeaponTargetWatcher(weaponDef->id)) {

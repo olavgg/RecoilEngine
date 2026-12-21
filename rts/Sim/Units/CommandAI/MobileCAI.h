@@ -13,6 +13,7 @@ class CUnit;
 class CFeature;
 class CWeapon;
 struct Command;
+struct WeaponTargetCand;
 
 class CMobileCAI : public CCommandAI
 {
@@ -61,6 +62,26 @@ public:
 
 	virtual bool IsValidTarget(const CUnit* enemy, CWeapon* weapon) const;
 	virtual bool CanWeaponAutoTarget(const CWeapon* weapon) const override;
+	CMobileCAI* AsMobileCAI() override { return this; }
+
+	struct SlowUpdatePrecompute {
+		static constexpr size_t MAX_PRE_WEAPONS = 4;
+		const CMobileCAI* cai = nullptr;
+		int frame = -1;
+		bool hasClosest = false;
+		bool hasWeaponAuto = false;
+		float3 ownerPosSnap;
+		float3 searchPos;
+		float searchRadius = 0.0f;
+		CUnit* closestTarget = nullptr;
+		uint8_t numWeaponAuto = 0;
+		CWeapon* weaponPtrs[MAX_PRE_WEAPONS]{};
+		CUnit* weaponTargets[MAX_PRE_WEAPONS]{};
+		float3 weaponAimSnap[MAX_PRE_WEAPONS]{};
+	};
+
+	void PrecomputeSlowUpdateMT(int threadNum, std::vector<WeaponTargetCand>& targetCands, SlowUpdatePrecompute& out) const;
+	static void SetActiveSlowPrecompute(const SlowUpdatePrecompute* pre);
 
 	void SetTransportee(CUnit* unit);
 	bool FindEmptySpot(const CUnit* unloadee, const float3& center, float radius, float spread, float3& found, bool fromSynced = true);

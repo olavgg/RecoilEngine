@@ -196,6 +196,11 @@ void CBeamLaser::UpdateSweep()
 	reloadStatus = gs->frameNum + int(reloadTime / owner->reloadSpeed);
 }
 
+bool CBeamLaser::SupportsMTUpdate() const
+{
+	return !weaponDef->sweepFire && !sweepFireState.IsSweepFiring();
+}
+
 void CBeamLaser::Update()
 {
 	RECOIL_DETAILED_TRACY_ZONE;
