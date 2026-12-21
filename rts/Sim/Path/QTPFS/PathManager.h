@@ -3,6 +3,8 @@
 #ifndef QTPFS_PATHMANAGER_HDR
 #define QTPFS_PATHMANAGER_HDR
 
+#include <array>
+#include <cstdint>
 #include <vector>
 
 #include "Sim/Misc/ModInfo.h"
@@ -33,7 +35,7 @@ namespace QTPFS {
 		static constexpr unsigned int DAMAGE_MAP_BLOCK_SIZE = 16;
 
 		struct MapChangeTrack {
-			std::vector<bool> damageMap;
+			std::vector<uint8_t> damageMap;
 			std::deque<int> damageQueue;
 		};
 		struct NodeLayersChangeTrack {
@@ -197,6 +199,25 @@ namespace QTPFS {
 		// std::vector<unsigned int> numPrevExecutedSearches;
 
 		NodeLayersChangeTrack nodeLayersMapDamageTrack;
+
+		struct MapChangedCacheEntry {
+			int x1 = 0;
+			int y1 = 0;
+			int x2 = 0;
+			int y2 = 0;
+			uint32_t epoch = 0;
+		};
+		static constexpr size_t MAP_CHANGED_CACHE_SIZE = 1024;
+		std::array<MapChangedCacheEntry, MAP_CHANGED_CACHE_SIZE> mapChangedCache = {};
+		uint32_t mapChangedEpoch = 1;
+		std::vector<int2> layerHalfSizes;
+
+		void InvalidateMapChangedCache() {
+			if unlikely(++mapChangedEpoch == 0) {
+				mapChangedCache = {};
+				mapChangedEpoch = 1;
+			}
+		}
 
 		int deadPathsToUpdatePerFrame = 1;
 		int recalcDeadPathUpdateRateOnFrame = 0;

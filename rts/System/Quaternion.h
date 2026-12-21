@@ -141,3 +141,14 @@ inline float3 CQuaternion::Rotate(const float3& v) const
 		+ 2.0f * r * u.cross(v);
 #endif
 }
+
+// inline: hot in chained model-piece transforms
+inline CQuaternion CQuaternion::operator*(const CQuaternion& rhs) const
+{
+	return CQuaternion(
+		r * rhs.x + rhs.r * x + ((y * rhs.z) - (z * rhs.y)),
+		r * rhs.y + rhs.r * y + ((z * rhs.x) - (x * rhs.z)),
+		r * rhs.z + rhs.r * z + ((x * rhs.y) - (y * rhs.x)),
+		r * rhs.r - (x * rhs.x + y * rhs.y + z * rhs.z)
+	);
+}

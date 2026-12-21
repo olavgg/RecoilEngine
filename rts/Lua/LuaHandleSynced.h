@@ -81,6 +81,9 @@ class CSyncedLuaHandle : public CLuaHandle
 		bool MoveCtrlNotify(const CUnit* unit, int data) override;
 
 		int AllowWeaponTargetCheck(unsigned int attackerID, unsigned int attackerWeaponNum, unsigned int attackerWeaponDefID) override;
+		bool HasAllowWeaponTargetWatcher(unsigned int attackerWeaponDefID) const override {
+			return (attackerWeaponDefID < watchAllowTargetDefs.size()) && watchAllowTargetDefs[attackerWeaponDefID];
+		}
 		bool AllowWeaponTarget(
 			unsigned int attackerID,
 			unsigned int targetID,

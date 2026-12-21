@@ -42,8 +42,8 @@ public:
 	int GetLuaSimFrame() { return (frameNum * (frameNum > 0)); }
 	int GetTempNum() { return tempNum++; }
 
-	int GetMtTempNum() { return mtTempNum[ThreadPool::GetThreadNum()]++; }
-	int GetMtTempNum(int tid) { return mtTempNum[tid]++; }
+	int GetMtTempNum() { return mtTempNum[ThreadPool::GetThreadNum() * MT_TEMPNUM_STRIDE + (MT_TEMPNUM_STRIDE - 1)]++; }
+	int GetMtTempNum(int tid) { return mtTempNum[tid * MT_TEMPNUM_STRIDE + (MT_TEMPNUM_STRIDE - 1)]++; }
 
 	// remains true until first SimFrame call
 	bool PreSimFrame() const { return (frameNum == -1); }
@@ -56,7 +56,8 @@ private:
 	* (increase after each use)
 	*/
 	int tempNum = 1;
-	std::array<int, ThreadPool::MAX_THREADS> mtTempNum = {};
+	static constexpr size_t MT_TEMPNUM_STRIDE = 16; // 64 bytes per thread to prevent false sharing
+	std::array<int, ThreadPool::MAX_THREADS * MT_TEMPNUM_STRIDE> mtTempNum = {};
 
 public:
 	/**

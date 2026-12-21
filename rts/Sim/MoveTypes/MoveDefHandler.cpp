@@ -650,19 +650,23 @@ bool MoveDef::TestMoveSquareRange(
 	bool retTestMove = true;
 
 	if (testTerrain) {
-		std::function<float(int x, int z)> getPosSpeedMod;
 		if (collider.moveDef->allowDirectionalPathing) {
-			getPosSpeedMod = [&](int x, int z){ return CMoveMath::GetPosSpeedMod(*this, x, z, testMoveDir); };
+			for (int z = zmin; retTestMove && z <= zmax; ++z) {
+				for (int x = xmin; retTestMove && x <= xmax; ++x) {
+					const float speedMod = CMoveMath::GetPosSpeedMod(*this, x, z, testMoveDir);
+
+					minSpeedMod = std::min(minSpeedMod, speedMod);
+					retTestMove = (speedMod > 0.0f);
+				}
+			}
 		} else {
-			getPosSpeedMod = [&](int x, int z){ return CMoveMath::GetPosSpeedMod(*this, x, z); };
-		}
+			for (int z = zmin; retTestMove && z <= zmax; ++z) {
+				for (int x = xmin; retTestMove && x <= xmax; ++x) {
+					const float speedMod = CMoveMath::GetPosSpeedMod(*this, x, z);
 
-		for (int z = zmin; retTestMove && z <= zmax; ++z) {
-			for (int x = xmin; retTestMove && x <= xmax; ++x) {
-				const float speedMod = getPosSpeedMod(x, z);
-
-				minSpeedMod = std::min(minSpeedMod, speedMod);
-				retTestMove = (speedMod > 0.0f);
+					minSpeedMod = std::min(minSpeedMod, speedMod);
+					retTestMove = (speedMod > 0.0f);
+				}
 			}
 		}
 	}
@@ -697,8 +701,7 @@ bool MoveDef::TestMovePositionForObjects(
 	const int xmax = xmid + xsizeh;
 	const int zmax = zmid + zsizeh;
 
-	const CMoveMath::BlockType blockBits = CMoveMath::RangeIsBlockedTempNum(xmin, xmax, zmin, zmax, collider, magicNum, thread);
-	if (blockBits & CMoveMath::BLOCK_STRUCTURE)
+	if (CMoveMath::RangeIsBlockedStructure(xmin, xmax, zmin, zmax, collider))
 		return false;
 
 	if (!collider->inExitOnlyZone) {

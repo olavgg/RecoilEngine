@@ -164,9 +164,11 @@ CCobFile::CCobFile(CFileHandler& in, const std::string& scriptName)
 	const int codeBytes = int(cobFileData.size()) - ch.OffsetToScriptCode;
 	const int codeWords = codeBytes / 4 + 4;
 	code.resize(codeWords);
+	compactCode.resize(codeWords);
 	memcpy(code.data(), &cobFileData[ch.OffsetToScriptCode], codeBytes);
 	for (int i = 0; i < codeWords; i++) {
 		swabDWordInPlace(code[i]);
+		compactCode[i] = EncodeCobOpcode(code[i]);
 	}
 
 	numStaticVars = ch.NumberOfStaticVars;

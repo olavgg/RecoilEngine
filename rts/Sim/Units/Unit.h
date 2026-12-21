@@ -86,10 +86,12 @@ public:
 	const SolidObjectDef* GetDef() const override { return ((const SolidObjectDef*) unitDef); }
 
 	void DoDamage(const DamageArray& damages, const float3& impulse, CUnit* attacker, int weaponDefID, int projectileID) override;
+	void DoDamageScalar(float baseDamage, int paralyzeDamageTime, const float3& impulse, CUnit* attacker, int weaponDefID, int projectileID);
 	virtual void DoWaterDamage();
 	virtual void FinishedBuilding(bool postInit);
 
 	void ApplyDamage(CUnit* attacker, const DamageArray& damages, float& baseDamage, float& experienceMod);
+	void ApplyDamage(CUnit* attacker, int paralyzeDamageTime, float& baseDamage, float& experienceMod);
 	void ApplyImpulse(const float3& impulse) override;
 
 	bool AttackUnit(CUnit* unit, bool isUserTarget, bool wantManualFire, bool fpsMode = false);

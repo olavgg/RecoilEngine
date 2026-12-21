@@ -20,6 +20,7 @@
 #include "Sim/Weapons/WeaponDef.h"
 #include "System/GlobalConfig.h"
 #include "System/SpringMath.h"
+#include "System/Threading/ThreadPool.h"
 
 #include <algorithm>
 #include <vector>
@@ -29,6 +30,24 @@
 //////////////////////////////////////////////////////////////////////
 // Local/Helper functions
 //////////////////////////////////////////////////////////////////////
+
+static inline bool SegmentMissesSphere(const float3& p0, const float3& p1, const float3& center, float radiusSq)
+{
+	const float3 segDir = p1 - p0;
+	const float3 toCenter = center - p0;
+	const float segLenSq = segDir.SqLength();
+	if (segLenSq > 1e-12f) {
+		const float t = std::clamp(toCenter.dot(segDir) / segLenSq, 0.0f, 1.0f);
+		return ((toCenter - segDir * t).SqLength() > radiusSq);
+	}
+	return (toCenter.SqLength() > radiusSq);
+}
+
+static inline float3 GetBoundVolWorldCenter(const CSolidObject* obj, const CollisionVolume* boundVol, bool isPieceTree)
+{
+	const float3 localOfs = isPieceTree ? boundVol->GetOffsets() : (obj->relMidPos + boundVol->GetOffsets());
+	return obj->pos - (obj->rightdir * localOfs.x) + (obj->updir * localOfs.y) + (obj->frontdir * localOfs.z);
+}
 
 /**
  * helper for TestCone
@@ -52,19 +71,37 @@ inline static bool TestConeHelper(
 	const float3 hitVec = tstDir * cvRelDst;
 	const float3 hitPos = tstPos + hitVec;
 
+	const bool debugDraw = globalRendering->drawDebugTraceRay && !ThreadPool::IsInMultiThreadedSection();
+	bool nearStart = true;
+	bool nearHit = true;
+
+	if (!cv->DefaultToPieceTree()) {
+		const float maxDist = coneSize + cv->GetBoundingRadius() + 0.05f;
+		const float maxDistSq = maxDist * maxDist;
+		const float3 boundCenter = GetBoundVolWorldCenter(obj, cv, false);
+		nearStart = ((boundCenter - tstPos).SqLength() <= maxDistSq);
+		nearHit   = ((boundCenter - hitPos).SqLength() <= maxDistSq);
+		if (!nearStart && !nearHit && !debugDraw)
+			return false;
+	}
+
 	bool ret = false;
 
 	if (obj->GetBlockingMapID() < unitHandler.MaxUnits()) {
 		// obj is a unit
-		ret = ret || ((cv->GetPointSurfaceDistance(static_cast<const CUnit*>(obj), nullptr, tstPos) - coneSize) <= 0.0f);
-		ret = ret || ((cv->GetPointSurfaceDistance(static_cast<const CUnit*>(obj), nullptr, hitPos) - coneSize) <= 0.0f);
+		if (nearStart)
+			ret = ret || ((cv->GetPointSurfaceDistance(static_cast<const CUnit*>(obj), nullptr, tstPos) - coneSize) <= 0.0f);
+		if (!ret && nearHit)
+			ret = ret || ((cv->GetPointSurfaceDistance(static_cast<const CUnit*>(obj), nullptr, hitPos) - coneSize) <= 0.0f);
 	} else {
 		// obj is a feature
-		ret = ret || ((cv->GetPointSurfaceDistance(static_cast<const CFeature*>(obj), nullptr, tstPos) - coneSize) <= 0.0f);
-		ret = ret || ((cv->GetPointSurfaceDistance(static_cast<const CFeature*>(obj), nullptr, hitPos) - coneSize) <= 0.0f);
+		if (nearStart)
+			ret = ret || ((cv->GetPointSurfaceDistance(static_cast<const CFeature*>(obj), nullptr, tstPos) - coneSize) <= 0.0f);
+		if (!ret && nearHit)
+			ret = ret || ((cv->GetPointSurfaceDistance(static_cast<const CFeature*>(obj), nullptr, hitPos) - coneSize) <= 0.0f);
 	}
 
-	if (globalRendering->drawDebugTraceRay) {
+	if (debugDraw) {
 		#define go geometricObjects
 
 		if (ret) {
@@ -91,7 +128,8 @@ inline static bool TestTrajectoryConeHelper(
 	float quadratic,
 	float spread,
 	float baseSize,
-	const CSolidObject* obj
+	const CSolidObject* obj,
+	bool isUnit2D
 ) {
 	// trajectory is a parabola f(x)=a*x*x + b*x with
 	// parameters a = quadratic, b = linear, and c = 0
@@ -119,11 +157,37 @@ inline static bool TestTrajectoryConeHelper(
 	//   SO THIS CAN GENERATE FALSE NEGATIVES
 	//   Chord checks should solve this problem. 
 	const CollisionVolume* cv = &obj->collisionVolume;
+	const bool debugDraw = globalRendering->drawDebugTraceRay && !ThreadPool::IsInMultiThreadedSection();
+	const bool isPieceTree = cv->DefaultToPieceTree();
+
+	if (!debugDraw) {
+		if (obj->IsInVoid())
+			return false;
+		if (!isPieceTree && cv->IgnoreHits())
+			return false;
+	}
+
+	const CollisionVolume* boundVol = isPieceTree ? obj->localModel.GetBoundingVolume() : cv;
+	const float3 boundCenter = GetBoundVolWorldCenter(obj, boundVol, isPieceTree);
+	const float boundRadSafe = boundVol->GetBoundingRadius() + 0.05f;
+	const float boundRadSqSafe = boundRadSafe * boundRadSafe;
+
+	// Fast 2D lateral reject: both chords lie in the vertical plane (tstPos, tstDir),
+	// so horizontal distance to the projected point is a strict lower bound on 3D chord distance.
+	if (!debugDraw && isUnit2D) {
+		const float3 boundRelVec = boundCenter - tstPos;
+		const float  boundProj   = std::clamp(boundRelVec.dot(tstDir), 0.0f, length);
+		const float dx = boundRelVec.x - tstDir.x * boundProj;
+		const float dz = boundRelVec.z - tstDir.z * boundProj;
+		if ((dx * dx + dz * dz) > boundRadSqSafe)
+			return false;
+	}
 
 	const float3 cvRelVec = cv->GetWorldSpacePos(obj) - tstPos;
 
 	const float  cvRelDst = std::clamp(cvRelVec.dot(tstDir), 0.0f, length);
 	const float  coneSize = cvRelDst * spread + baseSize;
+	(void)coneSize;
 
 	// theoretical impact position assuming no spread
 	// note that unlike TestConeHelper these positions
@@ -131,30 +195,29 @@ inline static bool TestTrajectoryConeHelper(
 	// (if object-distance is 0, tstPos == hitPos)
 	const float3 hitVec = tstDir * cvRelDst;
 	const float3 hitPos = (tstPos + hitVec) + (UpVector * (quadratic * cvRelDst * cvRelDst + linear * cvRelDst));
-	float3 endPos = 0.f; 
-	bool ret = false;
+	const bool upward = ((2 * quadratic * cvRelDst + linear) > 0);
+	float3 endPos = 0.f;
+	if (!upward) {
+		endPos = (tstPos + tstDir * length) + (UpVector * (quadratic * length * length + linear * length));
+	}
 
-	CollisionQuery cq;
-	// chord check to hitPos
+	const float3& segStart = upward ? tstPos : hitPos;
+	const float3& segEnd   = upward ? hitPos : endPos;
+
+	// Fast 3D segment-to-bounding-sphere reject before building & inverting transform matrix.
+	if (!debugDraw && SegmentMissesSphere(segStart, segEnd, boundCenter, boundRadSqSafe))
+		return false;
+
+	bool ret = false;
 	const CMatrix44f objTransform = obj->GetTransformMatrix(true);
 
-	// use heuristic to choose which chord to check
-	// if projectile is traveling upwards, check from muzzle to position
-	// if projectile is traveling downwards, check from position to target
-	if ((2 * quadratic * cvRelDst + linear) > 0) {
-		if (CCollisionHandler::DetectHit(obj, objTransform, tstPos, hitPos, &cq, true)) {
-			ret = true;
-		}
-	}
-	else {
-		//only compute endPos if needed
-		endPos = (tstPos + tstDir * length) + (UpVector * (quadratic * length * length + linear * length));
-		if (CCollisionHandler::DetectHit(obj, objTransform, hitPos, endPos, &cq, true)) {
-			ret = true;
-		}
+	// Pass nullptr for CollisionQuery: caller only needs a boolean hit, allowing
+	// IntersectPiecesHelper to return immediately on the first intersected piece.
+	if (CCollisionHandler::DetectHit(obj, objTransform, segStart, segEnd, nullptr, true)) {
+		ret = true;
 	}
 
-	if (globalRendering->drawDebugTraceRay) {
+	if (debugDraw) {
 
 		#define go geometricObjects
 
@@ -241,6 +304,9 @@ float TraceRay(
 			hitColQuery = &cq;
 
 		// feature intersection
+		const float dirSqLen = dir.SqLength();
+		const float invDirSqLen = (dirSqLen > 1e-12f) ? (1.0f / dirSqLen) : 0.0f;
+
 		if (scanForFeatures) {
 			for (const int quadIdx: *qfQuery.quads) {
 				const CQuadField::Quad& quad = quadField.GetQuad(quadIdx);
@@ -251,6 +317,19 @@ float TraceRay(
 					//   for collisions with projectiles so we can skip it here
 					if (!f->HasCollidableStateBit(CSolidObject::CSTATE_BIT_QUADMAPRAYS))
 						continue;
+
+					const CollisionVolume* cv = &f->collisionVolume;
+					const bool isPieceTree = cv->DefaultToPieceTree();
+					if (f->IsInVoid() || (!isPieceTree && cv->IgnoreHits()))
+						continue;
+					{
+						const CollisionVolume* boundVol = isPieceTree ? f->localModel.GetBoundingVolume() : cv;
+						const float3 toCenter = GetBoundVolWorldCenter(f, boundVol, isPieceTree) - pos;
+						const float t = std::clamp(toCenter.dot(dir) * invDirSqLen, 0.0f, traceLength);
+						const float r = boundVol->GetBoundingRadius() + 0.05f;
+						if ((toCenter - dir * t).SqLength() > r * r)
+							continue;
+					}
 
 					if (CCollisionHandler::DetectHit(f, f->GetTransformMatrix(true), pos, pos + dir * traceLength, &cq, true)) {
 						const float len = cq.GetHitPosDist(pos, dir);
@@ -289,6 +368,19 @@ float TraceRay(
 
 					if (!doHitTest)
 						continue;
+
+					const CollisionVolume* cv = &u->collisionVolume;
+					const bool isPieceTree = cv->DefaultToPieceTree();
+					if (u->IsInVoid() || (!isPieceTree && cv->IgnoreHits()))
+						continue;
+					{
+						const CollisionVolume* boundVol = isPieceTree ? u->localModel.GetBoundingVolume() : cv;
+						const float3 toCenter = GetBoundVolWorldCenter(u, boundVol, isPieceTree) - pos;
+						const float t = std::clamp(toCenter.dot(dir) * invDirSqLen, 0.0f, traceLength);
+						const float r = boundVol->GetBoundingRadius() + 0.05f;
+						if ((toCenter - dir * t).SqLength() > r * r)
+							continue;
+					}
 
 					if (CCollisionHandler::DetectHit(u, u->GetTransformMatrix(true), pos, pos + dir * traceLength, &cq, true)) {
 						const float len = cq.GetHitPosDist(pos, dir);
@@ -543,7 +635,7 @@ bool TestCone(
 		return true;
 
 	const bool scanForAllies   = ((traceFlags & Collision::NOFRIENDLIES) == 0);
-	const bool scanForNeutrals = ((traceFlags & Collision::NONEUTRALS  ) == 0);
+	const bool scanForNeutrals = ((traceFlags & Collision::NONEUTRALS  ) == 0) && unitHandler.HasNeutralUnits();
 	const bool scanForFeatures = ((traceFlags & Collision::NOFEATURES  ) == 0);
 
 	for (const int quadIdx: *qfQuery.quads) {
@@ -610,8 +702,10 @@ bool TestTrajectoryCone(
 		return true;
 
 	const bool scanForAllies   = ((traceFlags & Collision::NOFRIENDLIES) == 0);
-	const bool scanForNeutrals = ((traceFlags & Collision::NONEUTRALS  ) == 0);
+	const bool scanForNeutrals = ((traceFlags & Collision::NONEUTRALS  ) == 0) && unitHandler.HasNeutralUnits();
 	const bool scanForFeatures = ((traceFlags & Collision::NOFEATURES  ) == 0);
+
+	const bool isUnit2D = (dir.y == 0.0f) && (math::fabs(dir.x * dir.x + dir.z * dir.z - 1.0f) < 1e-4f);
 
 	for (const int quadIdx: *qfQuery.quads) {
 		const CQuadField::Quad& quad = quadField.GetQuad(quadIdx);
@@ -624,7 +718,7 @@ bool TestTrajectoryCone(
 				if (!u->HasCollidableStateBit(CSolidObject::CSTATE_BIT_QUADMAPRAYS))
 					continue;
 
-				if (TestTrajectoryConeHelper(from, dir, length, linear, quadratic, spread, 0.0f, u))
+				if (TestTrajectoryConeHelper(from, dir, length, linear, quadratic, spread, 0.0f, u, isUnit2D))
 					return true;
 
 			}
@@ -640,7 +734,7 @@ bool TestTrajectoryCone(
 				if (!u->HasCollidableStateBit(CSolidObject::CSTATE_BIT_QUADMAPRAYS))
 					continue;
 
-				if (TestTrajectoryConeHelper(from, dir, length, linear, quadratic, spread, 0.0f, u))
+				if (TestTrajectoryConeHelper(from, dir, length, linear, quadratic, spread, 0.0f, u, isUnit2D))
 					return true;
 			}
 		}
@@ -651,7 +745,7 @@ bool TestTrajectoryCone(
 				if (!f->HasCollidableStateBit(CSolidObject::CSTATE_BIT_QUADMAPRAYS))
 					continue;
 
-				if (TestTrajectoryConeHelper(from, dir, length, linear, quadratic, spread, 0.0f, f))
+				if (TestTrajectoryConeHelper(from, dir, length, linear, quadratic, spread, 0.0f, f, isUnit2D))
 					return true;
 			}
 		}

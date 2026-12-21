@@ -239,6 +239,7 @@ class CEventClient
 		virtual bool MoveCtrlNotify(const CUnit* unit, int data) { return false; }
 
 		virtual int AllowWeaponTargetCheck(unsigned int attackerID, unsigned int attackerWeaponNum, unsigned int attackerWeaponDefID) { return -1; }
+		virtual bool HasAllowWeaponTargetWatcher(unsigned int attackerWeaponDefID) const { return false; }
 		virtual bool AllowWeaponTarget(
 			unsigned int attackerID,
 			unsigned int targetID,

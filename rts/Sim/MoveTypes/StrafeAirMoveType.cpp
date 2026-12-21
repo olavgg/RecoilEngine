@@ -572,7 +572,7 @@ bool CStrafeAirMoveType::HandleCollisions(bool checkCollisions) {
 		bool hitBuilding = false;
 
 		// check for collisions if not being built or not taking off
-		if (checkCollisions) {
+		if (checkCollisions && !mtSkipCollisionQuery) {
 			// copy on purpose, since the below can call Lua
 			QuadFieldQuery qfQuery;
 			quadField.GetUnitsExact(qfQuery, pos, owner->radius + 6);

@@ -21,7 +21,7 @@ class CPlasmaRepulser;
 struct QuadFieldQuery;
 
 template<typename T>
-class QueryVectorCache {
+class alignas(64) QueryVectorCache {
 public:
 	typedef std::pair<bool, std::vector<T>> PairType;
 
@@ -98,6 +98,16 @@ public:
 		std::vector<CFeature*>& features,
 		std::vector<CPlasmaRepulser*>* repulsers = nullptr
 	);
+	bool HasUnitsOrFeaturesInColVolMT(
+		int threadNum,
+		const float3& pos,
+		const float radius
+	);
+
+	void BeginColMutationTracking();
+	void EndColMutationTracking();
+	bool HasDirtyColQuad(const float3& pos, float radius) const;
+	bool HasMutatedColObjNear(const float3& pos, float radius) const;
 
 	/**
 	 * Returns all units within @c radius of @c pos,
@@ -159,6 +169,7 @@ public:
 	void MovedUnit(CUnit* unit);
 	void RemoveUnit(CUnit* unit);
 
+	void MovedFeature(CFeature* feature, const float3& oldPos);
 	void AddFeature(CFeature* feature);
 	void RemoveFeature(CFeature* feature);
 
@@ -288,7 +299,7 @@ struct QuadFieldQuery {
 	std::vector<CProjectile*>* projectiles = nullptr;
 	std::vector<CSolidObject*>* solids = nullptr;
 	std::vector<int>* quads = nullptr;
-	int threadOwner = 0;
+	int threadOwner = ThreadPool::GetThreadNum();
 };
 
 

@@ -20,7 +20,37 @@ using HashNamMutexType = spring::mutex; //spring::spinlock
 static ProfileMutexType profileMutex;
 static HashNamMutexType hashToNameMutex;
 static spring::unordered_map<unsigned, std::string> hashToName;
-static spring::unordered_map<unsigned, int> refCounters;
+
+namespace {
+	struct RefCounterSlot {
+		unsigned hash = 0;
+		bool used = false;
+		int count = 0;
+	};
+	// Fixed open-addressed table for main-thread ScopedTimer refcounts (never rehashes, pointers stay stable).
+	constexpr size_t REF_TABLE_SIZE = 512;
+	constexpr size_t REF_TABLE_MASK = REF_TABLE_SIZE - 1;
+	static std::array<RefCounterSlot, REF_TABLE_SIZE> sRefCounterTable{};
+	static spring::unordered_map<unsigned, int> sRefCounterOverflow;
+
+	static int* GetRefCounterSlot(unsigned nameHash)
+	{
+		size_t idx = (nameHash * 2654435761u) & REF_TABLE_MASK;
+		for (size_t probe = 0; probe < 16; ++probe) {
+			RefCounterSlot& slot = sRefCounterTable[(idx + probe) & REF_TABLE_MASK];
+			if (slot.used) {
+				if (slot.hash == nameHash)
+					return &slot.count;
+			} else {
+				slot.hash = nameHash;
+				slot.used = true;
+				slot.count = 0;
+				return &slot.count;
+			}
+		}
+		return nullptr;
+	}
+}
 
 static CGlobalUnsyncedRNG profileColorRNG;
 
@@ -39,29 +69,44 @@ spring_time BasicTimer::GetDuration() const
 }
 
 ScopedTimer::ScopedTimer(const unsigned _nameHash, bool _autoShowGraph, bool _specialTimer)
-	: BasicTimer(_nameHash)
+	: BasicTimer(_nameHash, _specialTimer || CTimeProfiler::GetInstance().IsEnabled())
 
 	// Game::SendClientProcUsage depends on "Sim" and "Draw" percentages, BenchMark on "Lua"
 	// note that address-comparison is intended here, timer names are (and must be) literals
 	, autoShowGraph(_autoShowGraph)
 	, specialTimer(_specialTimer)
+	, active(startTime.toNanoSecsi() != 0)
 {
-	auto iter = refCounters.find(nameHash);
+	if (!active)
+		return;
 
-	if (iter == refCounters.end())
-		iter = refCounters.insert(std::pair<unsigned, int>(nameHash, 0)).first;
-
-	++(iter->second);
+	refCountPtr = GetRefCounterSlot(nameHash);
+	if likely(refCountPtr != nullptr) {
+		++(*refCountPtr);
+	} else {
+		auto iter = sRefCounterOverflow.find(nameHash);
+		if (iter == sRefCounterOverflow.end())
+			iter = sRefCounterOverflow.emplace(nameHash, 0).first;
+		++(iter->second);
+	}
 }
 
 ScopedTimer::~ScopedTimer()
 {
-	// no avoiding a second lookup since iterators can be invalidated with unordered_map
-	auto iter = refCounters.find(nameHash);
+	if (!active)
+		return;
 
-	assert(iter != refCounters.end());
+	if likely(refCountPtr != nullptr) {
+		assert(*refCountPtr > 0);
+		if (--(*refCountPtr) == 0) {
+			CTimeProfiler::GetInstance().AddTime(nameHash, startTime, GetDuration(), autoShowGraph, specialTimer, false);
+		}
+		return;
+	}
+
+	auto iter = sRefCounterOverflow.find(nameHash);
+	assert(iter != sRefCounterOverflow.end());
 	assert(iter->second > 0);
-
 	if (--(iter->second) == 0) {
 		CTimeProfiler::GetInstance().AddTime(nameHash, startTime, GetDuration(), autoShowGraph, specialTimer, false);
 	}
@@ -100,14 +145,16 @@ spring_time ScopedOnceTimer::GetDuration() const
 
 
 ScopedMtTimer::ScopedMtTimer(unsigned _nameHash, bool _autoShowGraph)
-	: BasicTimer(_nameHash)
+	: BasicTimer(_nameHash, CTimeProfiler::GetInstance().IsEnabled())
 	, autoShowGraph(_autoShowGraph)
+	, active(startTime.toNanoSecsi() != 0)
 {
 }
 
 ScopedMtTimer::~ScopedMtTimer()
 {
-	CTimeProfiler::GetInstance().AddTime(nameHash, startTime, GetDuration(), autoShowGraph, false, true);
+	if (active)
+		CTimeProfiler::GetInstance().AddTime(nameHash, startTime, GetDuration(), autoShowGraph, false, true);
 }
 
 
@@ -369,24 +416,24 @@ void CTimeProfiler::AddTime(
 	const bool specialTimer,
 	const bool threadTimer
 ) {
-	const spring_time t0 = spring_now();
-
-	if (!enabled) {
+	if (!enabled.load(std::memory_order_relaxed)) {
 		if (!specialTimer)
 			return;
 
 		assert(!threadTimer);
-		AddTimeRaw(nameHash, startTime, deltaTime, showGraph, threadTimer);
-		AddTimeRaw(hashString("Misc::Profiler::AddTime"), t0, spring_now() - t0, false, false);
+		AddTimeRaw(nameHash, startTime, deltaTime, showGraph, false);
 		return;
 	}
+
+	static const unsigned addTimeHash = hashString("Misc::Profiler::AddTime");
+	const spring_time t0 = spring_now();
 
 	// acquire lock at the start; one inserting thread could
 	// cause a profile rehash and invalidate <pi> for another
 	std::lock_guard<ProfileMutexType> lock(profileMutex);
 
 	AddTimeRaw(nameHash, startTime, deltaTime, showGraph, threadTimer);
-	AddTimeRaw(hashString("Misc::Profiler::AddTime"), t0, spring_now() - t0, false, false);
+	AddTimeRaw(addTimeHash, t0, spring_now() - t0, false, false);
 }
 
 void CTimeProfiler::AddTimeRaw(

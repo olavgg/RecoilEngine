@@ -45,15 +45,6 @@ unsigned int QTPFS::QTNode::MAX_DEPTH;
 // 	#endif
 // }
 
-float QTPFS::SearchNode::GetPathCost(unsigned int type) const {
-	RECOIL_DETAILED_TRACY_ZONE;
-	assert(&gCost == &fCost + 1);
-	assert(&hCost == &gCost + 1);
-	assert(type <= NODE_PATH_COST_H);
-
-	return *(&fCost + type);
-}
-
 // float QTPFS::INode::GetPathCost(unsigned int type) const {
 // 	#ifndef QTPFS_ENABLE_MICRO_OPTIMIZATION_HACKS
 // 	switch (type) {
@@ -84,18 +75,6 @@ float QTPFS::INode::GetDistance(const INode* n, unsigned int type) const {
 	}
 
 	return -1.0f;
-}
-
-unsigned int QTPFS::INode::GetNeighborRelation(const INode* ngb) const {
-	RECOIL_DETAILED_TRACY_ZONE;
-	unsigned int rel = 0;
-
-	rel |= ((xmin() == ngb->xmax()) * REL_NGB_EDGE_L);
-	rel |= ((xmax() == ngb->xmin()) * REL_NGB_EDGE_R);
-	rel |= ((zmin() == ngb->zmax()) * REL_NGB_EDGE_T);
-	rel |= ((zmax() == ngb->zmin()) * REL_NGB_EDGE_B);
-
-	return rel;
 }
 
 unsigned int QTPFS::INode::GetRectangleRelation(const SRectangle& r) const {

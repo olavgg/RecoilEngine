@@ -6,6 +6,7 @@
 #include "Rendering/Env/Particles/ProjectileDrawer.h"
 #include "Rendering/GL/RenderBuffers.h"
 #include "Rendering/Textures/TextureAtlas.h"
+#include "Sim/Projectiles/ProjectileHandler.h"
 #include "Sim/Units/Unit.h"
 
 #include "System/Misc/TracyDefs.h"
@@ -61,6 +62,7 @@ void CRepulseGfx::DependentDied(CObject* o)
 
 	repulsed = nullptr;
 	deleteMe = true;
+	projectileHandler.NotifyUnsyncedDelete();
 }
 
 void CRepulseGfx::Draw()

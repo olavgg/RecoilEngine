@@ -99,7 +99,6 @@ CProjectile::CProjectile(
 	, myrange(/*params.weaponDef->range*/0.0f)
 	, mygravity((mapInfo != nullptr)? mapInfo->map.gravity: 0.0f)
 {
-	preFrameTra = Transform{ CQuaternion::MakeFrom(Impl::GetNormalizedOrDefaultDir(dir)), pos };
 	SetRadiusAndHeight(1.7f, 0.0f);
 	Init(owner, ZeroVector);
 }
@@ -142,7 +141,11 @@ void CProjectile::Init(const CUnit* owner, const float3& offset)
 		quadField.AddProjectile(this);
 
 
-	preFrameTra = Transform{ CQuaternion::MakeFrom(Impl::GetNormalizedOrDefaultDir(dir)), pos };
+	if unlikely(weapon || piece || model != nullptr) {
+		preFrameTra = Transform{ CQuaternion::MakeFrom(Impl::GetNormalizedOrDefaultDir(dir)), pos };
+	} else {
+		preFrameTra = Transform{ CQuaternion(), pos };
+	}
 }
 
 
@@ -166,7 +169,11 @@ void CProjectile::Delete()
 
 void CProjectile::PreUpdate()
 {
-	preFrameTra = Transform{ CQuaternion::MakeFrom(Impl::GetNormalizedOrDefaultDir(dir)), pos };
+	if unlikely(model != nullptr) {
+		preFrameTra = Transform{ CQuaternion::MakeFrom(Impl::GetNormalizedOrDefaultDir(dir)), pos };
+	} else {
+		preFrameTra.t = pos;
+	}
 }
 
 

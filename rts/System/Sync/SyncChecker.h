@@ -4,6 +4,7 @@
 #define SYNCCHECKER_H
 
 #include "System/SpringHash.h"
+#include "System/HashSpec.h"
 
 #include <cassert>
 #include <array>
@@ -35,8 +36,91 @@ class CSyncChecker {
 		static void SetPrevChecksum(unsigned v) { g_prevChecksum = v; }
 		static void NewFrame();
 		static void debugSyncCheckThreading();
+#ifdef SYNCCHECK
+		static inline void Sync(uint32_t val) {
+			if (tlMtChecksumPtr != nullptr) [[unlikely]] {
+				*tlMtChecksumPtr = spring::hash_combine(val, *tlMtChecksumPtr);
+				return;
+			}
+#ifdef DEBUG_SYNC_MT_CHECK
+			debugSyncCheckThreading();
+#endif
+			g_checksum = spring::hash_combine(val, g_checksum);
+#ifdef SYNC_HISTORY
+			LogHistory();
+#endif
+		}
+
+		static inline void Sync4(const void* p) {
+			if (tlMtChecksumPtr != nullptr) [[unlikely]] {
+				*tlMtChecksumPtr = static_cast<unsigned>(XXH3_64bits_withSeed(p, 4, static_cast<XXH64_hash_t>(*tlMtChecksumPtr)));
+				return;
+			}
+#ifdef DEBUG_SYNC_MT_CHECK
+			debugSyncCheckThreading();
+#endif
+			g_checksum = static_cast<unsigned>(XXH3_64bits_withSeed(p, 4, static_cast<XXH64_hash_t>(g_checksum)));
+#ifdef SYNC_HISTORY
+			LogHistory();
+#endif
+		}
+
+		static inline void Sync(const void* p, unsigned size) {
+			if (tlMtChecksumPtr != nullptr) [[unlikely]] {
+				*tlMtChecksumPtr = spring::LiteHash(p, size, *tlMtChecksumPtr);
+				return;
+			}
+#ifdef DEBUG_SYNC_MT_CHECK
+			debugSyncCheckThreading();
+#endif
+			g_checksum = spring::LiteHash(p, size, g_checksum);
+#ifdef SYNC_HISTORY
+			LogHistory();
+#endif
+		}
+#else
 		static void Sync(uint32_t val);
+		static void Sync4(const void* p);
 		static void Sync(const void* p, unsigned size);
+#endif
+
+#ifdef SYNCCHECK
+		static void BeginMtSync(size_t itemCount);
+		static void EndMtSync();
+		static unsigned* SwapMtChecksumPtr(unsigned* ptr);
+		static void StoreMtItemChecksum(size_t itemIndex, unsigned checksum);
+
+		struct ScopedMtSync {
+			explicit ScopedMtSync(size_t itemCount) { CSyncChecker::BeginMtSync(itemCount); }
+			~ScopedMtSync() { CSyncChecker::EndMtSync(); }
+			ScopedMtSync(const ScopedMtSync&) = delete;
+			ScopedMtSync& operator=(const ScopedMtSync&) = delete;
+		};
+
+		struct ScopedMtItem {
+			size_t itemIndex;
+			unsigned localChecksum = 0xfade1eaf;
+			unsigned* prevPtr;
+
+			explicit ScopedMtItem(size_t idx)
+				: itemIndex(idx)
+				, prevPtr(CSyncChecker::SwapMtChecksumPtr(&localChecksum))
+			{}
+			~ScopedMtItem() {
+				CSyncChecker::SwapMtChecksumPtr(prevPtr);
+				CSyncChecker::StoreMtItemChecksum(itemIndex, localChecksum);
+			}
+			ScopedMtItem(const ScopedMtItem&) = delete;
+			ScopedMtItem& operator=(const ScopedMtItem&) = delete;
+		};
+#else
+		struct ScopedMtSync {
+			explicit ScopedMtSync(size_t) {}
+		};
+		struct ScopedMtItem {
+			explicit ScopedMtItem(size_t) {}
+		};
+#endif
 		#ifdef SYNC_HISTORY
 		static std::tuple<unsigned, unsigned, unsigned*> GetFrameHistory(unsigned rewindFrames);
 		static std::pair<unsigned, unsigned*> GetHistory() { return std::make_pair(nextHistoryIndex, logs.data()); };
@@ -45,28 +129,19 @@ class CSyncChecker {
 
 	private:
 
-		/**
-		 * The sync checksum
-		 */
 		static unsigned g_checksum;
-
-		/**
-		 * Final checksum of the previous simulation frame.
-		 */
 		static unsigned g_prevChecksum;
-
-		/**
-		 * @brief in synced code
-		 *
-		 * Whether one thread (doesn't have to current thread!!!) is currently processing a SimFrame.
-		 */
 		static int inSyncedCode;
+#ifdef SYNCCHECK
+		static thread_local unsigned* tlMtChecksumPtr;
+#endif
 
 #ifdef SYNC_HISTORY
-		/**
-		 * Sync hash logs
-		 */
-		static void LogHistory();
+		static inline void LogHistory() {
+			logs[nextHistoryIndex++] = g_checksum;
+			if (nextHistoryIndex == MAX_SYNC_HISTORY) [[unlikely]]
+				nextHistoryIndex = 0;
+		}
 
 		static unsigned nextHistoryIndex;
 		static unsigned nextFrameIndex;

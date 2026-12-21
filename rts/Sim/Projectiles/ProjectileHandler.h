@@ -67,6 +67,7 @@ public:
 	int GetCurrentParticles() const;
 
 	void AddProjectile(CProjectile* p);
+	void NotifyUnsyncedDelete();
 	void AddGroundFlash(CGroundFlash* flash) { groundFlashes.push_back(flash); }
 	void AddFlyingPiece(
 		int modelType,

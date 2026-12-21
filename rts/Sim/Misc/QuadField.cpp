@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "QuadField.h"
+#include "SimSimd.h"
 #include "Map/ReadMap.h"
 #include "Sim/Misc/CollisionVolume.h"
 #include "Sim/Misc/GlobalSynced.h"
@@ -21,6 +22,65 @@
 #endif
 
 #include "System/Misc/TracyDefs.h"
+
+static bool sTrackColMutations = false;
+static bool sHasDirtyColQuads = false;
+static bool sMutatedColOverflow = false;
+static uint32_t sColMutationEpoch = 0;
+static std::vector<uint32_t> sDirtyColQuadEpoch;
+static constexpr size_t MAX_TRACKED_MUTATED_COL_OBJS = 64;
+static std::vector<const CUnit*> sMutatedColUnits;
+static std::vector<const CFeature*> sMutatedColFeatures;
+static std::vector<const CPlasmaRepulser*> sMutatedColRepulsers;
+
+template<typename T>
+static inline void RecordMutatedColObj(std::vector<const T*>& vec, const T* obj)
+{
+	if likely(!sTrackColMutations || sMutatedColOverflow || obj == nullptr)
+		return;
+	if (std::find(vec.begin(), vec.end(), obj) != vec.end())
+		return;
+	if (vec.size() >= MAX_TRACKED_MUTATED_COL_OBJS) {
+		sMutatedColOverflow = true;
+		return;
+	}
+	vec.push_back(obj);
+}
+
+template<typename T>
+static inline void EraseMutatedColObj(std::vector<const T*>& vec, const T* obj)
+{
+	if likely(!sTrackColMutations || vec.empty())
+		return;
+	auto it = std::find(vec.begin(), vec.end(), obj);
+	if (it != vec.end()) {
+		*it = vec.back();
+		vec.pop_back();
+	}
+}
+
+static inline void MarkColMutationQuad(int qi)
+{
+	if likely(!sTrackColMutations)
+		return;
+
+	sHasDirtyColQuads = true;
+	sDirtyColQuadEpoch[qi] = sColMutationEpoch;
+}
+
+static inline void MarkColMutationQuads(const std::vector<int>& quads)
+{
+	if likely(!sTrackColMutations)
+		return;
+
+	if (quads.empty())
+		return;
+
+	sHasDirtyColQuads = true;
+	for (const int qi: quads) {
+		sDirtyColQuadEpoch[qi] = sColMutationEpoch;
+	}
+}
 
 CR_BIND(CQuadField, )
 CR_REG_METADATA(CQuadField, (
@@ -422,6 +482,8 @@ bool CQuadField::InsertUnitIf(CUnit* unit, const float3& wpos)
 
 	spring::VectorInsertUnique(baseQuads[wposQuadIdx].units, unit, false);
 	AddTeamUnit(wposQuadIdx, unit);
+	MarkColMutationQuad(wposQuadIdx);
+	RecordMutatedColObj(sMutatedColUnits, unit);
 	return true;
 }
 
@@ -528,6 +590,9 @@ void CQuadField::MovedUnit(CUnit* unit)
 	QuadFieldQuery qfQuery;
 	GetQuads(qfQuery, unit->pos, unit->radius);
 
+	MarkColMutationQuads(*qfQuery.quads);
+	RecordMutatedColObj(sMutatedColUnits, unit);
+
 	// compare if the quads have changed, if not stop here
 	if (qfQuery.quads->size() == unit->quads.size()) {
 		if (std::equal(qfQuery.quads->begin(), qfQuery.quads->end(), unit->quads.begin()))
@@ -551,6 +616,7 @@ void CQuadField::MovedUnit(CUnit* unit)
 void CQuadField::RemoveUnit(CUnit* unit)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+	EraseMutatedColObj(sMutatedColUnits, unit);
 	for (const int qi: unit->quads) {
 		spring::VectorErase(baseQuads[qi].units, unit);
 		EraseTeamUnit(qi, unit);
@@ -576,6 +642,9 @@ void CQuadField::MovedRepulser(CPlasmaRepulser* repulser)
 	QuadFieldQuery qfQuery;
 	GetQuads(qfQuery, repulser->weaponMuzzlePos, repulser->GetRadius());
 
+	MarkColMutationQuads(*qfQuery.quads);
+	RecordMutatedColObj(sMutatedColRepulsers, repulser);
+
 	const auto& repulserQuads = repulser->GetQuads();
 
 	// compare if the quads have changed, if not stop here
@@ -598,6 +667,7 @@ void CQuadField::MovedRepulser(CPlasmaRepulser* repulser)
 void CQuadField::RemoveRepulser(CPlasmaRepulser* repulser)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+	EraseMutatedColObj(sMutatedColRepulsers, repulser);
 	for (const int qi: repulser->GetQuads()) {
 		spring::VectorErase(baseQuads[qi].repulsers, repulser);
 	}
@@ -614,11 +684,78 @@ void CQuadField::RemoveRepulser(CPlasmaRepulser* repulser)
 }
 
 
+void CQuadField::MovedFeature(CFeature* feature, const float3& oldPos)
+{
+	RECOIL_DETAILED_TRACY_ZONE;
+	const float radius = feature->radius;
+
+	// Preserve exact swap-erase + push_back ordering of RemoveFeature + AddFeature.
+	const auto reinsertInQuad = [this, feature](int qi) {
+		auto& fv = baseQuads[qi].features;
+		if likely(!fv.empty() && fv.back() == feature)
+			return;
+		auto it = std::find(fv.begin(), fv.end(), feature);
+		if likely(it != fv.end()) {
+			std::swap(*it, fv.back());
+		} else {
+			fv.push_back(feature);
+		}
+	};
+
+	if likely(radius >= 0.0f) {
+		const float3 pos0 = oldPos.cClampInBounds();
+		const float3 pos1 = feature->pos.cClampInBounds();
+		const int2 min0 = WorldPosToQuadField(pos0 - radius);
+		const int2 max0 = WorldPosToQuadField(pos0 + radius);
+
+		if (min0 == max0) {
+			const int2 min1 = WorldPosToQuadField(pos1 - radius);
+			const int2 max1 = WorldPosToQuadField(pos1 + radius);
+
+			if (min1 == min0 && max1 == max0) {
+				const int qi = min0.y * numQuadsX + min0.x;
+				reinsertInQuad(qi);
+				MarkColMutationQuad(qi);
+				RecordMutatedColObj(sMutatedColFeatures, feature);
+				return;
+			}
+		}
+	}
+
+	QuadFieldQuery qfOld;
+	QuadFieldQuery qfNew;
+	GetQuads(qfOld, oldPos, radius);
+	GetQuads(qfNew, feature->pos, radius);
+
+	if (*qfOld.quads == *qfNew.quads) {
+		for (const int qi: *qfNew.quads) {
+			reinsertInQuad(qi);
+		}
+		MarkColMutationQuads(*qfNew.quads);
+		RecordMutatedColObj(sMutatedColFeatures, feature);
+		return;
+	}
+
+	for (const int qi: *qfOld.quads) {
+		spring::VectorErase(baseQuads[qi].features, feature);
+	}
+
+	MarkColMutationQuads(*qfNew.quads);
+	RecordMutatedColObj(sMutatedColFeatures, feature);
+
+	for (const int qi: *qfNew.quads) {
+		spring::VectorInsertUnique(baseQuads[qi].features, feature, false);
+	}
+}
+
 void CQuadField::AddFeature(CFeature* feature)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
 	QuadFieldQuery qfQuery;
 	GetQuads(qfQuery, feature->pos, feature->radius);
+
+	MarkColMutationQuads(*qfQuery.quads);
+	RecordMutatedColObj(sMutatedColFeatures, feature);
 
 	for (const int qi: *qfQuery.quads) {
 		spring::VectorInsertUnique(baseQuads[qi].features, feature, false);
@@ -628,6 +765,7 @@ void CQuadField::AddFeature(CFeature* feature)
 void CQuadField::RemoveFeature(CFeature* feature)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+	EraseMutatedColObj(sMutatedColFeatures, feature);
 	QuadFieldQuery qfQuery;
 	GetQuads(qfQuery, feature->pos, feature->radius);
 
@@ -733,25 +871,50 @@ void CQuadField::GetUnitsExact(QuadFieldQuery& qfq, const float3& pos, float rad
 	const int tempNum = gs->GetMtTempNum(curThread);
 	qfq.units = tempUnits[curThread].ReserveVector();
 
+	CUnit* batchPtr[8];
+	alignas(32) float batchPx[8], batchPy[8], batchPz[8], batchRad[8];
+	int batchN = 0;
+
+	const auto flushUnitBatch = [&]() {
+		if (batchN == 8) {
+			uint32_t mask = SimSimd::FilterRadiusBatch8(batchPx, batchPy, batchPz, batchRad, pos.x, pos.y, pos.z, radius, spherical);
+			while (mask != 0u) {
+				const int k = __builtin_ctz(mask);
+				mask &= (mask - 1u);
+				qfq.units->push_back(batchPtr[k]);
+			}
+		} else {
+			for (int k = 0; k < batchN; ++k) {
+				const float totRad = radius + batchRad[k];
+				const float dx = pos.x - batchPx[k];
+				const float dz = pos.z - batchPz[k];
+				const float distSq = spherical
+					? ((dx * dx + (pos.y - batchPy[k]) * (pos.y - batchPy[k])) + dz * dz)
+					: (dx * dx + dz * dz);
+				if (distSq < totRad * totRad)
+					qfq.units->push_back(batchPtr[k]);
+			}
+		}
+		batchN = 0;
+	};
+
 	for (const int qi: *qfQuery.quads) {
 		for (CUnit* u: baseQuads[qi].units) {
 			if (u->mtTempNum[curThread] == tempNum)
 				continue;
 
 			u->mtTempNum[curThread] = tempNum;
-
-			const float totRad       = radius + u->radius;
-			const float totRadSq     = totRad * totRad;
-			const float posUnitDstSq = spherical?
-				pos.SqDistance(u->pos):
-				pos.SqDistance2D(u->pos);
-
-			if (posUnitDstSq >= totRadSq)
-				continue;
-
-			qfq.units->push_back(u);
+			batchPtr[batchN] = u;
+			batchPx[batchN]  = u->pos.x;
+			batchPy[batchN]  = u->pos.y;
+			batchPz[batchN]  = u->pos.z;
+			batchRad[batchN] = u->radius;
+			if (++batchN == 8)
+				flushUnitBatch();
 		}
 	}
+	if (batchN > 0)
+		flushUnitBatch();
 
 	return;
 }
@@ -798,25 +961,50 @@ void CQuadField::GetFeaturesExact(QuadFieldQuery& qfq, const float3& pos, float 
 	const int tempNum = gs->GetMtTempNum(curThread);
 	qfq.features = tempFeatures[curThread].ReserveVector();
 
+	CFeature* batchPtr[8];
+	alignas(32) float batchPx[8], batchPy[8], batchPz[8], batchRad[8];
+	int batchN = 0;
+
+	const auto flushFeatBatch = [&]() {
+		if (batchN == 8) {
+			uint32_t mask = SimSimd::FilterRadiusBatch8(batchPx, batchPy, batchPz, batchRad, pos.x, pos.y, pos.z, radius, spherical);
+			while (mask != 0u) {
+				const int k = __builtin_ctz(mask);
+				mask &= (mask - 1u);
+				qfq.features->push_back(batchPtr[k]);
+			}
+		} else {
+			for (int k = 0; k < batchN; ++k) {
+				const float totRad = radius + batchRad[k];
+				const float dx = pos.x - batchPx[k];
+				const float dz = pos.z - batchPz[k];
+				const float distSq = spherical
+					? ((dx * dx + (pos.y - batchPy[k]) * (pos.y - batchPy[k])) + dz * dz)
+					: (dx * dx + dz * dz);
+				if (distSq < totRad * totRad)
+					qfq.features->push_back(batchPtr[k]);
+			}
+		}
+		batchN = 0;
+	};
+
 	for (const int qi: *qfQuery.quads) {
 		for (CFeature* f: baseQuads[qi].features) {
 			if (f->mtTempNum[curThread] == tempNum)
 				continue;
 
 			f->mtTempNum[curThread] = tempNum;
-
-			const float totRad       = radius + f->radius;
-			const float totRadSq     = totRad * totRad;
-			const float posDstSq = spherical?
-				pos.SqDistance(f->pos):
-				pos.SqDistance2D(f->pos);
-
-			if (posDstSq >= totRadSq)
-				continue;
-
-			qfq.features->push_back(f);
+			batchPtr[batchN] = f;
+			batchPx[batchN]  = f->pos.x;
+			batchPy[batchN]  = f->pos.y;
+			batchPz[batchN]  = f->pos.z;
+			batchRad[batchN] = f->radius;
+			if (++batchN == 8)
+				flushFeatBatch();
 		}
 	}
+	if (batchN > 0)
+		flushFeatBatch();
 
 	return;
 }
@@ -1020,15 +1208,77 @@ void CQuadField::GetUnitsAndFeaturesColVol(
 	std::vector<CPlasmaRepulser*>* repulsers
 ) {
 	RECOIL_DETAILED_TRACY_ZONE;
-	const int tempNum = gs->GetTempNum();
-
 	QuadFieldQuery qfQuery;
 	GetQuads(qfQuery, pos, radius);
-	// start counting from the previous object-cache sizes
+
+	auto filterColVolBatch = [&](auto& dstVec, auto** ptrs, const float px[8], const float py[8], const float pz[8], const float rads[8], int count) {
+		if (count == 8) {
+			uint32_t mask = SimSimd::FilterRadiusBatch8(px, py, pz, rads, pos.x, pos.y, pos.z, radius, true);
+			while (mask != 0u) {
+				const int k = __builtin_ctz(mask);
+				mask &= (mask - 1u);
+				dstVec.push_back(ptrs[k]);
+			}
+		} else {
+			for (int k = 0; k < count; ++k) {
+				const float dx = pos.x - px[k];
+				const float dy = pos.y - py[k];
+				const float dz = pos.z - pz[k];
+				const float totRad = radius + rads[k];
+				if (((dx * dx + dy * dy) + dz * dz) < (totRad * totRad))
+					dstVec.push_back(ptrs[k]);
+			}
+		}
+	};
+
+	CUnit* uPtr[8];
+	CFeature* fPtr[8];
+	alignas(32) float bPx[8], bPy[8], bPz[8], bRad[8];
+
+	if (qfQuery.quads->size() == 1) {
+		const Quad& quad = baseQuads[(*qfQuery.quads)[0]];
+
+		int bn = 0;
+		for (CUnit* u: quad.units) {
+			const auto* colvol = &u->collisionVolume;
+			const float3 wp = colvol->GetWorldSpacePos(u);
+			uPtr[bn] = u; bPx[bn] = wp.x; bPy[bn] = wp.y; bPz[bn] = wp.z;
+			bRad[bn] = colvol->GetBoundingRadius();
+			if (++bn == 8) { filterColVolBatch(units, uPtr, bPx, bPy, bPz, bRad, 8); bn = 0; }
+		}
+		if (bn > 0) filterColVolBatch(units, uPtr, bPx, bPy, bPz, bRad, bn);
+
+		bn = 0;
+		for (CFeature* f: quad.features) {
+			const auto* colvol = &f->collisionVolume;
+			const float3 wp = colvol->GetWorldSpacePos(f);
+			fPtr[bn] = f; bPx[bn] = wp.x; bPy[bn] = wp.y; bPz[bn] = wp.z;
+			bRad[bn] = colvol->GetBoundingRadius();
+			if (++bn == 8) { filterColVolBatch(features, fPtr, bPx, bPy, bPz, bRad, 8); bn = 0; }
+		}
+		if (bn > 0) filterColVolBatch(features, fPtr, bPx, bPy, bPz, bRad, bn);
+
+		if (repulsers != nullptr) {
+			for (CPlasmaRepulser* r: quad.repulsers) {
+				const auto* colvol = &r->collisionVolume;
+				const float totRad = radius + colvol->GetBoundingRadius();
+
+				if (pos.SqDistance(r->weaponMuzzlePos) >= (totRad * totRad))
+					continue;
+
+				repulsers->push_back(r);
+			}
+		}
+
+		return;
+	}
+
+	const int tempNum = gs->GetTempNum();
 
 	for (const int qi: *qfQuery.quads) {
 		const Quad& quad = baseQuads[qi];
 
+		int bn = 0;
 		for (CUnit* u: quad.units) {
 			// prevent double adding
 			if (u->tempNum == tempNum)
@@ -1037,14 +1287,14 @@ void CQuadField::GetUnitsAndFeaturesColVol(
 			u->tempNum = tempNum;
 
 			const auto* colvol = &u->collisionVolume;
-			const float totRad = radius + colvol->GetBoundingRadius();
-
-			if (pos.SqDistance(colvol->GetWorldSpacePos(u)) >= (totRad * totRad))
-				continue;
-
-			units.push_back(u);
+			const float3 wp = colvol->GetWorldSpacePos(u);
+			uPtr[bn] = u; bPx[bn] = wp.x; bPy[bn] = wp.y; bPz[bn] = wp.z;
+			bRad[bn] = colvol->GetBoundingRadius();
+			if (++bn == 8) { filterColVolBatch(units, uPtr, bPx, bPy, bPz, bRad, 8); bn = 0; }
 		}
+		if (bn > 0) filterColVolBatch(units, uPtr, bPx, bPy, bPz, bRad, bn);
 
+		bn = 0;
 		for (CFeature* f: quad.features) {
 			// prevent double adding
 			if (f->tempNum == tempNum)
@@ -1053,13 +1303,12 @@ void CQuadField::GetUnitsAndFeaturesColVol(
 			f->tempNum = tempNum;
 
 			const auto* colvol = &f->collisionVolume;
-			const float totRad = radius + colvol->GetBoundingRadius();
-
-			if (pos.SqDistance(colvol->GetWorldSpacePos(f)) >= (totRad * totRad))
-				continue;
-
-			features.push_back(f);
+			const float3 wp = colvol->GetWorldSpacePos(f);
+			fPtr[bn] = f; bPx[bn] = wp.x; bPy[bn] = wp.y; bPz[bn] = wp.z;
+			bRad[bn] = colvol->GetBoundingRadius();
+			if (++bn == 8) { filterColVolBatch(features, fPtr, bPx, bPy, bPz, bRad, 8); bn = 0; }
 		}
+		if (bn > 0) filterColVolBatch(features, fPtr, bPx, bPy, bPz, bRad, bn);
 		if (repulsers != nullptr) {
 			for (CPlasmaRepulser* r: quad.repulsers) {
 				// prevent double adding
@@ -1079,4 +1328,115 @@ void CQuadField::GetUnitsAndFeaturesColVol(
 		}
 	}
 }
+
+bool CQuadField::HasUnitsOrFeaturesInColVolMT(
+	int threadNum,
+	const float3& pos,
+	const float radius
+) {
+	RECOIL_DETAILED_TRACY_ZONE;
+	QuadFieldQuery qfQuery;
+	qfQuery.threadOwner = threadNum;
+	GetQuads(qfQuery, pos, radius);
+
+	for (const int qi: *qfQuery.quads) {
+		const Quad& quad = baseQuads[qi];
+
+		for (const CUnit* u: quad.units) {
+			const auto* colvol = &u->collisionVolume;
+			const float totRad = radius + colvol->GetBoundingRadius();
+
+			if (pos.SqDistance(colvol->GetWorldSpacePos(u)) < (totRad * totRad))
+				return true;
+		}
+
+		for (const CFeature* f: quad.features) {
+			const auto* colvol = &f->collisionVolume;
+			const float totRad = radius + colvol->GetBoundingRadius();
+
+			if (pos.SqDistance(colvol->GetWorldSpacePos(f)) < (totRad * totRad))
+				return true;
+		}
+	}
+
+	return false;
+}
 #endif // UNIT_TEST
+
+void CQuadField::BeginColMutationTracking()
+{
+	if unlikely(sDirtyColQuadEpoch.size() != baseQuads.size()) {
+		sDirtyColQuadEpoch.assign(baseQuads.size(), 0);
+		sColMutationEpoch = 0;
+	}
+
+	if unlikely(++sColMutationEpoch == 0) {
+		std::fill(sDirtyColQuadEpoch.begin(), sDirtyColQuadEpoch.end(), 0);
+		sColMutationEpoch = 1;
+	}
+
+	sTrackColMutations = true;
+	sHasDirtyColQuads = false;
+	sMutatedColOverflow = false;
+	sMutatedColUnits.clear();
+	sMutatedColFeatures.clear();
+	sMutatedColRepulsers.clear();
+}
+
+void CQuadField::EndColMutationTracking()
+{
+	sTrackColMutations = false;
+	sHasDirtyColQuads = false;
+	sMutatedColOverflow = false;
+	sMutatedColUnits.clear();
+	sMutatedColFeatures.clear();
+	sMutatedColRepulsers.clear();
+}
+
+bool CQuadField::HasDirtyColQuad(const float3& pos, float radius) const
+{
+	if (!sHasDirtyColQuads)
+		return false;
+
+	const float cx = std::clamp(pos.x, 0.0f, float(numQuadsX * quadSizeX));
+	const float cz = std::clamp(pos.z, 0.0f, float(numQuadsZ * quadSizeZ));
+	const int2 min = WorldPosToQuadField(float3(cx - radius, 0.0f, cz - radius));
+	const int2 max = WorldPosToQuadField(float3(cx + radius, 0.0f, cz + radius));
+
+	for (int z = min.y; z <= max.y; ++z) {
+		const int row = z * numQuadsX;
+		for (int x = min.x; x <= max.x; ++x) {
+			if (sDirtyColQuadEpoch[row + x] == sColMutationEpoch)
+				return true;
+		}
+	}
+
+	return false;
+}
+
+bool CQuadField::HasMutatedColObjNear(const float3& pos, float radius) const
+{
+	if (!HasDirtyColQuad(pos, radius))
+		return false;
+	if (sMutatedColOverflow)
+		return true;
+
+#ifndef UNIT_TEST
+	for (const CPlasmaRepulser* r : sMutatedColRepulsers) {
+		const float totRad = radius + r->collisionVolume.GetBoundingRadius();
+		if (pos.SqDistance(r->weaponMuzzlePos) < (totRad * totRad))
+			return true;
+	}
+	for (const CUnit* u : sMutatedColUnits) {
+		const float totRad = radius + u->collisionVolume.GetBoundingRadius();
+		if (pos.SqDistance(u->collisionVolume.GetWorldSpacePos(u)) < (totRad * totRad))
+			return true;
+	}
+	for (const CFeature* f : sMutatedColFeatures) {
+		const float totRad = radius + f->collisionVolume.GetBoundingRadius();
+		if (pos.SqDistance(f->collisionVolume.GetWorldSpacePos(f)) < (totRad * totRad))
+			return true;
+	}
+#endif
+	return false;
+}

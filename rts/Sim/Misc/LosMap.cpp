@@ -5,6 +5,7 @@
 
 #include "LosMap.h"
 #include "LosHandler.h"
+#include "SimSimd.h"
 #include "Map/ReadMap.h"
 #include "System/SpringMath.h"
 #include "System/float3.h"
@@ -419,8 +420,8 @@ void CLosMap::AddCircle(SLosInstance* instance, int amount)
 			const unsigned sx = std::clamp(instance->basePos.x - width,     0, size.x);
 			const unsigned ex = std::clamp(instance->basePos.x + width + 1, 0, size.x);
 
-			for (unsigned x_ = sx; x_ < ex; ++x_) {
-				losmap[(y_ * size.x) + x_] += amount;
+			if (ex > sx) {
+				SimSimd::AddU16Span(&losmap[(y_ * size.x) + sx], static_cast<size_t>(ex - sx), static_cast<int16_t>(amount));
 			}
 		}
 	});
@@ -440,8 +441,32 @@ void CLosMap::AddRaycast(SLosInstance* instance, int amount)
 	const bool updateUnsyncedHeightMap = sendReadmapEvents && visibleInstanceSquares;
 
 	if ((amount > 0) && updateUnsyncedHeightMap) {
+#if defined(RECOIL_SIM_SIMD_X86) && (defined(__GNUC__) || defined(__clang__))
+		const bool useAvx2 = SimSimd::HasAVX2();
+#endif
 		for (const SLosInstance::RLE rle: losSquares) {
-			for (int idx = rle.start, len = rle.length; len > 0; --len, ++idx) {
+			int idx = rle.start;
+			int len = rle.length;
+#if defined(RECOIL_SIM_SIMD_X86) && (defined(__GNUC__) || defined(__clang__))
+			if (useAvx2) {
+				while (len >= 16) {
+					uint32_t eqByteMask = SimSimd::AddU16Chunk16CheckNewAVX2(&losmap[idx], static_cast<uint16_t>(amount));
+					while (eqByteMask != 0u) {
+						const int lane = __builtin_ctz(eqByteMask) >> 1;
+						eqByteMask &= ~(3u << (lane * 2));
+						const int hitIdx = idx + lane;
+						const int2 lm = IdxToCoord(hitIdx, size.x);
+						const int2 p1 = (lm             ) * LOS2HEIGHT;
+						const int2 p2 = (lm + int2(1, 1)) * LOS2HEIGHT;
+						const int2 p3 = {std::min(p2.x, mapDims.mapxm1), std::min(p2.y, mapDims.mapym1)};
+						readMap->UpdateLOS(SRectangle(p1.x, p1.y, p3.x, p3.y));
+					}
+					idx += 16;
+					len -= 16;
+				}
+			}
+#endif
+			for (; len > 0; --len, ++idx) {
 				losmap[idx] += amount;
 
 				// skip if this los-square did not *enter* LOS
@@ -461,9 +486,7 @@ void CLosMap::AddRaycast(SLosInstance* instance, int amount)
 	}
 
 	for (const SLosInstance::RLE rle: losSquares) {
-		for (int idx = rle.start, len = rle.length; len > 0; --len, ++idx) {
-			losmap[idx] += amount;
-		}
+		SimSimd::AddU16Span(&losmap[rle.start], static_cast<size_t>(rle.length), static_cast<int16_t>(amount));
 	}
 }
 
@@ -564,10 +587,40 @@ void CLosMap::AddSquaresToInstance(SLosInstance* li, const std::vector<char>& lo
 
 	auto& losSquares = li->squares;
 
+	const int rowLen = 2 * radius + 1;
+#if defined(RECOIL_SIM_SIMD_X86) && (defined(__GNUC__) || defined(__clang__))
+	const bool useAvx2 = SimSimd::HasAVX2();
+#endif
+
 	for (int y = -radius; y <= radius; ++y) {
 		SLosInstance::RLE rle = {MAP_SQUARE(pos + int2(-radius, y)), 0};
-
-		for (int x = -radius; x <= radius; ++x) {
+		int x = 0;
+#if defined(RECOIL_SIM_SIMD_X86) && (defined(__GNUC__) || defined(__clang__))
+		if (useAvx2) {
+			while (x + 32 <= rowLen) {
+				const uint32_t mask = SimSimd::NonZeroMask32AVX2(ptr);
+				if (mask == 0xFFFFFFFFu) {
+					rle.length += 32;
+					ptr += 32;
+					x += 32;
+					continue;
+				}
+				if (mask == 0u) {
+					if (rle.length > 0) {
+						losSquares.push_back(rle);
+						rle.start += rle.length;
+						rle.length = 0;
+					}
+					rle.start += 32;
+					ptr += 32;
+					x += 32;
+					continue;
+				}
+				break;
+			}
+		}
+#endif
+		for (; x < rowLen; ++x) {
 			if (*(ptr++)) {
 				++rle.length;
 			} else {
@@ -638,21 +691,25 @@ void CLosMap::UnsafeLosAdd(SLosInstance* li) const
 
 		int idx = MAP_SQUARE(int2(sx, y_));
 
-		for (unsigned x_ = sx; x_ < ex; ++x_) {
-			const int2 off(x_ - pos.x, y);
-
-			if (off == int2(0, 0)) {
-				++idx;
-				++raycastAnglesPtr;
-				++losRaySquaresPtr;
-				continue;
+		const float* isqrtTbl = RADIUS_ISQRT_TABLES[threadNum].data();
+		const size_t rowCount = static_cast<size_t>(ex - sx);
+		const int startOffX = static_cast<int>(sx) - pos.x;
+		const int y2 = y * y;
+		if (y != 0) {
+			SimSimd::ComputeLosAnglesRow(&mipHeightMap[idx], isqrtTbl, raycastAnglesPtr, startOffX, rowCount, y2, losHeight, LOS_BONUS_HEIGHT);
+			std::memset(losRaySquaresPtr, 1, rowCount);
+		} else {
+			const size_t leftCount = static_cast<size_t>(pos.x - sx);
+			if (leftCount > 0) {
+				SimSimd::ComputeLosAnglesRow(&mipHeightMap[idx], isqrtTbl, raycastAnglesPtr, startOffX, leftCount, 0, losHeight, LOS_BONUS_HEIGHT);
+				std::memset(losRaySquaresPtr, 1, leftCount);
 			}
-
-			const float invR = isqrtTableLookup(off.x*off.x + off.y*off.y, threadNum);
-			const float dh = std::max(0.0f, mipHeightMap[idx++]) - losHeight;
-
-			*(raycastAnglesPtr++) = (dh + LOS_BONUS_HEIGHT) * invR;
-			*(losRaySquaresPtr++) = true;
+			const size_t rightStart = leftCount + 1u;
+			if (rightStart < rowCount) {
+				const size_t rightCount = rowCount - rightStart;
+				SimSimd::ComputeLosAnglesRow(&mipHeightMap[idx + rightStart], isqrtTbl, raycastAnglesPtr + rightStart, 1, rightCount, 0, losHeight, LOS_BONUS_HEIGHT);
+				std::memset(losRaySquaresPtr + rightStart, 1, rightCount);
+			}
 		}
 	});
 
@@ -727,21 +784,25 @@ void CLosMap::SafeLosAdd(SLosInstance* li) const
 
 			int idx = MAP_SQUARE(int2(sx, y_));
 
-			for (unsigned x_ = sx; x_ < ex; ++x_) {
-				const int2 off(x_ - pos.x, y);
-
-				if (off == int2(0, 0)) {
-					++idx;
-					++raycastAnglesPtr;
-					++losRaySquaresPtr;
-					continue;
+			const float* isqrtTbl = RADIUS_ISQRT_TABLES[threadNum].data();
+			const size_t rowCount = static_cast<size_t>(ex - sx);
+			const int startOffX = static_cast<int>(sx) - pos.x;
+			const int y2 = y * y;
+			if (y != 0 || pos.x < static_cast<int>(sx) || pos.x >= static_cast<int>(ex)) {
+				SimSimd::ComputeLosAnglesRow(&mipHeightMap[idx], isqrtTbl, raycastAnglesPtr, startOffX, rowCount, y2, losHeight, LOS_BONUS_HEIGHT);
+				std::memset(losRaySquaresPtr, 1, rowCount);
+			} else {
+				const size_t leftCount = static_cast<size_t>(pos.x - static_cast<int>(sx));
+				if (leftCount > 0) {
+					SimSimd::ComputeLosAnglesRow(&mipHeightMap[idx], isqrtTbl, raycastAnglesPtr, startOffX, leftCount, 0, losHeight, LOS_BONUS_HEIGHT);
+					std::memset(losRaySquaresPtr, 1, leftCount);
 				}
-
-				const float invR = isqrtTableLookup(off.x*off.x + off.y*off.y, threadNum);
-				const float dh = std::max(0.0f, mipHeightMap[idx++]) - losHeight;
-
-				*(raycastAnglesPtr++) = (dh + LOS_BONUS_HEIGHT) * invR;
-				*(losRaySquaresPtr++) = true;
+				const size_t rightStart = leftCount + 1u;
+				if (rightStart < rowCount) {
+					const size_t rightCount = rowCount - rightStart;
+					SimSimd::ComputeLosAnglesRow(&mipHeightMap[idx + rightStart], isqrtTbl, raycastAnglesPtr + rightStart, 1, rightCount, 0, losHeight, LOS_BONUS_HEIGHT);
+					std::memset(losRaySquaresPtr + rightStart, 1, rightCount);
+				}
 			}
 		}
 	});

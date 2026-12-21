@@ -920,7 +920,10 @@ void CUnit::ReleaseTransportees(CUnit* attacker, bool selfDestruct, bool reclaim
 		}
 	}
 
-	transportedUnits.clear();
+	if (!transportedUnits.empty()) {
+		transportedUnits.clear();
+		unitHandler.OnUnitTransportStateChanged(this, false);
+	}
 }
 
 void CUnit::TransporteeKilled(const CObject* o)
@@ -941,6 +944,8 @@ void CUnit::TransporteeKilled(const CObject* o)
 
 	*iter = transportedUnits.back();
 	transportedUnits.pop_back();
+	if (transportedUnits.empty())
+		unitHandler.OnUnitTransportStateChanged(this, false);
 }
 
 void CUnit::UpdateResources()
@@ -1304,7 +1309,7 @@ void CUnit::DoWaterDamage()
 	if (!IsInWater())
 		return;
 
-	DoDamage(DamageArray(mapInfo->water.damage), ZeroVector, NULL, -DAMAGE_EXTSOURCE_WATER, -1);
+	DoDamageScalar(mapInfo->water.damage, 0, ZeroVector, nullptr, -DAMAGE_EXTSOURCE_WATER, -1);
 }
 
 
@@ -1327,8 +1332,13 @@ static void AddUnitDamageStats(CUnit* unit, float damage, bool dealt)
 
 void CUnit::ApplyDamage(CUnit* attacker, const DamageArray& damages, float& baseDamage, float& experienceMod)
 {
+	ApplyDamage(attacker, damages.paralyzeDamageTime, baseDamage, experienceMod);
+}
+
+void CUnit::ApplyDamage(CUnit* attacker, int paralyzeDamageTime, float& baseDamage, float& experienceMod)
+{
 	RECOIL_DETAILED_TRACY_ZONE;
-	if (damages.paralyzeDamageTime == 0) {
+	if (paralyzeDamageTime == 0) {
 		// real damage
 		if (baseDamage > 0.0f) {
 			// do not log overkill damage, so nukes etc do not inflate values
@@ -1357,7 +1367,7 @@ void CUnit::ApplyDamage(CUnit* attacker, const DamageArray& damages, float& base
 		// maximum health to ensure stun-time is always equal to <paralyzeTime>
 		const float baseHealth = (modInfo.paralyzeOnMaxHealth? maxHealth: health);
 		const float paralysisDecayRate = baseHealth * globalUnitParams.empDeclineRate;
-		const float sumParalysisDamage = paralysisDecayRate * damages.paralyzeDamageTime;
+		const float sumParalysisDamage = paralysisDecayRate * paralyzeDamageTime;
 		const float maxParalysisDamage = std::max(baseHealth + sumParalysisDamage - paralyzeDamage, 0.0f);
 
 		if (baseDamage > 0.0f) {
@@ -1395,17 +1405,27 @@ void CUnit::DoDamage(
 	int weaponDefID,
 	int projectileID
 ) {
+	DoDamageScalar(damages.Get(armorType), damages.paralyzeDamageTime, impulse, attacker, weaponDefID, projectileID);
+}
+
+void CUnit::DoDamageScalar(
+	float baseDamage,
+	int paralyzeDamageTime,
+	const float3& impulse,
+	CUnit* attacker,
+	int weaponDefID,
+	int projectileID
+) {
 	if (isDead)
 		return;
 	if (IsCrashing() || IsInVoid())
 		return;
 
-	float baseDamage = damages.Get(armorType);
 	float experienceMod = globalUnitParams.expMultiplier;
 	float impulseMult = 1.0f;
 
 	const bool isCollision = (weaponDefID == -CSolidObject::DAMAGE_COLLISION_OBJECT || weaponDefID == -CSolidObject::DAMAGE_COLLISION_GROUND);
-	const bool isParalyzer = (damages.paralyzeDamageTime != 0);
+	const bool isParalyzer = (paralyzeDamageTime != 0);
 
 	if (!isCollision && baseDamage > 0.0f) {
 		if (attacker != nullptr) {
@@ -1424,7 +1444,7 @@ void CUnit::DoDamage(
 
 	script->WorldHitByWeapon(-(impulse * impulseMult).SafeNormalize2D(), weaponDefID, /*inout*/ baseDamage);
 	ApplyImpulse((impulse * impulseMult) / mass);
-	ApplyDamage(attacker, damages, baseDamage, experienceMod);
+	ApplyDamage(attacker, paralyzeDamageTime, baseDamage, experienceMod);
 
 	{
 		eventHandler.UnitDamaged(this, attacker, baseDamage, weaponDefID, projectileID, isParalyzer);
@@ -1754,8 +1774,12 @@ void CUnit::ChangeTeamReset()
 
 void CUnit::SetNeutral(bool b) {
 	RECOIL_DETAILED_TRACY_ZONE;
+	const bool prevNeutral = neutral;
+	neutral = b;
+	if (prevNeutral != b && id >= 0 && unitHandler.GetUnit(id) == this)
+		unitHandler.OnUnitNeutralChanged(prevNeutral, b);
 	// only intervene for units *becoming* neutral
-	if (!(neutral = b))
+	if (!b)
 		return;
 
 	std::array<int, 1 + MAX_UNITS> unitIDs;
@@ -2702,7 +2726,10 @@ bool CUnit::AttachUnit(CUnit* unit, int piece, bool force)
 	transportMassUsed += unit->mass;
 	SetMass(mass + unit->mass);
 
+	const bool wasEmpty = transportedUnits.empty();
 	transportedUnits.push_back(tu);
+	if (wasEmpty)
+		unitHandler.OnUnitTransportStateChanged(this, true);
 
 	unit->moveType->StopMoving(true, true);
 	unit->CalculateTerrainType();
@@ -2750,6 +2777,8 @@ bool CUnit::DetachUnitCore(CUnit* unit)
 
 		tu = transportedUnits.back();
 		transportedUnits.pop_back();
+		if (transportedUnits.empty())
+			unitHandler.OnUnitTransportStateChanged(this, false);
 
 		unit->UpdateVoidState(false);
 		unit->CalculateTerrainType();

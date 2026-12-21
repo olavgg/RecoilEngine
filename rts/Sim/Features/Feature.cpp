@@ -14,6 +14,7 @@
 #include "Rendering/Env/Particles/Classes/SmokeProjectile.h"
 #include "Sim/Misc/DamageArray.h"
 #include "Sim/Misc/GlobalSynced.h"
+#include "Sim/Misc/GroundBlockingObjectMap.h"
 #include "Sim/Misc/QuadField.h"
 #include "Sim/Misc/CollisionVolume.h"
 #include "Sim/Misc/LosHandler.h"
@@ -26,6 +27,7 @@
 #include "Sim/Units/UnitDefHandler.h"
 #include "Sim/Units/UnitHandler.h"
 #include "System/EventHandler.h"
+#include "System/Quaternion.h"
 #include "System/SpringMath.h"
 #include "System/creg/DefTypes.h"
 #include "System/Log/ILog.h"
@@ -40,6 +42,7 @@ CR_REG_METADATA(CFeature, (
 	CR_MEMBER(inUpdateQue),
 	CR_MEMBER(deleteMe),
 	CR_MEMBER(alphaFade),
+	CR_IGNORED(isSettled),
 
 	CR_MEMBER(drawAlpha),
 	CR_MEMBER(resurrectProgress),
@@ -104,6 +107,7 @@ CFeature::~CFeature()
 void CFeature::PostLoad()
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+	isSettled = false;
 	eventHandler.RenderFeaturePreCreated(this);
 	eventHandler.RenderFeatureCreated(this);
 }
@@ -158,6 +162,7 @@ bool CFeature::IsInLosForAllyTeam(int argAllyTeam) const
 void CFeature::Initialize(const FeatureLoadParams& params)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+	isSettled = false;
 	const CSolidObject* po = params.parentObj;
 
 	def = params.featureDef;
@@ -405,18 +410,28 @@ void CFeature::DoDamage(
 	int weaponDefID,
 	int projectileID
 ) {
+	// features have no armor-type, so use default damage
+	DoDamageScalar(damages.GetDefault(), damages.paralyzeDamageTime, impulse, attacker, weaponDefID, projectileID);
+}
+
+void CFeature::DoDamageScalar(
+	float baseDamage,
+	int paralyzeDamageTime,
+	const float3& impulse,
+	CUnit* attacker,
+	int weaponDefID,
+	int projectileID
+) {
 	RECOIL_DETAILED_TRACY_ZONE;
 	// do nothing if already marked for deletion this frame, i.e. isDead
 	if (deleteMe)
 		return;
 	// paralyzers do not damage features
-	if (damages.paralyzeDamageTime)
+	if (paralyzeDamageTime)
 		return;
 	if (IsInVoid())
 		return;
 
-	// features have no armor-type, so use default damage
-	float baseDamage = damages.GetDefault();
 	float impulseMult = float((def->drawType >= DRAWTYPE_TREE) || (udef != nullptr && !udef->IsImmobileUnit()));
 
 	if (eventHandler.FeaturePreDamaged(this, attacker, baseDamage, weaponDefID, projectileID, &baseDamage, &impulseMult))
@@ -473,6 +488,7 @@ void CFeature::SetVelocity(const float3& v)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
 
+	isSettled = false;
 	CWorldObject::SetVelocity(v * moveCtrl.velocityMask);
 	CWorldObject::SetSpeed(v * moveCtrl.velocityMask);
 
@@ -489,6 +505,8 @@ void CFeature::ForcedMove(const float3& newPos)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
 
+	isSettled = false;
+	featureHandler.MarkPrevTransformDirty(this);
 	// shouldn't rely on preFrameTra.t here, as ForcedMove can be called multiple times a synced frame
 	// and we better convey each movement separately
 	const float3 oldPos = pos;
@@ -513,6 +531,7 @@ void CFeature::ForcedMove(const float3& newPos)
 void CFeature::ForcedSpin(const float3& newDir)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+	isSettled = false;
 	// update local direction-vectors
 	CSolidObject::ForcedSpin(newDir);
 	UpdateTransform(pos, true);
@@ -521,6 +540,7 @@ void CFeature::ForcedSpin(const float3& newDir)
 void CFeature::ForcedSpin(const float3& newFrontDir, const float3& newRightDir)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+	isSettled = false;
 	// update local direction-vectors
 	CSolidObject::ForcedSpin(newFrontDir, newRightDir);
 	UpdateTransform(pos, true);
@@ -547,13 +567,25 @@ void CFeature::UpdateTransformAndPhysState()
 void CFeature::UpdateQuadFieldPosition(const float3& moveVec)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
-	quadField.RemoveFeature(this);
-	UnBlock();
+	const float3 oldPos = pos;
+	const bool sameMapPos = IsBlocking()
+		&& (GetBlockMap() == nullptr)
+		&& (GetMapPosStatic(pos + moveVec, xsize, zsize) == mapPos);
 
-	Move(moveVec, true);
+	if (!sameMapPos) {
+		UnBlock();
+		Move(moveVec, true);
+		Block();
+	} else {
+		Move(moveVec, true);
+		if (HasCollidableStateBit(CSTATE_BIT_SOLIDOBJECTS) && FootPrintOnGround()) {
+			groundBlockingObjectMap.ReblockSamePos(this);
+		} else {
+			UnBlock();
+		}
+	}
 
-	Block();
-	quadField.AddFeature(this);
+	quadField.MovedFeature(this, oldPos);
 }
 
 
@@ -561,7 +593,8 @@ bool CFeature::UpdateVelocity(
 	const float3& dragAccel,
 	const float3& gravAccel,
 	const float3& movMask,
-	const float3& velMask
+	const float3& velMask,
+	float& outGroundHeight
 ) {
 	RECOIL_DETAILED_TRACY_ZONE;
 	// apply drag and gravity to speed; leave more advanced physics (water
@@ -582,8 +615,11 @@ bool CFeature::UpdateVelocity(
 		CWorldObject::SetVelocity(((speed *   XZVector) + gravAccel * (1 - def->floating)) * velMask);
 	}
 
-	const float oldGroundHeight = CGround::GetHeightReal(pos        );
-	const float newGroundHeight = CGround::GetHeightReal(pos + speed);
+	const float oldGroundHeight = CGround::GetHeightReal(pos.x, pos.z);
+	const float newGroundHeight = (speed.x == 0.0f && speed.z == 0.0f)
+		? oldGroundHeight
+		: CGround::GetHeightReal(pos.x + speed.x, pos.z + speed.z);
+	outGroundHeight = oldGroundHeight;
 
 	// adjust vertical speed so we do not sink into the ground
 	if ((pos.y + speed.y) <= newGroundHeight) {
@@ -599,9 +635,33 @@ bool CFeature::UpdatePosition()
 {
 	RECOIL_DETAILED_TRACY_ZONE;
 
+	if likely(isSettled
+		&& !moveCtrl.enabled
+		&& gs->frameNum != creationFrame
+		&& speed.x == 0.0f && speed.y == 0.0f && speed.z == 0.0f && speed.w == 0.0f
+		&& mapInfo->map.gravity <= 0.0f
+		&& (!HasCollidableStateBit(CSolidObject::CSTATE_BIT_SOLIDOBJECTS) || (IsBlocking() && !BlockMapPosChanged()))
+		&& pos.y == CGround::GetHeightReal(pos.x, pos.z))
+	{
+	#if defined(SYNCDEBUG) || defined(SYNCCHECK)
+		// Match exact SyncedFloat3 write hashes of Move (x2) + UpdateDirVectors
+		midPos += ZeroVector;
+		aimPos += ZeroVector;
+		midPos += ZeroVector;
+		aimPos += ZeroVector;
+		frontdir = float3(frontdir);
+		rightdir = float3(rightdir);
+		updir = float3(updir);
+	#endif
+		return false;
+	}
+
+	isSettled = false;
+
 	// can't rely on preFrameTra.t here, as it's getting updated with every change of the position on creationFrame
 	const float3 oldPos = pos;
-	// const float4 oldSpd = speed;
+	float curGroundHeight = 0.0f;
+	bool hasCurGroundHeight = false;
 
 	if (moveCtrl.enabled) {
 		// raw movement; not masked or clamped
@@ -613,17 +673,22 @@ bool CFeature::UpdatePosition()
 		const float3 gravAccel = UpVector * mapInfo->map.gravity;
 
 		// horizontal movement
-		if (UpdateVelocity(dragAccel, gravAccel, moveCtrl.movementMask, moveCtrl.velocityMask))
+		float preMoveGroundHeight = 0.0f;
+		const bool horiz = UpdateVelocity(dragAccel, gravAccel, moveCtrl.movementMask, moveCtrl.velocityMask, preMoveGroundHeight);
+		if (horiz)
 			UpdateQuadFieldPosition((speed * XZVector) * moveCtrl.movementMask);
 
 		// vertical movement
 		Move((speed * UpVector) * moveCtrl.movementMask, true);
 		// adjusting vertical speed won't help if the ground moved and buried us
-		Move(UpVector * (std::max(CGround::GetHeightReal(pos.x, pos.z), pos.y) - pos.y), true);
+		curGroundHeight = horiz ? CGround::GetHeightReal(pos.x, pos.z) : preMoveGroundHeight;
+		hasCurGroundHeight = true;
+		Move(UpVector * (std::max(curGroundHeight, pos.y) - pos.y), true);
 
 		// clamp final position
 		if (!pos.IsInBounds()) {
 			Move(pos.cClampInBounds(), false);
+			hasCurGroundHeight = false;
 
 			// ensure that no more horizontal movement is done
 			CWorldObject::SetVelocity((speed * UpVector) * moveCtrl.velocityMask);
@@ -639,15 +704,30 @@ bool CFeature::UpdatePosition()
 		return true;
 	}
 
+	const bool alreadyStill = !IsMoving();
+
 	// position updates should not stop before speed drops to zero, but
 	// the epsilon-comparison can cause this to happen on level terrain
 	// nullify the vector to prevent visual extrapolation jitter
 	SetVelocityAndSpeed(mix({ZeroVector, 0.0f}, speed * moveCtrl.velocityMask, moveCtrl.enabled));
 
+	if (!moveCtrl.enabled
+		&& alreadyStill
+		&& hasCurGroundHeight
+		&& pos == oldPos
+		&& pos.y == curGroundHeight
+		&& IsOnGround()
+		&& (!IsInWater() || !def->floating)
+		&& (!def->upright || updir == UpVector)
+		&& mapInfo->map.gravity <= 0.0f)
+	{
+		isSettled = true;
+	}
+
 	return moveCtrl.enabled;
 }
 
-bool CFeature::Update()
+bool CFeature::Update(bool canEmitSmoke)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
 	bool continueUpdating = UpdatePosition();
@@ -657,7 +737,7 @@ bool CFeature::Update()
 	continueUpdating |= (def->geoThermal);
 
 	if (smokeTime != 0) {
-		if (!((gs->frameNum + id) & 3) && projectileHandler.GetParticleSaturation() < 0.7f) {
+		if (canEmitSmoke && !((gs->frameNum + id) & 3) && projectileHandler.GetParticleSaturation() < 0.7f) {
 			if (pos.y < 0.0f) {
 				projMemPool.alloc<CBubbleProjectile>(nullptr, midPos + guRNG.NextVector() * radius * 0.3f,
 					guRNG.NextVector() * 0.3f + UpVector, smokeTime / 6 + 20, 6, 0.4f, 0.5f);
@@ -678,6 +758,258 @@ bool CFeature::Update()
 
 	// return true so long as we need to stay in the FH update-queue
 	return continueUpdating;
+}
+
+uint8_t CFeature::TryUpdateSettledMT(bool canEmitSmoke, UnsettledPrecompute& outPre)
+{
+	if (deleteMe || def->geoThermal)
+		return FEAT_MT_NEEDS_SERIAL;
+
+	if (isSettled
+		&& !moveCtrl.enabled
+		&& gs->frameNum != creationFrame
+		&& speed.x == 0.0f && speed.y == 0.0f && speed.z == 0.0f && speed.w == 0.0f
+		&& mapInfo->map.gravity <= 0.0f
+		&& (!HasCollidableStateBit(CSolidObject::CSTATE_BIT_SOLIDOBJECTS) || (IsBlocking() && !BlockMapPosChanged()))
+		&& pos.y == CGround::GetHeightReal(pos.x, pos.z))
+	{
+		uint8_t flags = FEAT_MT_HANDLED;
+		const bool continueUpdating = (smokeTime != 0) || (fireTime != 0);
+
+		if (smokeTime != 0 && canEmitSmoke && !((gs->frameNum + id) & 3))
+			flags |= FEAT_MT_EMIT_SMOKE;
+		if (fireTime == 1)
+			flags |= FEAT_MT_DELETE_FIRE;
+
+		smokeTime = std::max(smokeTime - 1, 0);
+		fireTime = std::max(fireTime - 1, 0);
+
+		if (!continueUpdating) {
+			inUpdateQue = false;
+			flags |= FEAT_MT_REMOVE;
+		}
+
+		return flags;
+	}
+
+	if (moveCtrl.enabled || gs->frameNum == creationFrame)
+		return FEAT_MT_NEEDS_SERIAL;
+
+	// Precompute unsettled feature physics, direction vectors, matrix, and physical state in parallel.
+	const float3& movMask = moveCtrl.movementMask;
+	const float3& velMask = moveCtrl.velocityMask;
+
+	const float3 dragAccel = GetDragAccelerationVec(mapInfo->atmosphere.fluidDensity, mapInfo->water.fluidDensity, 1.0f, 0.1f);
+	const float3 gravAccel = UpVector * mapInfo->map.gravity;
+
+	float3 spd = (float3(speed) + dragAccel) * velMask;
+	if (!IsInWater()) {
+		spd = ((spd * OnesVector) + gravAccel) * velMask;
+	} else {
+		spd = ((spd * XZVector) + gravAccel * (1 - def->floating)) * velMask;
+	}
+
+	const float oldGroundHeight = CGround::GetHeightReal(pos.x, pos.z);
+	const float newGroundHeight = (spd.x == 0.0f && spd.z == 0.0f)
+		? oldGroundHeight
+		: CGround::GetHeightReal(pos.x + spd.x, pos.z + spd.z);
+
+	if ((pos.y + spd.y) <= newGroundHeight) {
+		spd.y  = std::min(newGroundHeight - pos.y, math::fabs(newGroundHeight - oldGroundHeight));
+		spd.y *= velMask.y;
+	}
+
+	const bool horiz = ((spd.x * movMask.x) != 0.0f || (spd.z * movMask.z) != 0.0f);
+
+	outPre.origPos = pos;
+	outPre.origSpeed = float3(speed);
+	outPre.origUpdir = float3(updir);
+	outPre.origMovMask = movMask;
+	outPre.origVelMask = velMask;
+	outPre.origHeading = heading;
+	outPre.speed = spd;
+	outPre.horiz = horiz;
+	outPre.horizMove = (spd * XZVector) * movMask;
+	outPre.vertMove = (spd * UpVector) * movMask;
+
+	float3 p = pos;
+	float3 mp = midPos;
+	if (horiz) {
+		p += outPre.horizMove;
+		mp += outPre.horizMove;
+	}
+	p += outPre.vertMove;
+	mp += outPre.vertMove;
+
+	const float curGroundHeight = horiz ? CGround::GetHeightReal(p.x, p.z) : oldGroundHeight;
+	outPre.curGroundHeight = curGroundHeight;
+	outPre.groundClampMove = UpVector * (std::max(curGroundHeight, p.y) - p.y);
+	p += outPre.groundClampMove;
+	mp += outPre.groundClampMove;
+
+	const bool clampedOOB = !p.IsInBounds();
+	outPre.clampedOOB = clampedOOB;
+	float3 finalSpd = spd;
+	if unlikely(clampedOOB) {
+		outPre.clampedPos = p.cClampInBounds();
+		const float3 dv = outPre.clampedPos - p;
+		p += dv;
+		mp += dv;
+		finalSpd = (spd * UpVector) * velMask;
+		outPre.postClampSpeed = finalSpd;
+	}
+
+	// UpdateDirVectors(!def->upright && IsOnGround(), true, 0.0f) at new pos p
+	const float3 curUpDir = float3{updir};
+	const float3 targetUp = (!def->upright && IsOnGround())
+		? CGround::GetSmoothNormal(p.x, p.z)
+		: curUpDir;
+	const float3 uDir = float3(targetUp).Normalize();
+
+	const float3 fDir = GetVectorFromHeading(heading);
+	const float3 rDir = float3{ -fDir.z, 0.0f, fDir.x };
+	CQuaternion quat(uDir.z, 0.0f, -uDir.x, 1.0f + uDir.y);
+	quat.ANormalize();
+
+	outPre.frontdir = quat * fDir;
+	outPre.rightdir = quat * rDir;
+	outPre.updir = uDir;
+	outPre.transMat = CMatrix44f(p, -outPre.rightdir, outPre.updir, outPre.frontdir);
+	outPre.speedLen = finalSpd.Length();
+
+	// UpdatePhysicalState(0.1f) at new pos p / mp
+	const float waterLevel = CGround::GetWaterLevel(p.x, p.z);
+	const float groundHeight = clampedOOB ? CGround::GetHeightReal(p.x, p.z) : curGroundHeight;
+	const float topSurfaceHeight = std::max(groundHeight, waterLevel);
+
+	unsigned int ps = physicalState;
+	if (outPre.speedLen != 0.0f)
+		ps |= PSTATE_BIT_MOVING;
+	else
+		ps &= (~PSTATE_BIT_MOVING);
+
+	ps &= (~PSTATE_BIT_ONGROUND);
+	ps &= (~PSTATE_BIT_INWATER);
+	ps &= (~PSTATE_BIT_UNDERWATER);
+	ps &= (~PSTATE_BIT_UNDERGROUND);
+	ps &= (~PSTATE_BIT_INAIR);
+
+	constexpr unsigned int MASK_NOAIR = PSTATE_BIT_ONGROUND | PSTATE_BIT_INWATER | PSTATE_BIT_UNDERWATER | PSTATE_BIT_UNDERGROUND;
+	ps |= (PSTATE_BIT_ONGROUND    * ((p.y - groundHeight) <= 0.1f));
+	ps |= (PSTATE_BIT_INWATER     * (p.y <= waterLevel));
+	ps |= (PSTATE_BIT_UNDERWATER  * ((mp.y + radius) < waterLevel));
+	ps |= (PSTATE_BIT_UNDERGROUND * ((mp.y + radius) < groundHeight));
+	ps |= (PSTATE_BIT_INAIR       * ((p.y - topSurfaceHeight) > 0.1f));
+	ps |= (PSTATE_BIT_INAIR       * ((ps & MASK_NOAIR) == 0));
+
+	outPre.physState = ps;
+	outPre.moved = !p.equals(pos, float3(float3::cmp_eps(), 0.0f, float3::cmp_eps()));
+
+	return FEAT_MT_UNSETTLED_PRE;
+}
+
+bool CFeature::CommitUnsettledPrecomputeST(const UnsettledPrecompute& pre, bool canEmitSmoke)
+{
+	isSettled = false;
+
+	const float3 oldPos = pos;
+
+	CWorldObject::SetVelocity(pre.speed);
+	if (pre.horiz)
+		UpdateQuadFieldPosition(pre.horizMove);
+
+	Move(pre.vertMove, true);
+	Move(pre.groundClampMove, true);
+
+	if unlikely(pre.clampedOOB) {
+		Move(pre.clampedPos, false);
+		CWorldObject::SetVelocity(pre.postClampSpeed);
+	}
+
+	frontdir = pre.frontdir;
+	rightdir = pre.rightdir;
+	updir = pre.updir;
+	transMatrix[true] = pre.transMat;
+
+	speed.w = pre.speedLen;
+	// Merge only the computed movement/contact bits so PSTATE_BIT_BLOCKING (updated by UpdateQuadFieldPosition) is preserved.
+	constexpr unsigned int PRECOMPUTED_PSTATE_MASK =
+		PSTATE_BIT_MOVING | PSTATE_BIT_ONGROUND | PSTATE_BIT_INWATER |
+		PSTATE_BIT_UNDERWATER | PSTATE_BIT_UNDERGROUND | PSTATE_BIT_INAIR;
+	const unsigned int mergedState = (static_cast<unsigned int>(physicalState) & ~PRECOMPUTED_PSTATE_MASK)
+		| (pre.physState & PRECOMPUTED_PSTATE_MASK);
+	physicalState = static_cast<PhysicalState>(mergedState);
+
+	Block();
+
+	bool continueUpdating = false;
+	if (pre.moved) {
+		eventHandler.FeatureMoved(this, oldPos);
+		continueUpdating = true;
+	} else {
+		const bool alreadyStill = !IsMoving();
+		SetVelocityAndSpeed(ZeroVector);
+
+		if (alreadyStill
+			&& !pre.clampedOOB
+			&& pos == oldPos
+			&& pos.y == pre.curGroundHeight
+			&& IsOnGround()
+			&& (!IsInWater() || !def->floating)
+			&& (!def->upright || updir == UpVector)
+			&& mapInfo->map.gravity <= 0.0f)
+		{
+			isSettled = true;
+		}
+	}
+
+	continueUpdating |= (smokeTime != 0);
+	continueUpdating |= (fireTime != 0);
+
+	if (smokeTime != 0) {
+		if (canEmitSmoke && !((gs->frameNum + id) & 3) && projectileHandler.GetParticleSaturation() < 0.7f) {
+			EmitSettledSmoke(smokeTime);
+		}
+	}
+	if (fireTime == 1)
+		featureHandler.DeleteFeature(this);
+
+	smokeTime = std::max(smokeTime - 1, 0);
+	fireTime = std::max(fireTime - 1, 0);
+
+	if (!continueUpdating) {
+		inUpdateQue = false;
+		return true;
+	}
+	return false;
+}
+
+void CFeature::SyncSettledState()
+{
+#if defined(SYNCDEBUG) || defined(SYNCCHECK)
+	// Match exact SyncedFloat3 write hashes of Move (x2) + UpdateDirVectors
+	midPos += ZeroVector;
+	aimPos += ZeroVector;
+	midPos += ZeroVector;
+	aimPos += ZeroVector;
+	frontdir = float3(frontdir);
+	rightdir = float3(rightdir);
+	updir = float3(updir);
+#endif
+}
+
+void CFeature::EmitSettledSmoke(int prevSmokeTime)
+{
+	if (projectileHandler.GetParticleSaturation() >= 0.7f)
+		return;
+
+	if (pos.y < 0.0f) {
+		projMemPool.alloc<CBubbleProjectile>(nullptr, midPos + guRNG.NextVector() * radius * 0.3f,
+			guRNG.NextVector() * 0.3f + UpVector, prevSmokeTime / 6 + 20, 6, 0.4f, 0.5f);
+	} else {
+		projMemPool.alloc<CSmokeProjectile>(nullptr, midPos + guRNG.NextVector() * radius * 0.3f,
+			guRNG.NextVector() * 0.3f + UpVector, prevSmokeTime / 6 + 20, 6, 0.4f, 0.5f);
+	}
 }
 
 

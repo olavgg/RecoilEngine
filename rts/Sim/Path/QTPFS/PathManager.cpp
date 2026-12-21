@@ -5,6 +5,7 @@
 #include <assert.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cinttypes>
 #include <deque>
@@ -69,7 +70,13 @@ namespace QTPFS {
 		PMLoadScreen() { loadMessages.reserve(8); }
 		~PMLoadScreen() { assert(loadMessages.empty()); }
 
-		void Kill() { loading = false; }
+		void Kill() {
+			{
+				std::lock_guard<spring::mutex> loadMessageLock(loadMessageMutex);
+				loading = false;
+			}
+			loadCondVar.notify_all();
+		}
 		void Show(const std::function<void(QTPFS::PathManager*)>& lf, QTPFS::PathManager* pm) {
 			Init(lf, pm);
 			Loop();
@@ -77,8 +84,11 @@ namespace QTPFS {
 		}
 
 		void AddMessage(std::string&& msg) {
-			std::lock_guard<spring::mutex> loadMessageLock(loadMessageMutex);
-			loadMessages.emplace_back(std::move(msg));
+			{
+				std::lock_guard<spring::mutex> loadMessageLock(loadMessageMutex);
+				loadMessages.emplace_back(std::move(msg));
+			}
+			loadCondVar.notify_all();
 		}
 
 	private:
@@ -88,11 +98,18 @@ namespace QTPFS {
 			loadThread = spring::thread(std::bind(lf, pm));
 		}
 		void Loop() {
-			while (loading) {
-				spring::this_thread::sleep_for(std::chrono::milliseconds(50));
+			for (;;) {
+				{
+					std::unique_lock<spring::mutex> lck(loadMessageMutex);
+					loadCondVar.wait_for(lck, std::chrono::milliseconds(50), [this]() {
+						return (!loading || !loadMessages.empty());
+					});
+				}
 
-				// need this to be always executed after waking up
 				SetMessages();
+
+				if (!loading)
+					break;
 			}
 
 			// handle any leftovers
@@ -103,22 +120,25 @@ namespace QTPFS {
 		}
 
 		void SetMessages() {
-			std::lock_guard<spring::mutex> loadMessageLock(loadMessageMutex);
+			std::vector<std::string> pending;
+			{
+				std::lock_guard<spring::mutex> loadMessageLock(loadMessageMutex);
+				pending.swap(loadMessages);
+			}
 
-			for (std::string& msg: loadMessages) {
+			for (std::string& msg: pending) {
 				#ifdef QTPFS_NO_LOADSCREEN
 				LOG("%s", msg.c_str());
 				#else
 				loadscreen->SetLoadMessage(std::move(msg));
 				#endif
 			}
-
-			loadMessages.clear();
 		}
 
 	private:
 		std::vector<std::string> loadMessages;
 		spring::mutex loadMessageMutex;
+		spring::condition_variable loadCondVar;
 		spring::thread loadThread;
 
 		std::atomic<bool> loading = {false};
@@ -277,6 +297,8 @@ QTPFS::PathManager::~PathManager() {
 	pathTraces.clear();
 	std::for_each(nodeLayersMapDamageTrack.mapChangeTrackers.begin(), nodeLayersMapDamageTrack.mapChangeTrackers.end(), clearTrackers);
 	nodeLayersMapDamageTrack.mapChangeTrackers.clear();
+	layerHalfSizes.clear();
+	InvalidateMapChangedCache();
 	sharedPaths.clear();
 	partialSharedPaths.clear();
 
@@ -332,6 +354,7 @@ std::int64_t QTPFS::PathManager::PostFinalizeRefresh() {
 			int blocksToUpdate = nodeLayersMapDamageTrack.mapChangeTrackers[layerNum].damageQueue.size();
 			for (int i = 0; i < blocksToUpdate; ++i) { UpdateNodeLayer(layerNum, rect, curThread); }
 		});
+		InvalidateMapChangedCache();
 
 		PathSpeedModInfoSystem::Init();
 	}
@@ -409,12 +432,16 @@ void QTPFS::PathManager::Load() {
 
 	nodeLayersMapDamageTrack.mapChangeTrackers.clear();
 	nodeLayersMapDamageTrack.mapChangeTrackers.reserve(numMoveDefs);
+	layerHalfSizes.resize(numMoveDefs);
+	InvalidateMapChangedCache();
 	for (int i = 0; i < numMoveDefs; ++i) {
 		{
 			MapChangeTrack newChangeTrack;
-			newChangeTrack.damageMap.resize(nodeLayersMapDamageTrack.width*nodeLayersMapDamageTrack.height);
+			newChangeTrack.damageMap.resize(nodeLayersMapDamageTrack.width*nodeLayersMapDamageTrack.height, 0);
 			nodeLayersMapDamageTrack.mapChangeTrackers.emplace_back(newChangeTrack);
 		}
+		const auto* md = moveDefHandler.GetMoveDefByPathType(i);
+		layerHalfSizes[i] = {md->xsizeh, md->zsizeh};
 		nodeLayerUpdatePriorityOrder[i] = i;
 	}
 
@@ -721,7 +748,7 @@ void QTPFS::PathManager::UpdateNodeLayer(unsigned int layerNum, const SRectangle
 		const int blockIdxY = (sectorId / nodeLayersMapDamageTrack.width) * nodeLayersMapDamageTrack.cellSize;
 
 		assert(sectorId < nlMapDmgTracker.damageMap.size());
-		nlMapDmgTracker.damageMap[sectorId] = false;
+		nlMapDmgTracker.damageMap[sectorId] = 0;
 		nlMapDmgTracker.damageQueue.pop_front();
 
 		r = SRectangle
@@ -795,30 +822,49 @@ void QTPFS::PathManager::TerrainChange(unsigned int x1, unsigned int z1,  unsign
 
 void QTPFS::PathManager::MapChanged(int x1, int y1, int x2, int y2) {
 	RECOIL_DETAILED_TRACY_ZONE;
-	const int res = DAMAGE_MAP_BLOCK_SIZE;
 
+	const uint32_t h = (uint32_t(x1) * 73856093u) ^ (uint32_t(y1) * 19349663u)
+		^ (uint32_t(x2) * 83492791u) ^ (uint32_t(y2) * 2654435761u);
+	auto& cacheEntry = mapChangedCache[(h ^ (h >> 10)) & (MAP_CHANGED_CACHE_SIZE - 1)];
+	if likely(cacheEntry.epoch == mapChangedEpoch
+		&& cacheEntry.x1 == x1 && cacheEntry.y1 == y1
+		&& cacheEntry.x2 == x2 && cacheEntry.y2 == y2)
+	{
+		return;
+	}
+	cacheEntry = {x1, y1, x2, y2, mapChangedEpoch};
+
+	constexpr int res = DAMAGE_MAP_BLOCK_SIZE;
+	static_assert((DAMAGE_MAP_BLOCK_SIZE & (DAMAGE_MAP_BLOCK_SIZE - 1)) == 0);
+	constexpr int resShift = 4;
+	static_assert((1 << resShift) == DAMAGE_MAP_BLOCK_SIZE);
+
+	const int w = nodeLayersMapDamageTrack.width;
+	const int wLim = w - 1;
+	const int hLim = nodeLayersMapDamageTrack.height - 1;
 	const auto layers = nodeLayers.size();
-	for (int i = 0; i < layers; ++i) {
+
+	for (size_t i = 0; i < layers; ++i) {
 		auto& nlChangeTracker = nodeLayersMapDamageTrack.mapChangeTrackers[i];
-		const int w = nodeLayersMapDamageTrack.width;
-		const int h = nodeLayersMapDamageTrack.height;
+		const int xsizeh = layerHalfSizes[i].x;
+		const int zsizeh = layerHalfSizes[i].y;
 
-		auto* moveDef = moveDefHandler.GetMoveDefByPathType(i);
-		int xsizeh = moveDef->xsizeh;
-		int zsizeh = moveDef->zsizeh;
-		const int2 min  { std::max((x1-xsizeh) / res, 0)
-						, std::max((y1-zsizeh) / res, 0)};
-		const int2 max  { std::min((x2+xsizeh) / res, (w-1))
-						, std::min((y2+zsizeh) / res, (h-1))};
+		const int minX = std::max(x1 - xsizeh, 0) >> resShift;
+		const int minY = std::max(y1 - zsizeh, 0) >> resShift;
+		const int x2p = x2 + xsizeh;
+		const int y2p = y2 + zsizeh;
+		const int maxX = (x2p >= 0) ? std::min(x2p >> resShift, wLim) : (x2p / res);
+		const int maxY = (y2p >= 0) ? std::min(y2p >> resShift, hLim) : (y2p / res);
 
-		for (int y = min.y; y <= max.y; ++y) {
-			int quad = min.x + y*w;
-			for (int x = min.x; x <= max.x; ++x, ++quad) {
-				if (!nlChangeTracker.damageMap[quad]) {
-					nlChangeTracker.damageMap[quad] = true;
+		auto* damageMapData = nlChangeTracker.damageMap.data();
+		for (int y = minY; y <= maxY; ++y) {
+			int quad = minX + y * w;
+			for (int x = minX; x <= maxX; ++x, ++quad) {
+				if (!damageMapData[quad]) {
+					damageMapData[quad] = 1;
 					nlChangeTracker.damageQueue.emplace_back(quad);
 				}
-			}	
+			}
 		}
 	}
 }
@@ -857,13 +903,26 @@ void QTPFS::PathManager::Update() {
 			return blocksToUpdate;
 		};
 
-		SRectangle rect(0,0,0,0);
-		for_mt(0, nodeLayers.size(), [this, &rect, &numBlocksToUpdate](const int index) {
-			int curThread = ThreadPool::GetThreadNum();
-			int layerNum = nodeLayerUpdatePriorityOrder[index];
-			int blocksToUpdate = numBlocksToUpdate(layerNum);
-			for (int i = 0; i < blocksToUpdate; ++i) { UpdateNodeLayer(layerNum, rect, curThread); }
-		});
+		bool anyBlocksDirty = false;
+		for (size_t i = 0, n = nodeLayers.size(); i < n; ++i) {
+			if (numBlocksToUpdate(static_cast<int>(i)) > 0) {
+				anyBlocksDirty = true;
+				break;
+			}
+		}
+
+		if (anyBlocksDirty) {
+			pathCache.BuildLayerPathIndex(nodeLayers.size());
+
+			SRectangle rect(0,0,0,0);
+			for_mt_chunk(0, nodeLayers.size(), [this, &rect, &numBlocksToUpdate](const int index) {
+				int curThread = ThreadPool::GetThreadNum();
+				int layerNum = nodeLayerUpdatePriorityOrder[index];
+				int blocksToUpdate = numBlocksToUpdate(layerNum);
+				for (int i = 0; i < blocksToUpdate; ++i) { UpdateNodeLayer(layerNum, rect, curThread); }
+			}, 1, 1);
+			InvalidateMapChangedCache();
+		}
 
 		// Mark all dirty paths so that they can be recalculated
 		int pathsMarkedDirty = 0;
@@ -1124,37 +1183,41 @@ void QTPFS::PathManager::ExecuteQueuedSearches() {
 
 	{
 		auto pathSearchView = registry.group<PathSearch, ProcessPath>();
-		bool rawPathsProcessed = false;
+		static std::vector<QTPFS::entity> rawSearchEntities;
+		rawSearchEntities.clear();
+
+		for (auto pathSearchEntity : pathSearchView) {
+			if (pathSearchView.get<PathSearch>(pathSearchEntity).rawPathCheck)
+				rawSearchEntities.push_back(pathSearchEntity);
+		}
 
 		// Process the path searches that have been marked as raw search. These searches are dependent on map data and as
 		// such cannot be safely processed in the background without risking desyncs.
-		for_mt(0, pathSearchView.size(), std::function<void(int)>{[this](int i){
-			SCOPED_MT_TIMER("Sim::Path::RawSearches");
-			ProcessPathSearch(i, true); // shouldBeRaw = true
-		}});
+		if (!rawSearchEntities.empty()) {
+			for_mt_chunk(0, rawSearchEntities.size(), [this, &pathSearchView](const int i) {
+				SCOPED_MT_TIMER("Sim::Path::RawSearches");
+				PathSearch* search = &pathSearchView.get<PathSearch>(rawSearchEntities[i]);
+				const int pathType = search->GetPathType();
+				ExecuteSearch(registry, search, nodeLayers[pathType], pathType, false);
+			}, 1, 8);
 
-		// Clean up raw path searches and queue any new regular path searches needed, which can be processed in the
-		// background.
-		for (auto pathSearchEntity : pathSearchView) {
-			assert(registry.valid(pathSearchEntity));
-			assert(registry.all_of<PathSearch>(pathSearchEntity));
+			// Clean up raw path searches and queue any new regular path searches needed, which can be processed in the
+			// background.
+			for (auto pathSearchEntity : rawSearchEntities) {
+				assert(registry.valid(pathSearchEntity));
+				assert(registry.all_of<PathSearch>(pathSearchEntity));
 
-			PathSearch* search = &pathSearchView.get<PathSearch>(pathSearchEntity);
-			if (search->rawPathCheck) {
+				PathSearch* search = &pathSearchView.get<PathSearch>(pathSearchEntity);
 				FinishPathSearch(this, search);
 
-				// LOG("%s: delete search %x", __func__, entt::to_integral(pathSearchEntity));
 				if (registry.valid(pathSearchEntity))
 					DestroyPathSearchEntity(registry, pathSearchEntity);
-
-				rawPathsProcessed = true;
 			}
-		}
 
-		// Raw path searches may have failed and now we need to use a regular path search. We do this now to avoid any
-		// additional frame delays in resolving the path requests.
-		if (rawPathsProcessed)
+			// Raw path searches may have failed and now we need to use a regular path search. We do this now to avoid any
+			// additional frame delays in resolving the path requests.
 			ReadyQueuedSearches();
+		}
 	}
 	{
 		// Remember: Do NOT impact this group while the background tasks are running!
@@ -1163,10 +1226,26 @@ void QTPFS::PathManager::ExecuteQueuedSearches() {
 		// Execute pending searches collected via RequestPath and QueueDeadPathSearches in the background. This allows
 		// other systems to run while the path searches are being processed, which can be a significant time saving if
 		// there are many path searches to process.
-		comp.backgroundTask = for_mt_background(0, pathSearchView.size(), std::function<void(int)>{[this](int i){
-			SCOPED_MT_TIMER("Sim::Path::Requests");
-			ProcessPathSearch(i, false); // shouldBeRaw = false
-		}});
+		const int totalSearches = static_cast<int>(pathSearchView.size());
+		if (totalSearches > 0) {
+			const int numWorkers = std::max(1, ThreadPool::GetNumThreads() - 1);
+			const int chunkSize = std::clamp(totalSearches / (numWorkers * 2), 1, 8);
+			const int numChunks = (totalSearches + chunkSize - 1) / chunkSize;
+			comp.backgroundTask = for_mt_background(0, numChunks, std::function<void(int)>{[this, pathSearchView, totalSearches, chunkSize](int chunkIdx) {
+				SCOPED_MT_TIMER("Sim::Path::Requests");
+				const int iStart = chunkIdx * chunkSize;
+				const int iEnd = std::min(totalSearches, iStart + chunkSize);
+				auto viewBegin = pathSearchView.begin();
+				for (int i = iStart; i < iEnd; ++i) {
+					const QTPFS::entity pathSearchEntity = viewBegin[i];
+					PathSearch* search = &pathSearchView.get<PathSearch>(pathSearchEntity);
+					if (!search->rawPathCheck) {
+						const int pathType = search->GetPathType();
+						ExecuteSearch(registry, search, nodeLayers[pathType], pathType, false);
+					}
+				}
+			}});
+		}
 	}
 }
 

@@ -23,6 +23,8 @@ struct LocalModelPiece
 
 	LocalModelPiece()
 		: dirty(true)
+		, pieceDirty(true)
+		, matDirty(true)
 		, wasUpdated{ true }
 		, noInterpolation { false }
 	{}
@@ -45,8 +47,15 @@ struct LocalModelPiece
 
 
 	// on-demand functions
-	void UpdatePieceSpaceTransform();
-	void UpdateModelSpaceTransform(const Transform& pTra);
+	void UpdatePieceSpaceTransformSlow();
+	void UpdatePieceSpaceTransform() {
+		if (pieceDirty)
+			UpdatePieceSpaceTransformSlow();
+	}
+	void UpdateModelSpaceTransform(const Transform& pTra) {
+		modelSpaceTra = pTra * pieceSpaceTra;
+		matDirty = true;
+	}
 	void UpdateModelSpaceTransform(const LocalModelPiece* parent);
 	void UpdateChildTransformRec(bool updateChildMatrices) const;
 	void UpdateParentMatricesRec() const;
@@ -62,6 +71,7 @@ struct LocalModelPiece
 	void SetDirtyRaw(bool state) { dirty = state; }
 	void SetDirty();
 	bool GetDirty() const { return dirty; }
+	bool GetMatDirty() const { return matDirty; }
 	void SetFloat3(const float3& src, float3& dst); // anim-script only
 	void SetFloat(const float& src, float& dst); // anim-script only
 	void SetPosition(const float3& p) { SetFloat3(p, pos); } // anim-script only
@@ -95,6 +105,7 @@ struct LocalModelPiece
 	void SetScriptVisible(bool b);
 
 	void SavePrevModelSpaceTransform();
+	bool SavePrevModelSpaceTransformIfChanged();
 	Transform GetEffectivePrevModelSpaceTransform() const;
 
 	void PostLoad();
@@ -109,6 +120,8 @@ private:
 
 	mutable std::array<bool, 3> noInterpolation; // rotate, move, scale
 	mutable bool dirty;
+	mutable bool pieceDirty;
+	mutable bool matDirty;
 
 	Transform prevModelSpaceTra;
 

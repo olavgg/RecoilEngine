@@ -12,6 +12,7 @@ public:
 	CMissileLauncher(CUnit* owner = nullptr, const WeaponDef* def = nullptr): CWeapon(owner, def) {}
 
 	void UpdateWantedDir() override final;
+	float3 ComputeWantedDirMT(const float3& targetPos, bool& outCacheMiss) const override final;
 
 private:
 	const float3& GetAimFromPos(bool useMuzzle = false) const override { return weaponMuzzlePos; }

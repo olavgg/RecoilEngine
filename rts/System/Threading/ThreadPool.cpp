@@ -46,7 +46,7 @@ CONFIG(int, WorkerThreadCount).defaultValue(-1).safemodeValue(0).minimumValue(-1
 
 
 
-struct ThreadStats {
+struct alignas(64) ThreadStats {
 	uint64_t numTasksRun;
 	uint64_t sumExecTime;
 	uint64_t minExecTime;
@@ -78,6 +78,7 @@ static std::vector<void*> workerThreads[2];
 static std::array<bool, ThreadPool::MAX_THREADS> exitFlags;
 static std::array<ThreadStats, ThreadPool::MAX_THREADS> threadStats[2];
 static spring::signal newTasksSignal[2];
+alignas(64) static std::atomic<uint32_t> workGen[2] = { 0u, 0u };
 
 static _threadlocal int threadnum(0);
 
@@ -140,11 +141,13 @@ bool HasThreads() { return !workerThreads[false].empty(); }
 
 static bool DoTask(int tid, bool async)
 {
-	#ifndef UNIT_TEST
-	SCOPED_MT_TIMER("ThreadPool::RunTask");
-	#endif
-
 	ITaskGroup* tg = nullptr;
+	bool ranAny = false;
+	#if (!defined(UNITSYNC) && !defined(UNIT_TEST))
+	static const unsigned runTaskHash = hashString("ThreadPool::RunTask");
+	spring_time taskStartTime = spring_notime;
+	bool timed = false;
+	#endif
 
 	// any external thread calling WaitForFinished will have
 	// id=0 and *only* processes tasks from the global queue
@@ -171,6 +174,16 @@ static bool DoTask(int tid, bool async)
 		#else
 		if (tryDequeue(tg)) {
 		#endif
+			if (!ranAny) {
+				ranAny = true;
+				#if (!defined(UNITSYNC) && !defined(UNIT_TEST))
+				if (CTimeProfiler::GetInstance().IsEnabled()) {
+					taskStartTime = spring_gettime();
+					timed = true;
+				}
+				#endif
+			}
+
 			// inform other workers when there is global work to do
 			// waking is an expensive kernel-syscall, so better shift this
 			// cost to the workers too (the main thread only wakes when ALL
@@ -178,26 +191,36 @@ static bool DoTask(int tid, bool async)
 			if (idx == 0)
 				NotifyWorkerThreads(true, async);
 
-			bool reschedule = !tg->IsHighPriority() && !tg->SelfDelete() && tg->ShouldReschedule();
+			const bool canReschedule = !tg->IsHighPriority() && !tg->SelfDelete();
 
 			assert(!async || tg->IsAsyncTask());
 
 			#ifdef USE_TASK_STATS_TRACKING
-			const uint64_t wdt = tg->GetDeltaTime(spring_now());
-			const uint64_t edt = tg->ExecuteLoop(tid, false);
-
-			threadStats[async][tid].numTasksRun += 1;
-			threadStats[async][tid].sumExecTime += edt;
-			threadStats[async][tid].sumWaitTime += wdt;
-			threadStats[async][tid].minExecTime  = std::min(threadStats[async][tid].minExecTime, edt);
-			threadStats[async][tid].maxExecTime  = std::max(threadStats[async][tid].maxExecTime, edt);
-			threadStats[async][tid].minWaitTime  = std::min(threadStats[async][tid].minWaitTime, wdt);
-			threadStats[async][tid].maxWaitTime  = std::max(threadStats[async][tid].maxWaitTime, wdt);
+			#if (!defined(UNITSYNC) && !defined(UNIT_TEST))
+			const bool measureStats = timed || CTimeProfiler::GetInstance().IsEnabled();
 			#else
-			tg->ExecuteLoop(tid, false);
+			const bool measureStats = false;
+			#endif
+			if (measureStats) {
+				const uint64_t wdt = tg->HasTimeStamp() ? tg->GetDeltaTime(spring_now()) : 0u;
+				const uint64_t edt = tg->ExecuteLoop(tid, false, true);
+
+				threadStats[async][tid].numTasksRun += 1;
+				threadStats[async][tid].sumExecTime += edt;
+				threadStats[async][tid].sumWaitTime += wdt;
+				threadStats[async][tid].minExecTime  = std::min(threadStats[async][tid].minExecTime, edt);
+				threadStats[async][tid].maxExecTime  = std::max(threadStats[async][tid].maxExecTime, edt);
+				threadStats[async][tid].minWaitTime  = std::min(threadStats[async][tid].minWaitTime, wdt);
+				threadStats[async][tid].maxWaitTime  = std::max(threadStats[async][tid].maxWaitTime, wdt);
+			} else {
+				tg->ExecuteLoop(tid, false, false);
+				threadStats[async][tid].numTasksRun += 1;
+			}
+			#else
+			tg->ExecuteLoop(tid, false, false);
 			#endif
 
-			if (reschedule)
+			if (canReschedule && tg->ShouldReschedule())
 				while (!queue_background.enqueue(tg));
 		}
 
@@ -208,30 +231,46 @@ static bool DoTask(int tid, bool async)
 		#endif
 			assert(!async || tg->IsAsyncTask());
 
-			bool reschedule = !tg->IsHighPriority() && !tg->SelfDelete() && tg->ShouldReschedule();
+			const bool canReschedule = !tg->IsHighPriority() && !tg->SelfDelete();
 
 			#ifdef USE_TASK_STATS_TRACKING
-			const uint64_t wdt = tg->GetDeltaTime(spring_now());
-			const uint64_t edt = tg->ExecuteLoop(tid, false);
-
-			threadStats[async][tid].numTasksRun += 1;
-			threadStats[async][tid].sumExecTime += edt;
-			threadStats[async][tid].sumWaitTime += wdt;
-			threadStats[async][tid].minExecTime  = std::min(threadStats[async][tid].minExecTime, edt);
-			threadStats[async][tid].maxExecTime  = std::max(threadStats[async][tid].maxExecTime, edt);
-			threadStats[async][tid].minWaitTime  = std::min(threadStats[async][tid].minWaitTime, wdt);
-			threadStats[async][tid].maxWaitTime  = std::max(threadStats[async][tid].maxWaitTime, wdt);
+			#if (!defined(UNITSYNC) && !defined(UNIT_TEST))
+			const bool measureStats = timed || CTimeProfiler::GetInstance().IsEnabled();
 			#else
-			tg->ExecuteLoop(tid, false);
+			const bool measureStats = false;
+			#endif
+			if (measureStats) {
+				const uint64_t wdt = tg->HasTimeStamp() ? tg->GetDeltaTime(spring_now()) : 0u;
+				const uint64_t edt = tg->ExecuteLoop(tid, false, true);
+
+				threadStats[async][tid].numTasksRun += 1;
+				threadStats[async][tid].sumExecTime += edt;
+				threadStats[async][tid].sumWaitTime += wdt;
+				threadStats[async][tid].minExecTime  = std::min(threadStats[async][tid].minExecTime, edt);
+				threadStats[async][tid].maxExecTime  = std::max(threadStats[async][tid].maxExecTime, edt);
+				threadStats[async][tid].minWaitTime  = std::min(threadStats[async][tid].minWaitTime, wdt);
+				threadStats[async][tid].maxWaitTime  = std::max(threadStats[async][tid].maxWaitTime, wdt);
+			} else {
+				tg->ExecuteLoop(tid, false, false);
+				threadStats[async][tid].numTasksRun += 1;
+			}
+			#else
+			tg->ExecuteLoop(tid, false, false);
 			#endif
 
-			if (reschedule)
+			if (canReschedule && tg->ShouldReschedule())
 				while (!queue_background.enqueue(tg));
 		}
 	}
 
+	#if (!defined(UNITSYNC) && !defined(UNIT_TEST))
+	if (timed) {
+		CTimeProfiler::GetInstance().AddTime(runTaskHash, taskStartTime, spring_difftime(spring_gettime(), taskStartTime), false, false, true);
+	}
+	#endif
+
 	// if true, queue contained at least one element
-	return (tg != nullptr);
+	return ranAny;
 }
 
 
@@ -245,23 +284,47 @@ static void WorkerLoop(int tid, bool async)
 	Threading::SetThreadName(IntToString(tid, "worker%i"));
 	#endif
 
-	// make first worker spin a while before sleeping/waiting on the thread signal
-	// this increases the chance that at least one worker is awake when a new task
-	// is inserted, which can then take over the job of waking up sleeping workers
-	// (see NotifyWorkerThreads)
-	// NOTE: the spin-time has to be *short* to avoid biasing thread 1's workload
-	const auto ourSpinTime = spring_time::fromMicroSecs(30 * (tid == 1));
+	// Brief read-only workGen spin eliminates futex overhead between back-to-back for_mt
+	// phases without hammering lock-free queues or starving single-core turbo during long ST phases.
+	const auto ourSpinTime = async ? spring_time::fromMicroSecs(0) : spring_time::fromMicroSecs(15);
 	const auto maxSleepTime = spring_time::fromMilliSecs(30);
 
 	while (!exitFlags[tid]) {
-		const auto spinlockEnd = spring_now() + ourSpinTime;
-		      auto sleepTime   = spring_time::fromMicroSecs(1);
+		auto sleepTime = spring_time::fromMicroSecs(1);
+		uint32_t seenGen = workGen[async].load(std::memory_order_acquire);
 
 		while (!DoTask(tid, async) && !exitFlags[tid]) {
-			if (spring_now() < spinlockEnd)
+			if (!async) {
+				const spring_time spinlockEnd = spring_now() + ourSpinTime;
+				uint32_t spinIters = 0;
+				bool workArrived = false;
+
+				while (!exitFlags[tid]) {
+					const uint32_t curGen = workGen[async].load(std::memory_order_acquire);
+					if (curGen != seenGen) {
+						seenGen = curGen;
+						workArrived = true;
+						break;
+					}
+					if ((spinIters & 31u) == 31u && spring_now() >= spinlockEnd)
+						break;
+					++spinIters;
+					_mm_pause();
+				}
+
+				if (workArrived)
+					continue;
+			}
+
+			// Re-check workGen once right before sleeping so a task enqueued during spin exit is never missed
+			const uint32_t curGen = workGen[async].load(std::memory_order_acquire);
+			if (curGen != seenGen) {
+				seenGen = curGen;
 				continue;
+			}
 
 			newTasksSignal[async].wait_for(sleepTime = std::min(sleepTime * 1.25f, maxSleepTime));
+			seenGen = workGen[async].load(std::memory_order_acquire);
 		}
 	}
 }
@@ -306,19 +369,36 @@ void WaitForFinished(std::shared_ptr<ITaskGroup>&& taskGroup)
 
 	do {
 		const auto spinlockEnd = spring_now() + spring_time::fromMilliSecs(500);
+		uint32_t spinIters = 0;
+		uint32_t seenGen = workGen[false].load(std::memory_order_acquire);
 
-		while (!DoTask(tid, false) && !taskGroup->IsFinished() && !exitFlags[tid]) {
-			if (spring_now() < spinlockEnd)
+		// Drain any already-queued global tasks once before entering the lightweight spin
+		if (DoTask(tid, false))
+			continue;
+
+		while (!taskGroup->IsFinished() && !exitFlags[tid]) {
+			const uint32_t curGen = workGen[false].load(std::memory_order_acquire);
+			if (curGen != seenGen) {
+				seenGen = curGen;
+				if (DoTask(tid, false))
+					continue;
+			}
+			if ((spinIters & 127u) != 127u || spring_now() < spinlockEnd) {
+				++spinIters;
+				_mm_pause();
 				continue;
+			}
 
 			// avoid a hang if the task is still not finished
 			NotifyWorkerThreads(true, false);
+			DoTask(tid, false);
 			break;
 		}
 	} while (!taskGroup->IsFinished() && !exitFlags[tid]);
 
 	while (taskGroup->IsInJobQueue()) {
-		DoTask(tid, false);
+		if (!DoTask(tid, false))
+			_mm_pause();
 	}
 
 	taskGroup->ResetState(false, taskGroup->IsInTaskPool(), false);
@@ -336,14 +416,12 @@ void PushTaskGroup(ITaskGroup* taskGroup)
 			? taskQueues[ taskGroup->IsAsyncTask() ][ taskGroup->WantedThread() ]
 			: taskQueuesSyncBackground[ taskGroup->IsAsyncTask() ][ taskGroup->WantedThread() ];
 
-	#if 0
-	// fake single-task group, handled by WaitForFinished to
-	// avoid a (delete) race-condition between it and DoTask
-	if (taskGroup->RemainingTasks() == 1 && !taskGroup->IsAsyncTask())
-		return;
+	#if (!defined(UNITSYNC) && !defined(UNIT_TEST))
+	if (CTimeProfiler::GetInstance().IsEnabled())
+		taskGroup->SetTimeStamp(spring_now());
+	else
+		taskGroup->SetTimeStamp(spring_notime);
 	#endif
-
-	taskGroup->SetTimeStamp(spring_now());
 
 	#ifdef USE_BOOST_LOCKFREE_QUEUE
 	while (!queue.push(taskGroup));
@@ -351,15 +429,42 @@ void PushTaskGroup(ITaskGroup* taskGroup)
 	while (!queue.enqueue(taskGroup));
 	#endif
 
-	#if 1
+	const bool isAsync = taskGroup->IsAsyncTask();
+	workGen[isAsync].fetch_add(1u, std::memory_order_release);
+
 	// AsyncTask's do not care about wakeup-latency as much
-	if (taskGroup->IsAsyncTask())
+	if (isAsync)
 		return;
 
-	NotifyWorkerThreads(false, false);
-	#else
-	NotifyWorkerThreads(false, taskGroup->IsAsyncTask());
+	NotifyWorkerThreads(true, false);
+}
+
+void PushTaskGroupToAllWorkers(ITaskGroup* taskGroup)
+{
+	const bool isAsync = taskGroup->IsAsyncTask();
+	const bool highPrio = taskGroup->IsHighPriority();
+	const size_t numThreads = static_cast<size_t>(GetNumThreads());
+
+	#if (!defined(UNITSYNC) && !defined(UNIT_TEST))
+	if (CTimeProfiler::GetInstance().IsEnabled())
+		taskGroup->SetTimeStamp(spring_now());
+	else
+		taskGroup->SetTimeStamp(spring_notime);
 	#endif
+
+	auto& queues = highPrio ? taskQueues[isAsync] : taskQueuesSyncBackground[isAsync];
+	for (size_t i = 1; i < numThreads; ++i) {
+		#ifdef USE_BOOST_LOCKFREE_QUEUE
+		while (!queues[i].push(taskGroup));
+		#else
+		while (!queues[i].enqueue(taskGroup));
+		#endif
+	}
+
+	workGen[isAsync].fetch_add(1u, std::memory_order_release);
+
+	if (!isAsync)
+		NotifyWorkerThreads(true, false);
 }
 
 void NotifyWorkerThreads(bool force, bool async)
@@ -582,8 +687,8 @@ void SetThreadCount(int wantedNumThreads)
 
 				const float tSumExecTime = ts.sumExecTime * 1e-6f; // ms
 				const float tSumWaitTime = ts.sumWaitTime * 1e-6f; // ms
-				const float tMinExecTime = ts.minExecTime * 1e-6f; // ms
-				const float tMinWaitTime = ts.minWaitTime * 1e-6f; // ms
+				const float tMinExecTime = (ts.minExecTime == std::numeric_limits<uint64_t>::max()) ? 0.0f : (ts.minExecTime * 1e-6f);
+				const float tMinWaitTime = (ts.minWaitTime == std::numeric_limits<uint64_t>::max()) ? 0.0f : (ts.minWaitTime * 1e-6f);
 				const float tMaxExecTime = ts.maxExecTime * 1e-6f; // ms
 				const float tMaxWaitTime = ts.maxWaitTime * 1e-6f; // ms
 				const float tAvgExecTime = tSumExecTime / std::max(ts.numTasksRun, uint64_t(1));

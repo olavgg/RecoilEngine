@@ -90,13 +90,17 @@ void LuaMemPool::KillStatic()
 
 
 LuaMemPool::LuaMemPool(bool isEnabled): LuaMemPool(size_t(-1)) { assert(isEnabled == LuaMemPool::enabled); }
-LuaMemPool::LuaMemPool(size_t lmpIndex): globalIndex(lmpIndex)
+LuaMemPool::LuaMemPool(size_t lmpIndex): globalIndex(lmpIndex), isSharedPool(lmpIndex == size_t(-1))
 {
 	RECOIL_DETAILED_TRACY_ZONE;
 	if (!LuaMemPool::enabled)
 		return;
 
-	luaMemPoolImpl = std::make_unique<LuaMemPool::LuaMemPoolImpl>();
+	if (isSharedPool) {
+		sharedMemPoolImpl = std::make_unique<SharedLuaMemPoolImpl>();
+	} else {
+		localMemPoolImpl = std::make_unique<LocalLuaMemPoolImpl>();
+	}
 }
 
 void LuaMemPool::Clear()
@@ -108,7 +112,7 @@ void LuaMemPool::Clear()
 void* LuaMemPool::Alloc(size_t size)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
-	if (!LuaMemPool::enabled) {
+	if (!LuaMemPool::enabled) [[unlikely]] {
 		allocStats[STAT_NAE] += 1 * (size > 0);
 		allocStats[STAT_NBE] += size;
 #if LUA_MEASURE_ALLOC_TIME == 1
@@ -124,15 +128,26 @@ void* LuaMemPool::Alloc(size_t size)
 #if LUA_MEASURE_ALLOC_TIME == 1
 	auto t0 = spring_now();
 #endif
-	auto* ptr = luaMemPoolImpl->allocMem(size);
-	
-	if (size > NUM_BUCKETS * BUCKET_STEP) {
+	void* ptr;
+	bool isInternal;
+	size_t maxPooledSize;
+	if (isSharedPool) [[likely]] {
+		ptr = sharedMemPoolImpl->allocMem(size);
+		maxPooledSize = NUM_BUCKETS_SHARED * BUCKET_STEP;
+		isInternal = (size <= maxPooledSize) && sharedMemPoolImpl->isAllocInternal(ptr);
+	} else {
+		ptr = localMemPoolImpl->allocMem(size);
+		maxPooledSize = NUM_BUCKETS_LOCAL * BUCKET_STEP;
+		isInternal = (size <= maxPooledSize) && localMemPoolImpl->isAllocInternal(ptr);
+	}
+
+	if (size > maxPooledSize) {
 		allocStats[STAT_NAE] += 1 * (size > 0);
 		allocStats[STAT_NBE] += size;
 #if LUA_MEASURE_ALLOC_TIME == 1
 		allocStats[STAT_NTE] += (spring_now() - t0).toMicroSecsi();
 #endif
-	} else if (luaMemPoolImpl->isAllocInternal(ptr)) {
+	} else if (isInternal) [[likely]] {
 		allocStats[STAT_NAI] += 1 * (size > 0);
 		allocStats[STAT_NBI] += size;
 #if LUA_MEASURE_ALLOC_TIME == 1
@@ -155,7 +170,7 @@ void* LuaMemPool::Realloc(void* ptr, size_t nsize, size_t osize)
 	if (ptr == nullptr || osize == 0)
 		return Alloc(nsize);
 
-	if (!LuaMemPool::enabled) {
+	if (!LuaMemPool::enabled) [[unlikely]] {
 		void* newPtr = ::operator new(nsize);
 
 		if (newPtr == nullptr)
@@ -178,22 +193,32 @@ void* LuaMemPool::Realloc(void* ptr, size_t nsize, size_t osize)
 #if LUA_MEASURE_ALLOC_TIME == 1
 	auto t0 = spring_now();
 #endif
-	auto* ret = luaMemPoolImpl->reAllocMem(ptr, nsize);
-	if (nsize > NUM_BUCKETS * BUCKET_STEP) {
+	void* ret;
+	bool isInternal;
+	size_t maxPooledSize;
+	if (isSharedPool) [[likely]] {
+		ret = sharedMemPoolImpl->reAllocMem(ptr, nsize);
+		maxPooledSize = NUM_BUCKETS_SHARED * BUCKET_STEP;
+		isInternal = (nsize <= maxPooledSize) && sharedMemPoolImpl->isAllocInternal(ret);
+	} else {
+		ret = localMemPoolImpl->reAllocMem(ptr, nsize);
+		maxPooledSize = NUM_BUCKETS_LOCAL * BUCKET_STEP;
+		isInternal = (nsize <= maxPooledSize) && localMemPoolImpl->isAllocInternal(ret);
+	}
+
+	if (nsize > maxPooledSize) {
 		allocStats[STAT_NAE] += 1 * (nsize > 0);
 		allocStats[STAT_NBE] += nsize;
 #if LUA_MEASURE_ALLOC_TIME == 1
 		allocStats[STAT_NTE] += (spring_now() - t0).toMicroSecsi();
 #endif
-	}
-	else if (luaMemPoolImpl->isAllocInternal(ret)) {
+	} else if (isInternal) [[likely]] {
 		allocStats[STAT_NAI] += 1 * (nsize > 0);
 		allocStats[STAT_NBI] += nsize;
 #if LUA_MEASURE_ALLOC_TIME == 1
 		allocStats[STAT_NTI] += (spring_now() - t0).toMicroSecsi();
 #endif
-	}
-	else {
+	} else {
 		allocStats[STAT_NAF] += 1 * (nsize > 0);
 		allocStats[STAT_NBF] += nsize;
 #if LUA_MEASURE_ALLOC_TIME == 1
@@ -206,12 +231,16 @@ void* LuaMemPool::Realloc(void* ptr, size_t nsize, size_t osize)
 void LuaMemPool::Free(void* ptr, size_t size)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
-	if (!LuaMemPool::enabled) {
+	if (!LuaMemPool::enabled) [[unlikely]] {
 		::operator delete(ptr);
 		return;
 	}
 
-	luaMemPoolImpl->freeMem(ptr);
+	if (isSharedPool) [[likely]] {
+		sharedMemPoolImpl->freeMem(ptr);
+	} else {
+		localMemPoolImpl->freeMem(ptr);
+	}
 }
 
 void LuaMemPool::LogStats(const char* handle, const char* lctype)

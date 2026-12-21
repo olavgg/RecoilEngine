@@ -131,19 +131,22 @@ void CUnitScriptEngine::Tick(int deltaTime)
 {
 	SCOPED_TIMER("CUnitScriptEngine::Tick");
 
-	cobEngine->Tick(deltaTime);
+	{
+		SCOPED_TIMER("Sim::Script::CobTick");
+		cobEngine->Tick(deltaTime);
+	}
 
 	// tick all (COB or LUS) script instances that have registered themselves as animating
 	{
-		ZoneScopedN("CUnitScriptEngine::Tick(MT)");
+		SCOPED_TIMER("Sim::Script::AnimMT");
 
 		// setting currentScript = animating[i]; is not required here, only in ST section below
-		for_mt(0, animating.size(), [&](const int i) {
+		for_mt_chunk(0, animating.size(), [&](const int i) {
 			animating[i]->TickAllAnims(deltaTime);
-		});
+		}, 1, 32);
 	}
 	{
-		ZoneScopedN("CUnitScriptEngine::Tick(ST)");
+		SCOPED_TIMER("Sim::Script::AnimST");
 
 		uint32_t cs = 0;
 		for (size_t i = 0; i < animating.size(); /*NO-OP*/) {
@@ -151,7 +154,11 @@ void CUnitScriptEngine::Tick(int deltaTime)
 			// deal with synced checksum here, before animating is possibly popped below
 			cs = spring::hash_combine(currentScript->GetAnimArrayChecksum(), cs);
 
-			if (!currentScript->TickAnimFinished()) {
+			const bool stillAnimating = !currentScript->GetDoneAnims().empty()
+				? currentScript->TickAnimFinished()
+				: currentScript->HaveAnimations();
+
+			if (!stillAnimating) {
 				animating[i] = animating.back();
 				animating.pop_back();
 				continue;
@@ -163,5 +170,8 @@ void CUnitScriptEngine::Tick(int deltaTime)
 		Sync::Assert(cs, "animating");
 	}
 
-	cobEngine->RunDeferredCallins();
+	{
+		SCOPED_TIMER("Sim::Script::Deferred");
+		cobEngine->RunDeferredCallins();
+	}
 }

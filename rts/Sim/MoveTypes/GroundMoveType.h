@@ -53,6 +53,15 @@ public:
 	// thread.
 	void UpdatePreCollisions();
 
+	enum PreColDeferredFlags : uint8_t {
+		PRECOL_NONE         = 0,
+		PRECOL_FULL_ST_TAIL = 1 << 0,
+		PRECOL_RUN_SKID     = 1 << 1,
+		PRECOL_OOB_KILL     = 1 << 2,
+	};
+	uint8_t UpdatePreCollisionsMT();
+	void FinishUpdatePreCollisionsST(uint8_t flags);
+
 	// Carry out unit collision detections and resolution. Actual movement will be carried in Update() later because
 	// moving units will impact further collisions during these checks. All collision events have to be recorded in the
 	// appropriate GroundMoveSystemComponent event list for the current thread. These events will be issued afterwards,
@@ -60,6 +69,9 @@ public:
 	// responding to the collision as the collision state, not post collision state.
 	// This is should be MT safe.
 	void UpdateCollisionDetections();
+
+	static void BeginCollisionDetectionPass();
+	static void EndCollisionDetectionPass();
 
 
 	void UpdateObstacleAvoidance();
@@ -172,6 +184,15 @@ private:
 	void Arrived(bool callScript);
 	void Fail(bool callScript);
 
+	struct StaticYardMapCache {
+		bool computed = false;
+		bool hasPushOut = false;
+		bool hasSummed = false;
+		bool setsPositionStuck = false;
+		float3 pushOutVec = ZeroVector;
+		float3 summedVec = ZeroVector;
+	};
+
 	void HandleObjectCollisions();
 	bool HandleStaticObjectCollision(
 		CUnit* collider,
@@ -183,7 +204,8 @@ private:
 		bool canRequestPath,
 		bool checkYardMap,
 		bool checkTerrain,
-		int curThread
+		int curThread,
+		StaticYardMapCache* yardMapCache = nullptr
 	);
 
     void HandleUnitCollisions(
@@ -191,19 +213,21 @@ private:
         const float3 &colliderParams,
         const UnitDef *colliderUD,
         const MoveDef *colliderMD,
-        int curThread);
+        int curThread,
+        StaticYardMapCache* yardMapCache = nullptr);
     float3 CalculatePushVector(const float3 &colliderParams, const float2 &collideeParams, const bool allowUCO, const float4 &separationVect, CUnit *collider, CUnit *collidee);
     void HandleFeatureCollisions(
         CUnit *collider,
         const float3 &colliderParams,
         const UnitDef *colliderUD,
         const MoveDef *colliderMD,
-        int curThread);
+        int curThread,
+        StaticYardMapCache* yardMapCache = nullptr);
 
 public:
-    void SetMainHeading();
-    void ChangeSpeed(float, bool, bool = false);
-	void ChangeHeading(short newHeading);
+	void SetMainHeading(short* deferredScriptDelta = nullptr, bool* deferredCallScript = nullptr);
+	void ChangeSpeed(float, bool, bool = false);
+	void ChangeHeading(short newHeading, short* deferredScriptDelta = nullptr, bool* deferredCallScript = nullptr);
 private:
 	void UpdateSkid();
 	void UpdateControlledDrop();

@@ -31,7 +31,13 @@ public:
 	void Init() override final;
 	void UpdateRange(const float val) override final;
 	void UpdateWantedDir() override final { wantedDir = GetWantedDir(currentTargetPos - aimFromPos); }
+	float3 ComputeWantedDirMT(const float3& targetPos, bool& outCacheMiss) const override final;
+	void CommitWantedDirCache(const float3& targetVec, const float3& launchDir) override final {
+		lastTargetVec = targetVec;
+		lastLaunchDir = launchDir;
+	}
 	void SlowUpdate() override final;
+	SlowUpdatePreResult SlowUpdatePreAutoTarget() override final;
 
 	float GetRange2D(float ydiff, float rbFac, float hbFac) const { return (GetStaticRange2D({range, ydiff}, {projectileSpeed, gravity}, {rbFac, hbFac})); }
 	float GetRange2D(float boost, float ydiff) const override final { return (GetRange2D(ydiff, rangeBoostFactor, heightBoostFactor)) + boost; }

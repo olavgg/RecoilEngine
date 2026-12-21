@@ -607,7 +607,7 @@ static int GetSolidObjectBlocking(lua_State* L, const CSolidObject* o)
 
 static inline CUnit* ParseRawUnit(lua_State* L, const char* caller, int index)
 {
-	if (!lua_isnumber(L, index)) {
+	if (!lua_israwnumber(L, index) && !lua_isnumber(L, index)) [[unlikely]] {
 		luaL_error(L, "[%s] unitID (arg #%d) not a number\n", caller, index);
 		return nullptr;
 	}
@@ -619,8 +619,11 @@ static inline const CUnit* ParseUnit(lua_State* L, const char* caller, int index
 {
 	const CUnit* unit = ParseRawUnit(L, caller, index);
 
-	if (unit == nullptr)
+	if (unit == nullptr) [[unlikely]]
 		return nullptr;
+
+	if (CLuaHandle::GetHandleFullRead(L)) [[likely]]
+		return unit;
 
 	// include the vistest for LuaUnsyncedRead
 	if (!LuaUtils::IsUnitVisible(L, unit))
@@ -633,8 +636,11 @@ static inline const CUnit* ParseAllyUnit(lua_State* L, const char* caller, int i
 {
 	const CUnit* unit = ParseRawUnit(L, caller, index);
 
-	if (unit == nullptr)
+	if (unit == nullptr) [[unlikely]]
 		return nullptr;
+
+	if (CLuaHandle::GetHandleFullRead(L)) [[likely]]
+		return unit;
 
 	if (!LuaUtils::IsAllyUnit(L, unit))
 		return nullptr;
@@ -646,8 +652,11 @@ static inline const CUnit* ParseInLosUnit(lua_State* L, const char* caller, int 
 {
 	const CUnit* unit = ParseRawUnit(L, caller, index);
 
-	if (unit == nullptr)
+	if (unit == nullptr) [[unlikely]]
 		return nullptr;
+
+	if (CLuaHandle::GetHandleFullRead(L)) [[likely]]
+		return unit;
 
 	if (!LuaUtils::IsUnitInLos(L, unit))
 		return nullptr;
@@ -660,8 +669,11 @@ static inline const CUnit* ParseTypedUnit(lua_State* L, const char* caller, int 
 {
 	const CUnit* unit = ParseRawUnit(L, caller, index);
 
-	if (unit == nullptr)
+	if (unit == nullptr) [[unlikely]]
 		return nullptr;
+
+	if (CLuaHandle::GetHandleFullRead(L)) [[likely]]
+		return unit;
 
 	if (!LuaUtils::IsUnitTyped(L, unit))
 		return nullptr;
@@ -670,9 +682,9 @@ static inline const CUnit* ParseTypedUnit(lua_State* L, const char* caller, int 
 }
 
 
-static const CFeature* ParseFeature(lua_State* L, const char* caller, int index)
+static inline const CFeature* ParseFeature(lua_State* L, const char* caller, int index)
 {
-	if (!lua_isnumber(L, index)) {
+	if (!lua_israwnumber(L, index) && !lua_isnumber(L, index)) [[unlikely]] {
 		luaL_error(L, "[%s] featureID (arg #%d) not a number\n", caller, index);
 		return nullptr;
 	}

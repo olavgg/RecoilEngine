@@ -44,19 +44,48 @@ static void GetRectangleCollisionVolume(const SRectangle& r, CollisionVolume& v,
 	v.InitShape(vScales, ZeroVector, CV::COLVOL_TYPE_BOX, CV::COLVOL_HITTEST_CONT, CV::COLVOL_AXIS_Y);
 }
 
+void QTPFS::PathCache::BuildLayerPathIndex(size_t numLayers) {
+	RECOIL_DETAILED_TRACY_ZONE;
+	if (layerPaths.size() != numLayers)
+		layerPaths.resize(numLayers);
+
+	for (auto& entries : layerPaths) {
+		entries.clear();
+	}
+
+	auto pathView = registry.view<IPath>();
+	if (pathView.empty())
+		return;
+
+	for (auto entity : pathView) {
+		if (registry.any_of<PathIsTemp>(entity))
+			continue;
+
+		IPath* path = &pathView.get<IPath>(entity);
+		if (path->GetOwner() == nullptr)
+			continue;
+
+		const int pathType = path->GetPathType();
+		assert(static_cast<size_t>(pathType) < layerPaths.size());
+
+		const float3& mins = path->GetBoundingBoxMins();
+		const float3& maxs = path->GetBoundingBoxMaxs();
+		layerPaths[pathType].push_back({entity, path, mins.x, mins.z, maxs.x, maxs.z});
+	}
+}
+
 bool QTPFS::PathCache::MarkDeadPaths(const SRectangle& r, const NodeLayer& nodeLayer) {
 	RECOIL_DETAILED_TRACY_ZONE;
-	auto pathView = registry.view<IPath>(/*entt::exclude<PathIsDirty>*/);
-	if (pathView.empty())
+	// get root node - get layer as input, not the pathType
+	const int pathType = nodeLayer.GetNodelayer();
+	const auto& entries = layerPaths[pathType];
+	if (entries.empty())
 		return false;
 
 	// Used only for raw paths.
 	CollisionVolume rv;
 	float3 rm;
 	GetRectangleCollisionVolume(r, rv, rm);
-
-	// get root node - get layer as input, not the pathType
-	int pathType = nodeLayer.GetNodelayer();
 
 	// create virtual node
 	const QTPFS::INode* rootNode = nodeLayer.GetRootNode(r.x1, r.z1);
@@ -68,38 +97,20 @@ bool QTPFS::PathCache::MarkDeadPaths(const SRectangle& r, const NodeLayer& nodeL
 	const uint32_t damageDepthShift = (QTPFS::QTNode::MAX_DEPTH - damageDepth) * QTPFS_NODE_NUMBER_SHIFT_STEP;
 	const uint32_t damageDepthMask = (-1U) << (damageDepthShift);
 
-	// if (nodeLayer.GetNodelayer() == 16)
-	// 	LOG("%s: area damaged [%d,%d]-[%d,%d]: %x", __func__
-	// 		, r.x1, r.z1, r.x2, r.z2, damagedNodeNumber);
-
 	// "mark" any live path crossing the area of a terrain
 	// deformation, for which some or all of its waypoints
 	// might now be invalid and need to be recomputed
 
 	bool pathWasChecked = false;
-	auto testNodeDamage = [/*&testPathIntersect,*/ &nodeLayer, damagedNodeNumber, damageDepthMask, damageWidth, &pathWasChecked, &r]
+	auto testNodeDamage = [&nodeLayer, damagedNodeNumber, damageDepthMask, damageWidth, &pathWasChecked, &r]
 			( const QTPFS::IPath::PathNodeData& node
 			, const IPath* path
 			, int i
 			) {
-		// if (path->GetID() == 357564596) {
-		// 	LOG("%s: %d does [%x] overlap [%x] %d ?", __func__, i
-		// 		, damagedNodeNumber
-		// 		, node.nodeNumber
-		// 		, node.nodeId);
-
-		// 	LOG("%s: %d [%d,%d][%d,%d] overlaps %d [%d,%d][%d,%d]", __func__, i
-		// 		, r.x1, r.z1, r.x2, r.z2
-		// 		, node.nodeId
-		// 		, node.xmin, node.zmin, node.xmax, node.zmax);
-		// }
-
 		pathWasChecked = false;
 		int nodeWidth = node.xmax - node.xmin;
 		if (nodeWidth <= damageWidth) {
 			bool nodesOverlap = ( damagedNodeNumber == (node.nodeNumber & damageDepthMask) );
-			// if (path->GetID() == 290455867)
-				// LOG("Damage mask=%x nodesOverlap=%d", damageDepthMask, int(nodesOverlap));
 			return nodesOverlap;
 		} else {
 			// the rect is sized to either 16x16 or the size of the quad it is in, so if the current node is bigger
@@ -109,32 +120,20 @@ bool QTPFS::PathCache::MarkDeadPaths(const SRectangle& r, const NodeLayer& nodeL
 		}
 	};
 
-	// go in reverse so that entries can be removed without impacting the loop.
-	for (auto entity : pathView) {
-		// if (deadPaths.contains(it->first)) continue; // ... so we don't need this
+	const float rectMinX = static_cast<float>(r.x1 * SQUARE_SIZE);
+	const float rectMinZ = static_cast<float>(r.z1 * SQUARE_SIZE);
+	const float rectMaxX = static_cast<float>(r.x2 * SQUARE_SIZE);
+	const float rectMaxZ = static_cast<float>(r.z2 * SQUARE_SIZE);
 
-		// LOG("%s: %x is Dirty=%d", __func__, (int)entity, (int)registry.all_of<PathIsDirty>(entity));
-
-		// if (registry.any_of<PathIsDirty, PathSearchRef>(entity)) { continue; }
-
-		// path hasn't been built yet.
-		if (registry.any_of<PathIsTemp>(entity)) { continue; }
-
-		IPath* path = &pathView.get<IPath>(entity);
-
-		if (path->GetOwner() == nullptr) { continue; }
-		if (path->GetPathType() != pathType) { continue; }
-
-		// LOG("%s: %x is processing", __func__, (int)entity);
-
-		const float3& pathMins = path->GetBoundingBoxMins();
-		const float3& pathMaxs = path->GetBoundingBoxMaxs();
-
+	for (const LayerPathEntry& entry : entries) {
 		// if rectangle does not overlap bounding-box, skip this path
-		if ((r.x2 * SQUARE_SIZE) < pathMins.x) { continue; }
-		if ((r.z2 * SQUARE_SIZE) < pathMins.z) { continue; }
-		if ((r.x1 * SQUARE_SIZE) > pathMaxs.x) { continue; }
-		if ((r.z1 * SQUARE_SIZE) > pathMaxs.z) { continue; }
+		if (rectMaxX < entry.minX) { continue; }
+		if (rectMaxZ < entry.minZ) { continue; }
+		if (rectMinX > entry.maxX) { continue; }
+		if (rectMinZ > entry.maxZ) { continue; }
+
+		const QTPFS::entity entity = entry.entity;
+		IPath* path = entry.path;
 
 		auto& pathNodeList = path->GetNodeList();
 		bool intersectsQuads = false;

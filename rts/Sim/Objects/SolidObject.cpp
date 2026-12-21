@@ -83,6 +83,11 @@ CR_REG_METADATA(CSolidObject,
 
 	CR_MEMBER(buildFacing),
 	CR_MEMBER(modParams),
+	CR_IGNORED(cachedPrevTraPos),
+	CR_IGNORED(cachedPrevTraRight),
+	CR_IGNORED(cachedPrevTraUp),
+	CR_IGNORED(cachedPrevTraFront),
+	CR_IGNORED(cachedPrevTraValid),
 
 	CR_POSTLOAD(PostLoad)
 ))
@@ -239,10 +244,21 @@ void CSolidObject::Block()
 	if (!HasCollidableStateBit(CSTATE_BIT_SOLIDOBJECTS))
 		return;
 
-	if (IsBlocking() && !BlockMapPosChanged())
-		return;
+	if (IsBlocking()) {
+		if (!BlockMapPosChanged())
+			return;
 
-	UnBlock();
+		if (GetBlockMap() == nullptr && GetMapPosStatic(pos, xsize, zsize) == mapPos) {
+			if (FootPrintOnGround()) {
+				groundBlockingObjectMap.ReblockSamePos(this);
+				return;
+			}
+			UnBlock();
+			return;
+		}
+
+		UnBlock();
+	}
 
 	// only block when `touching` the ground
 	if (FootPrintOnGround()) {
@@ -393,11 +409,13 @@ float3 CSolidObject::GetDragAccelerationVec(float atmosphericDensity, float wate
 float3 CSolidObject::GetWantedUpDir(bool useGroundNormal, bool useObjectNormal, float dirSmoothing) const
 {
 	RECOIL_DETAILED_TRACY_ZONE;
-	const float3 groundUp = CGround::GetSmoothNormal(pos.x, pos.z);
 	const float3 curUpDir = float3{updir};
-	const float3 objectUp = mix(UpVector, curUpDir, useObjectNormal);
-	const float3 targetUp = mix(objectUp, groundUp, useGroundNormal);
-	const float3 wantedUp = mix(targetUp, curUpDir, dirSmoothing).Normalize();
+	const float3 targetUp = useGroundNormal
+		? CGround::GetSmoothNormal(pos.x, pos.z)
+		: (useObjectNormal ? curUpDir : UpVector);
+	const float3 wantedUp = (dirSmoothing != 0.0f)
+		? mix(targetUp, curUpDir, dirSmoothing).Normalize()
+		: float3(targetUp).Normalize();
 
 	return wantedUp;
 }
@@ -469,11 +487,31 @@ void CSolidObject::CondUpdatePrevTransform()
 
 void CSolidObject::UpdatePrevFrameTransform()
 {
-	for (auto& lmp : localModel.pieces) {
-		lmp.SavePrevModelSpaceTransform();
+	if (localModel.IsPrevPieceTraDirty()) {
+		bool anyChanged = false;
+		for (auto& lmp : localModel.pieces) {
+			anyChanged |= lmp.SavePrevModelSpaceTransformIfChanged();
+		}
+		if (!anyChanged)
+			localModel.ClearPrevPieceTraDirty();
 	}
 
-	preFrameTra = Transform{ CQuaternion::MakeFrom(GetTransformMatrix(true)), pos };
+	auto exactEq = [](const float3& a, const float3& b) {
+		return a.x == b.x && a.y == b.y && a.z == b.z;
+	};
+	if (!cachedPrevTraValid
+	 || !exactEq(pos, cachedPrevTraPos)
+	 || !exactEq(frontdir, cachedPrevTraFront)
+	 || !exactEq(updir, cachedPrevTraUp)
+	 || !exactEq(rightdir, cachedPrevTraRight))
+	{
+		preFrameTra = Transform{ CQuaternion::MakeFrom(GetTransformMatrix(true)), pos };
+		cachedPrevTraPos = pos;
+		cachedPrevTraRight = rightdir;
+		cachedPrevTraUp = updir;
+		cachedPrevTraFront = frontdir;
+		cachedPrevTraValid = true;
+	}
 }
 
 void CSolidObject::ForcedSpin(const float3& zdir)

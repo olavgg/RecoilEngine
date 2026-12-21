@@ -209,13 +209,14 @@ Transform S3DModelPiece::ComposeTransform(const float3& t, const float3& r, floa
 	//   ORDER MATTERS (T(baked + script) * R(baked) * R(script) * S(baked))
 	//   translating + rotating + scaling is faster than matrix-multiplying
 	//   m is identity so m.SetPos(t)==m.Translate(t) but with fewer instrs
+	const CQuaternion scriptRot = CQuaternion::FromEulerYPRNeg(-r);
+	if likely(!bakedTransform.has_value())
+		return Transform(scriptRot, t, s);
+
 	Transform tra;
 	tra.t = t;
-
-	if (bakedTransform.has_value())
-		tra *= bakedTransform.value();
-
-	tra *= Transform(CQuaternion::FromEulerYPRNeg(-r), ZeroVector, s);
+	tra *= bakedTransform.value();
+	tra *= Transform(scriptRot, ZeroVector, s);
 	return tra;
 }
 

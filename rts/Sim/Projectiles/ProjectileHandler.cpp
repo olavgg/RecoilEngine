@@ -1,6 +1,8 @@
 /* This file is part of the Spring engine (GPL v2 or later), see LICENSE.html */
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 
 #include "Projectile.h"
 #include "ProjectileHandler.h"
@@ -8,10 +10,12 @@
 #include "Game/GlobalUnsynced.h"
 #include "Game/TraceRay.h"
 #include "Map/Ground.h"
+#include "Map/ReadMap.h"
 #include "Rendering/GlobalRendering.h"
 #include "Rendering/GroundFlash.h"
 #include "Sim/Features/Feature.h"
 #include "Sim/Features/FeatureDef.h"
+#include "Sim/Features/FeatureHandler.h"
 #include "Sim/Misc/CollisionHandler.h"
 #include "Sim/Misc/CollisionVolume.h"
 #include "Sim/Misc/GlobalSynced.h"
@@ -73,9 +77,64 @@ CProjectileHandler projectileHandler;
 
 
 
+namespace {
+	// Unsynced projectiles (particles) almost always have checkCol == false.
+	// Tracking whether any active or newly added unsynced projectile has checkCol == true
+	// avoids scanning tens of thousands of non-colliding particles every frame.
+	static std::atomic<bool> sHasUnsyncedCheckCol{false};
+	static std::vector<CProjectile*> sUnsyncedNewSinceUpdate;
+
+	static bool AnyUnsyncedCheckCol()
+	{
+		if (sHasUnsyncedCheckCol.load(std::memory_order_relaxed))
+			return true;
+
+		for (const CProjectile* p : sUnsyncedNewSinceUpdate) {
+			if unlikely(!p->deleteMe && p->checkCol) {
+				sHasUnsyncedCheckCol.store(true, std::memory_order_relaxed);
+				sUnsyncedNewSinceUpdate.clear();
+				return true;
+			}
+		}
+
+		sUnsyncedNewSinceUpdate.clear();
+		return false;
+	}
+
+	static int sUnsyncedParticleCount = 0;
+	static int sFlyingPieceDrawCalls = 0;
+	static bool sUnsyncedNeedsFullActionScan = false;
+	static std::array<std::vector<CProjectile*>, ThreadPool::MAX_THREADS> sUnsyncedPendingDeletes;
+
+	struct SyncedColCandidate {
+		enum Type : uint8_t {
+			NONE = 0,
+			UNIT = 1,
+			FEATURE = 2,
+			FALLBACK = 3,
+		};
+
+		Type type = NONE;
+		short hitObjHeading = 0;
+		CUnit* unit = nullptr;
+		CFeature* feature = nullptr;
+		float3 ppos0;
+		float3 pspeed;
+		float3 hitObjPos;
+		CollisionQuery cq;
+	};
+}
+
 void CProjectileHandler::Init()
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+	sHasUnsyncedCheckCol.store(false, std::memory_order_relaxed);
+	sUnsyncedNewSinceUpdate.clear();
+	sUnsyncedParticleCount = 0;
+	sFlyingPieceDrawCalls = 0;
+	sUnsyncedNeedsFullActionScan = false;
+	for (auto& vec : sUnsyncedPendingDeletes)
+		vec.clear();
 	currentNanoParticles = 0;
 	frameCurrentParticles = 0;
 	frameProjectileCounts[false] = 0;
@@ -137,6 +196,14 @@ void CProjectileHandler::Kill()
 	}
 
 	CCollisionHandler::PrintStats();
+
+	sHasUnsyncedCheckCol.store(false, std::memory_order_relaxed);
+	sUnsyncedNewSinceUpdate.clear();
+	sUnsyncedParticleCount = 0;
+	sFlyingPieceDrawCalls = 0;
+	sUnsyncedNeedsFullActionScan = false;
+	for (auto& vec : sUnsyncedPendingDeletes)
+		vec.clear();
 }
 
 
@@ -172,27 +239,84 @@ void CProjectileHandler::UpdateProjectilesImpl()
 	//   we can't use iterators here because ProjectileCreated
 	//   and ProjectileDestroyed events may add new projectiles
 	//   to the container!
-	for (size_t i = 0; i < pc.size(); /*no-op*/) {
-		CProjectile* p = pc[i];
+	if constexpr (!synced) {
+		SCOPED_TIMER("Sim::Projectiles::Upd::UnsyncAct");
+		const int numThreads = ThreadPool::GetNumThreads();
+		if unlikely(sUnsyncedNeedsFullActionScan) {
+			sUnsyncedNeedsFullActionScan = false;
+			for (int t = 0; t < numThreads; ++t)
+				sUnsyncedPendingDeletes[t].clear();
 
-		assert(p != nullptr);
-		assert(p->synced == synced);
+			if (pc.size() >= 256) {
+				static std::array<std::vector<CProjectile*>, ThreadPool::MAX_THREADS> threadActionProjs;
+				for (int t = 0; t < numThreads; ++t)
+					threadActionProjs[t].clear();
+
+				for_mt_chunk(0, pc.size(), [&pc](const int i) {
+					CProjectile* p = pc[i];
+					assert(p != nullptr);
+					assert(!p->synced);
+					if unlikely(p->createMe || p->deleteMe)
+						threadActionProjs[ThreadPool::GetThreadNum()].push_back(p);
+				}, 1, 128);
+
+				for (int t = 0; t < numThreads; ++t) {
+					for (CProjectile* p : threadActionProjs[t]) {
+						if (p->createMe)
+							CreateProjectile(p);
+						if (p->deleteMe)
+							DestroyProjectile(p);
+					}
+				}
+			} else {
+				for (size_t i = 0; i < pc.size(); /*no-op*/) {
+					CProjectile* p = pc[i];
+					assert(p != nullptr);
+					assert(!p->synced);
+					if (p->createMe)
+						CreateProjectile(p);
+					if (p->deleteMe) {
+						DestroyProjectile(p);
+						continue;
+					}
+					++i;
+				}
+			}
+		} else {
+			for (int t = 0; t < numThreads; ++t) {
+				for (CProjectile* p : sUnsyncedPendingDeletes[t]) {
+					if (p->createMe)
+						CreateProjectile(p);
+					if (p->deleteMe)
+						DestroyProjectile(p);
+				}
+				sUnsyncedPendingDeletes[t].clear();
+			}
+		}
+	} else {
+		SCOPED_TIMER("Sim::Projectiles::Upd::SyncAct");
+		for (size_t i = 0; i < pc.size(); /*no-op*/) {
+			CProjectile* p = pc[i];
+
+			assert(p != nullptr);
+			assert(p->synced == synced);
 #ifdef USING_CREG
-		assert(p->synced == !!(p->GetClass()->flags & creg::CF_Synced));
+			assert(p->synced == !!(p->GetClass()->flags & creg::CF_Synced));
 #endif
 
-		// (delayed) creation for projectiles added after CheckCollisions()
-		if (p->createMe)
-			CreateProjectile(p);
+			// (delayed) creation for projectiles added after CheckCollisions()
+			if (p->createMe)
+				CreateProjectile(p);
 
-		// deletion (FIXME: move outside of loop)
-		if (p->deleteMe) {
-			DestroyProjectile(p);
-			continue;
+			// deletion (FIXME: move outside of loop)
+			if (p->deleteMe) {
+				DestroyProjectile(p);
+				continue;
+			}
+
+			// neither
+			++i;
 		}
-
-		// neither
-		++i;
 	}
 
 	// WARNING: same as above but for p->Update()
@@ -213,15 +337,60 @@ void CProjectileHandler::UpdateProjectilesImpl()
 	}
 	else {
 		SCOPED_TIMER("Sim::Projectiles::UpdateUnsyncedMT");
-		for_mt_chunk(0, pc.size(), [&pc](int i) {
+		sUnsyncedNewSinceUpdate.clear();
+		sHasUnsyncedCheckCol.store(false, std::memory_order_relaxed);
+
+		if (pc.empty()) {
+			sUnsyncedParticleCount = 0;
+			return;
+		}
+
+		if (pc.size() < 256u) {
+			bool hasCheckCol = false;
+			int totalParticles = 0;
+			auto& delVec = sUnsyncedPendingDeletes[0];
+			for (size_t i = 0, n = pc.size(); i < n; ++i) {
+				CProjectile* p = pc[i];
+				assert(p != nullptr);
+				MAPPOS_SANITY_CHECK(p->pos);
+				p->PreUpdate();
+				p->Update();
+				if unlikely(p->checkCol)
+					hasCheckCol = true;
+				if unlikely(p->deleteMe)
+					delVec.push_back(p);
+				totalParticles += p->GetProjectilesCount();
+				MAPPOS_SANITY_CHECK(p->pos);
+			}
+			if (hasCheckCol)
+				sHasUnsyncedCheckCol.store(true, std::memory_order_relaxed);
+			sUnsyncedParticleCount = totalParticles;
+			return;
+		}
+
+		struct alignas(64) PaddedInt { int value = 0; };
+		std::array<PaddedInt, ThreadPool::MAX_THREADS> threadParticleCounts{};
+
+		for_mt_chunk(0, pc.size(), [&pc, &threadParticleCounts](int i) {
 			CProjectile* p = pc[i];
 			assert(p != nullptr);
 
 			MAPPOS_SANITY_CHECK(p->pos);
 			p->PreUpdate();
 			p->Update();
+			if unlikely(p->checkCol)
+				sHasUnsyncedCheckCol.store(true, std::memory_order_relaxed);
+			if unlikely(p->deleteMe)
+				sUnsyncedPendingDeletes[ThreadPool::GetThreadNum()].push_back(p);
+			threadParticleCounts[ThreadPool::GetThreadNum()].value += p->GetProjectilesCount();
 			MAPPOS_SANITY_CHECK(p->pos);
-		});
+		}, 1, 128);
+
+		int totalUnsyncedParticles = 0;
+		const int numThreads = ThreadPool::GetNumThreads();
+		for (int t = 0; t < numThreads; ++t)
+			totalUnsyncedParticles += threadParticleCounts[t].value;
+		sUnsyncedParticleCount = totalUnsyncedParticles;
 	}
 }
 
@@ -337,6 +506,7 @@ void CProjectileHandler::Update()
 		UPDATE_PTR_CONTAINER(groundFlashes);
 
 		// flying pieces; sort these every now and then
+		int flyingDrawCalls = 0;
 		for (int modelType = 0; modelType < MODELTYPE_CNT; ++modelType) {
 			auto& fpc = flyingPieces[modelType];
 
@@ -345,18 +515,20 @@ void CProjectileHandler::Update()
 			if (resortFlyingPieces[modelType]) {
 				std::stable_sort(fpc.begin(), fpc.end());
 			}
+
+			for (const auto& fp : fpc) {
+				flyingDrawCalls += static_cast<int>(fp.GetDrawCallCount());
+			}
 		}
+		sFlyingPieceDrawCalls = flyingDrawCalls;
 	}
 
 	// precache part of particles count calculation that else becomes very heavy
 	{
 		ZoneScopedNC("ProjectileHandler::CountParticles", tracy::Color::Goldenrod);
-		frameCurrentParticles = 0;
+		frameCurrentParticles = sUnsyncedParticleCount;
 
 		for (const CProjectile* p : projectiles[true]) {
-			frameCurrentParticles += p->GetProjectilesCount();
-		}
-		for (const CProjectile* p : projectiles[false]) {
 			frameCurrentParticles += p->GetProjectilesCount();
 		}
 
@@ -374,8 +546,12 @@ void CProjectileHandler::AddProjectile(CProjectile* p)
 
 	if (p->synced)
 		p->id = static_cast<int>(projectiles[true ].Add(p, rngFuncs[true]));
-	else
+	else {
 		p->id = static_cast<int>(projectiles[false].Add(p)); //don't bother with shuffling unsynced ids 
+		sUnsyncedNewSinceUpdate.push_back(p);
+		if unlikely(p->deleteMe)
+			sUnsyncedNeedsFullActionScan = true;
+	}
 
 	if (p->synced) {
 		ASSERT_SYNCED(freeIDs.size());
@@ -383,6 +559,11 @@ void CProjectileHandler::AddProjectile(CProjectile* p)
 	}
 
 	CreateProjectile(p);
+}
+
+void CProjectileHandler::NotifyUnsyncedDelete()
+{
+	sUnsyncedNeedsFullActionScan = true;
 }
 
 
@@ -566,16 +747,308 @@ void CProjectileHandler::CheckShieldCollisions(
 	}
 }
 
+static SyncedColCandidate FindSyncedCollisionCandidateMT(int threadNum, CProjectile* p)
+{
+	SyncedColCandidate cand;
+	const float3 ppos0 = p->pos;
+	const float3 ppos1 = p->pos + p->speed;
+	const float radius = p->speed.w + p->radius;
+	cand.ppos0 = ppos0;
+	cand.pspeed = p->speed;
+
+	QuadFieldQuery qfQuery;
+	qfQuery.threadOwner = threadNum;
+	quadField.GetQuads(qfQuery, ppos0, radius);
+
+	const bool singleQuad = (qfQuery.quads->size() == 1);
+	const int tempNum = singleQuad ? 0 : gs->GetMtTempNum(threadNum);
+
+	if (p->weapon) {
+		CWeaponProjectile* wpro = static_cast<CWeaponProjectile*>(p);
+		const unsigned int interceptType = wpro->GetWeaponDef()->interceptedByShieldType;
+
+		if (interceptType != 0) {
+			const unsigned int projAllyTeam = p->GetAllyteamID();
+			CollisionQuery cq;
+
+			for (const int qi: *qfQuery.quads) {
+				for (CPlasmaRepulser* r: quadField.GetQuad(qi).repulsers) {
+					const float totRad = radius + r->collisionVolume.GetBoundingRadius();
+					if (ppos0.SqDistance(r->weaponMuzzlePos) >= (totRad * totRad))
+						continue;
+					if (!r->CanIntercept(interceptType, projAllyTeam))
+						continue;
+
+					const float3 rpvec  = ppos0 - ppos1;
+					const float3 rppos0 = ppos0 + rpvec * r->GetDeltaDist();
+					const float3 cvpos  = r->weaponMuzzlePos - r->owner->relMidPos;
+
+					if (!CCollisionHandler::DetectHit(r->owner, &r->collisionVolume, CMatrix44f{cvpos}, rppos0, ppos1, &cq))
+						continue;
+					if (cq.InsideHit() && r->IgnoreInteriorHit(wpro))
+						continue;
+
+					cand.type = SyncedColCandidate::FALLBACK;
+					return cand;
+				}
+			}
+		}
+	}
+
+	const CUnit* owner = p->owner();
+
+	for (const int qi: *qfQuery.quads) {
+		for (CUnit* u: quadField.GetQuad(qi).units) {
+			if (!singleQuad) {
+				if (u->mtTempNum[threadNum] == tempNum)
+					continue;
+				u->mtTempNum[threadNum] = tempNum;
+			}
+
+			const auto* colvol = &u->collisionVolume;
+			const float totRad = radius + colvol->GetBoundingRadius();
+			if (ppos0.SqDistance(colvol->GetWorldSpacePos(u)) >= (totRad * totRad))
+				continue;
+			if (u == owner)
+				continue;
+			if (!u->HasCollidableStateBit(CSolidObject::CSTATE_BIT_PROJECTILES))
+				continue;
+			if (!CheckProjectileCollisionFlags(p, u))
+				continue;
+
+			if (CCollisionHandler::DetectHit(u, u->GetTransformMatrix(true), ppos0, ppos1, &cand.cq)) {
+				cand.type = SyncedColCandidate::UNIT;
+				cand.unit = u;
+				cand.hitObjPos = u->pos;
+				cand.hitObjHeading = u->heading;
+				return cand;
+			}
+		}
+	}
+
+	if ((p->GetCollisionFlags() & Collision::NOFEATURES) == 0) {
+		for (const int qi: *qfQuery.quads) {
+			for (CFeature* f: quadField.GetQuad(qi).features) {
+				if (!singleQuad) {
+					if (f->mtTempNum[threadNum] == tempNum)
+						continue;
+					f->mtTempNum[threadNum] = tempNum;
+				}
+
+				const auto* colvol = &f->collisionVolume;
+				const float totRad = radius + colvol->GetBoundingRadius();
+				if (ppos0.SqDistance(colvol->GetWorldSpacePos(f)) >= (totRad * totRad))
+					continue;
+				if (!f->HasCollidableStateBit(CSolidObject::CSTATE_BIT_PROJECTILES))
+					continue;
+
+				if (CCollisionHandler::DetectHit(f, f->GetTransformMatrix(true), ppos0, ppos1, &cand.cq)) {
+					cand.type = SyncedColCandidate::FEATURE;
+					cand.feature = f;
+					cand.hitObjPos = f->pos;
+					cand.hitObjHeading = f->heading;
+					return cand;
+				}
+			}
+		}
+	}
+
+	return cand;
+}
+
 void CProjectileHandler::CheckUnitFeatureCollisions(bool synced)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+	if (!synced) {
+		if (!AnyUnsyncedCheckCol())
+			return;
+		sUnsyncedNeedsFullActionScan = true;
+	}
+
 	static std::vector<CUnit*> tempUnits;
 	static std::vector<CFeature*> tempFeatures;
 	static std::vector<CPlasmaRepulser*> tempRepulsers;
 
+	auto& pc = projectiles[synced];
+
+	if (synced && pc.size() >= 64) {
+		const size_t initialSize = pc.size();
+
+		unitHandler.FlushPieceTreeTransforms();
+		featureHandler.FlushPieceTreeTransforms();
+
+		static std::vector<SyncedColCandidate> candidates;
+		candidates.resize(initialSize);
+
+		for_mt_chunk(0, initialSize, [&pc](const int i) {
+			CProjectile* p = pc[i];
+			if (!p->checkCol || p->deleteMe) {
+				candidates[i].type = SyncedColCandidate::NONE;
+				return;
+			}
+
+			candidates[i] = FindSyncedCollisionCandidateMT(ThreadPool::GetThreadNum(), p);
+		}, 1, 16);
+
+		quadField.BeginColMutationTracking();
+
+		for (size_t i = 0; i < initialSize; ++i) {
+			CProjectile* p = pc[i];
+			if (!p->checkCol || p->deleteMe)
+				continue;
+
+			const float searchRadius = p->speed.w + p->radius;
+			const auto& cand = candidates[i];
+			const bool mutatedNear = quadField.HasMutatedColObjNear(p->pos, searchRadius);
+
+			if (!mutatedNear && p->pos == cand.ppos0 && p->speed == cand.pspeed) {
+				if (cand.type == SyncedColCandidate::NONE)
+					continue;
+
+				if (cand.type == SyncedColCandidate::UNIT) {
+					CUnit* unit = cand.unit;
+					if (!unit->isDead
+						&& !unit->quads.empty()
+						&& unit->pos == cand.hitObjPos
+						&& unit->heading == cand.hitObjHeading
+						&& unit->HasCollidableStateBit(CSolidObject::CSTATE_BIT_PROJECTILES)
+						&& CheckProjectileCollisionFlags(p, unit))
+					{
+						const float3 ppos0 = p->pos;
+						if (cand.cq.GetHitPiece() != nullptr)
+							unit->SetLastHitPiece(cand.cq.GetHitPiece(), gs->frameNum, true);
+
+						if (!cand.cq.InsideHit()) {
+							p->SetPosition(cand.cq.GetHitPos());
+							p->Collision(unit);
+							p->SetPosition(ppos0);
+						} else {
+							p->Collision(unit);
+						}
+
+						if (!p->checkCol || p->deleteMe)
+							continue;
+
+						const float3 ppos1 = p->pos + p->speed;
+						quadField.GetUnitsAndFeaturesColVol(ppos0, searchRadius, tempUnits, tempFeatures, nullptr);
+						tempUnits.clear();
+						CheckFeatureCollisions(p, tempFeatures, ppos0, ppos1);
+						tempFeatures.clear();
+						continue;
+					}
+				} else if (cand.type == SyncedColCandidate::FEATURE) {
+					CFeature* feature = cand.feature;
+					if (!feature->deleteMe
+						&& feature->pos == cand.hitObjPos
+						&& feature->heading == cand.hitObjHeading
+						&& feature->HasCollidableStateBit(CSolidObject::CSTATE_BIT_PROJECTILES))
+					{
+						const float3 ppos0 = p->pos;
+						if (cand.cq.GetHitPiece() != nullptr)
+							feature->SetLastHitPiece(cand.cq.GetHitPiece(), gs->frameNum, true);
+
+						if (!cand.cq.InsideHit()) {
+							p->SetPosition(cand.cq.GetHitPos());
+							p->Collision(feature);
+							p->SetPosition(ppos0);
+						} else {
+							p->Collision(feature);
+						}
+						continue;
+					}
+				}
+			}
+
+			const float3 ppos0 = p->pos;
+			const float3 ppos1 = p->pos + p->speed;
+
+			quadField.GetUnitsAndFeaturesColVol(ppos0, searchRadius, tempUnits, tempFeatures, &tempRepulsers);
+
+			CheckShieldCollisions (p, tempRepulsers, ppos0, ppos1); tempRepulsers.clear();
+			CheckUnitCollisions   (p, tempUnits    , ppos0, ppos1); tempUnits.clear();
+			CheckFeatureCollisions(p, tempFeatures , ppos0, ppos1); tempFeatures.clear();
+		}
+
+		quadField.EndColMutationTracking();
+
+		for (size_t i = initialSize; i < pc.size(); ++i) {
+			CProjectile* p = pc[i];
+			if (!p->checkCol || p->deleteMe)
+				continue;
+
+			const float3 ppos0 = p->pos;
+			const float3 ppos1 = p->pos + p->speed;
+
+			quadField.GetUnitsAndFeaturesColVol(ppos0, p->speed.w + p->radius, tempUnits, tempFeatures, &tempRepulsers);
+
+			CheckShieldCollisions (p, tempRepulsers, ppos0, ppos1); tempRepulsers.clear();
+			CheckUnitCollisions   (p, tempUnits    , ppos0, ppos1); tempUnits.clear();
+			CheckFeatureCollisions(p, tempFeatures , ppos0, ppos1); tempFeatures.clear();
+		}
+		return;
+	}
+
+	if (!synced && pc.size() >= 256) {
+		const size_t initialSize = pc.size();
+		static std::array<std::vector<size_t>, ThreadPool::MAX_THREADS> threadCandidates;
+		const int numThreads = ThreadPool::GetNumThreads();
+		for (int t = 0; t < numThreads; ++t) {
+			threadCandidates[t].clear();
+		}
+
+		for_mt_chunk(0, initialSize, [&pc](const int i) {
+			CProjectile* p = pc[i];
+			if (!p->checkCol || p->deleteMe)
+				return;
+
+			const int threadNum = ThreadPool::GetThreadNum();
+			if (p->weapon || quadField.HasUnitsOrFeaturesInColVolMT(threadNum, p->pos, p->speed.w + p->radius)) {
+				threadCandidates[threadNum].push_back(static_cast<size_t>(i));
+			}
+		}, 1, 128);
+
+		static std::vector<size_t> candidates;
+		candidates.clear();
+		for (int t = 0; t < numThreads; ++t) {
+			candidates.insert(candidates.end(), threadCandidates[t].begin(), threadCandidates[t].end());
+		}
+		std::sort(candidates.begin(), candidates.end());
+
+		for (const size_t i : candidates) {
+			CProjectile* p = pc[i];
+			if (!p->checkCol || p->deleteMe)
+				continue;
+
+			const float3 ppos0 = p->pos;
+			const float3 ppos1 = p->pos + p->speed;
+
+			quadField.GetUnitsAndFeaturesColVol(p->pos, p->speed.w + p->radius, tempUnits, tempFeatures, &tempRepulsers);
+
+			CheckShieldCollisions (p, tempRepulsers, ppos0, ppos1); tempRepulsers.clear();
+			CheckUnitCollisions   (p, tempUnits    , ppos0, ppos1); tempUnits.clear();
+			CheckFeatureCollisions(p, tempFeatures , ppos0, ppos1); tempFeatures.clear();
+		}
+
+		for (size_t i = initialSize; i < pc.size(); ++i) {
+			CProjectile* p = pc[i];
+			if (!p->checkCol || p->deleteMe)
+				continue;
+
+			const float3 ppos0 = p->pos;
+			const float3 ppos1 = p->pos + p->speed;
+
+			quadField.GetUnitsAndFeaturesColVol(p->pos, p->speed.w + p->radius, tempUnits, tempFeatures, &tempRepulsers);
+
+			CheckShieldCollisions (p, tempRepulsers, ppos0, ppos1); tempRepulsers.clear();
+			CheckUnitCollisions   (p, tempUnits    , ppos0, ppos1); tempUnits.clear();
+			CheckFeatureCollisions(p, tempFeatures , ppos0, ppos1); tempFeatures.clear();
+		}
+		return;
+	}
+
 	//can't use iterators here, because instructions inside the loop modify projectiles[synced]
-	for (size_t i = 0; i < projectiles[synced].size(); ++i) {
-		CProjectile* p = projectiles[synced][i];
+	for (size_t i = 0; i < pc.size(); ++i) {
+		CProjectile* p = pc[i];
 
 		if (!p->checkCol) continue;
 		if ( p->deleteMe) continue;
@@ -595,28 +1068,22 @@ void CProjectileHandler::CheckUnitFeatureCollisions(bool synced)
 void CProjectileHandler::CheckGroundCollisions(bool synced)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
-	//can't use iterators here, because instructions inside the loop modify projectiles[synced]
-	for (size_t i = 0; i < projectiles[synced].size(); ++i) {
-		CProjectile* p = projectiles[synced][i];
+	if (!synced) {
+		if (!AnyUnsyncedCheckCol())
+			return;
+		sUnsyncedNeedsFullActionScan = true;
+	}
 
+	auto& pc = projectiles[synced];
+
+	auto resolveGroundCollision = [synced](CProjectile* p) {
 		if (!p->checkCol)
-			continue;
-
-		// NOTE:
-		//   if <p> is a MissileProjectile and does not have
-		//   selfExplode set, tbis will cause it to never be
-		//   removed (!)
+			return;
 		if (p->GetCollisionFlags() & Collision::NOGROUND)
-			continue;
-
-		// don't collide with ground yet if last update scheduled a bounce
+			return;
 		if (p->weapon && static_cast<const CWeaponProjectile*>(p)->HasScheduledBounce())
-			continue;
+			return;
 
-		// NOTE:
-		//   don't add p->radius to groundHeight, or most (esp. modelled)
-		//   projectiles will collide with the ground one or more frames
-		//   too early
 		const float& px = p->pos.x;
 		const float& py = p->pos.y;
 		const float& pz = p->pos.z;
@@ -627,10 +1094,9 @@ void CProjectileHandler::CheckGroundCollisions(bool synced)
 		const bool insideWater = (py <= CGround::GetWaterLevel(px, pz));
 
 		if (!belowGround && (!insideWater || p->ignoreWater))
-			continue;
+			return;
 
 		if likely(belowGround) {
-			//ZoneScopedN("CheckGroundCollisions::BG");
 			if likely(p->speed.w > 0 && !p->blockPreciseCol) {
 				const auto& prePos = p->preFrameTra.t;
 				const auto groundDistance = std::clamp(CGround::LineGroundCol(prePos, p->pos, synced), 0.0f, p->speed.w);
@@ -642,6 +1108,62 @@ void CProjectileHandler::CheckGroundCollisions(bool synced)
 		}
 
 		p->Collision();
+	};
+
+	const size_t mtThreshold = synced ? 128u : 256u;
+	if (pc.size() >= mtThreshold) {
+		const size_t initialSize = pc.size();
+		static std::array<std::vector<size_t>, ThreadPool::MAX_THREADS> threadHits;
+		const int numThreads = ThreadPool::GetNumThreads();
+		for (int t = 0; t < numThreads; ++t) {
+			threadHits[t].clear();
+		}
+
+		for_mt_chunk(0, initialSize, [&pc](const int i) {
+			CProjectile* p = pc[i];
+			if (!p->checkCol)
+				return;
+			if (p->GetCollisionFlags() & Collision::NOGROUND)
+				return;
+			if (p->weapon && static_cast<const CWeaponProjectile*>(p)->HasScheduledBounce())
+				return;
+
+			const float px = p->pos.x;
+			const float py = p->pos.y;
+			const float pz = p->pos.z;
+
+			if ((py < CGround::GetHeightReal(px, pz)) || (!p->ignoreWater && (py <= CGround::GetWaterLevel(px, pz)))) {
+				threadHits[ThreadPool::GetThreadNum()].push_back(static_cast<size_t>(i));
+			}
+		}, 1, 128);
+
+		static std::vector<size_t> hits;
+		hits.clear();
+		for (int t = 0; t < numThreads; ++t) {
+			hits.insert(hits.end(), threadHits[t].begin(), threadHits[t].end());
+		}
+		std::sort(hits.begin(), hits.end());
+
+		const uint64_t startHmEpoch = CReadMap::GetSyncedHeightMapEpoch();
+		for (const size_t i : hits) {
+			resolveGroundCollision(pc[i]);
+			if (synced && CReadMap::GetSyncedHeightMapEpoch() != startHmEpoch) {
+				// Heightmap changed (e.g. cratering explosion): finish remaining projectiles linearly
+				for (size_t j = i + 1; j < initialSize; ++j) {
+					resolveGroundCollision(pc[j]);
+				}
+				break;
+			}
+		}
+		for (size_t i = initialSize; i < pc.size(); ++i) {
+			resolveGroundCollision(pc[i]);
+		}
+		return;
+	}
+
+	//can't use iterators here, because instructions inside the loop modify projectiles[synced]
+	for (size_t i = 0; i < pc.size(); ++i) {
+		resolveGroundCollision(pc[i]);
 	}
 }
 
@@ -649,11 +1171,17 @@ void CProjectileHandler::CheckCollisions()
 {
 	SCOPED_TIMER("Sim::Projectiles::Collisions");
 
-	CheckUnitFeatureCollisions(true ); // changes simulation state
-	CheckUnitFeatureCollisions(false); // does not change simulation state
+	{
+		SCOPED_TIMER("Sim::Projectiles::Col::UnitsFeat");
+		CheckUnitFeatureCollisions(true ); // changes simulation state
+		CheckUnitFeatureCollisions(false); // does not change simulation state
+	}
 
-	CheckGroundCollisions(true ); // changes simulation state
-	CheckGroundCollisions(false); // does not change simulation state
+	{
+		SCOPED_TIMER("Sim::Projectiles::Col::Ground");
+		CheckGroundCollisions(true ); // changes simulation state
+		CheckGroundCollisions(false); // does not change simulation state
+	}
 }
 
 
@@ -669,6 +1197,7 @@ void CProjectileHandler::AddFlyingPiece(
 ) {
 	RECOIL_DETAILED_TRACY_ZONE;
 	flyingPieces[modelType].emplace_back(piece, m, pos, speed, pieceParams, renderParams);
+	sFlyingPieceDrawCalls += static_cast<int>(flyingPieces[modelType].back().GetDrawCallCount());
 	resortFlyingPieces[modelType] = true;
 }
 
@@ -779,7 +1308,7 @@ float CProjectileHandler::GetParticleSaturation(bool randomized) const
 	// i.e. when there are rockets that spam CEGs this gives smaller CEGs still a chance
 	const float total = std::max(1.0f, maxParticles * 1.0f);
 	const float fract = curParticles / total;
-	const float rmult = 1.0f + (int(randomized) * 0.3f * guRNG.NextFloat());
+	const float rmult = randomized ? (1.0f + 0.3f * guRNG.NextFloat()) : 1.0f;
 
 	return (fract * rmult);
 }
@@ -800,11 +1329,7 @@ int CProjectileHandler::GetCurrentParticles() const
 	frameProjectileCounts[false] = projectiles[false].size();
 
 	int partCount = frameCurrentParticles;
-	for (const auto& c: flyingPieces) {
-		for (const auto& fp: c) {
-			partCount += fp.GetDrawCallCount();
-		}
-	}
+	partCount += sFlyingPieceDrawCalls;
 	partCount += groundFlashes.size();
 	return partCount;
 }

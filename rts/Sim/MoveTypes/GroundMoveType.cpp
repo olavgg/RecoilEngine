@@ -44,6 +44,11 @@
 
 #include "System/Misc/TracyDefs.h"
 
+#include <bit>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+
 // #define PATHING_DEBUG
 
 #ifdef PATHING_DEBUG
@@ -679,6 +684,91 @@ void CGroundMoveType::UpdatePreCollisions()
 
 	reversing = UpdateOwnerSpeed(math::fabs(oldSpeed), math::fabs(newSpeed), newSpeed);
 	oldSpeed = newSpeed = 0.f;
+}
+
+uint8_t CGroundMoveType::UpdatePreCollisionsMT()
+{
+	RECOIL_DETAILED_TRACY_ZONE;
+	ASSERT_SYNCED(owner->pos);
+	ASSERT_SYNCED(owner->heading);
+	ASSERT_SYNCED(currWayPoint);
+	ASSERT_SYNCED(nextWayPoint);
+
+	if (resultantForces.SqLength() > 0.f)
+		owner->Move(resultantForces, true);
+
+	SyncWaypoints();
+
+	if (deletePathId != 0 || pathingArrived || pathingFailed)
+		return PRECOL_FULL_ST_TAIL;
+
+	if (owner->GetTransporter() != nullptr)
+		return (!owner->pos.IsInBounds() && (owner->speed.w > MAX_UNIT_SPEED)) ? PRECOL_OOB_KILL : PRECOL_NONE;
+
+	if (owner->IsSkidding() || owner->IsFalling())
+		return PRECOL_FULL_ST_TAIL;
+
+	if (OnSlope(1.0f)) {
+		owner->UpdatePhysicalStateBit(CSolidObject::PSTATE_BIT_SKIDDING, true);
+		return PRECOL_RUN_SKID;
+	}
+
+	const float oldSpeedAbs = math::fabs(oldSpeed);
+	const float newSpeedAbs = math::fabs(newSpeed);
+	const bool oldSpeedAbsGTZ = (oldSpeedAbs > 0.01f);
+	const bool newSpeedAbsGTZ = (newSpeedAbs > 0.01f);
+
+	if (oldSpeedAbsGTZ != newSpeedAbsGTZ)
+		return PRECOL_FULL_ST_TAIL;
+
+	owner->UpdatePhysicalStateBit(CSolidObject::PSTATE_BIT_MOVING, newSpeedAbsGTZ);
+	currentSpeed = newSpeedAbs;
+	deltaSpeed = 0.0f;
+	reversing = (newSpeed < 0.0f);
+	oldSpeed = newSpeed = 0.f;
+
+	return (!owner->pos.IsInBounds() && (owner->speed.w > MAX_UNIT_SPEED)) ? PRECOL_OOB_KILL : PRECOL_NONE;
+}
+
+void CGroundMoveType::FinishUpdatePreCollisionsST(uint8_t flags)
+{
+	RECOIL_DETAILED_TRACY_ZONE;
+	if ((flags & PRECOL_FULL_ST_TAIL) != 0) {
+		if (deletePathId != 0) {
+			pathManager->DeletePath(deletePathId);
+			deletePathId = 0;
+		}
+
+		if (pathingArrived) {
+			Arrived(false);
+			pathingArrived = false;
+		}
+
+		if (pathingFailed) {
+			Fail(false);
+			pathingFailed = false;
+		}
+
+		pathManager->UpdatePath(owner, pathID);
+
+		if (owner->GetTransporter() == nullptr) {
+			owner->UpdatePhysicalStateBit(CSolidObject::PSTATE_BIT_SKIDDING, owner->IsSkidding() || OnSlope(1.0f));
+
+			if (owner->IsSkidding()) {
+				UpdateSkid();
+			} else if (owner->IsFalling()) {
+				UpdateControlledDrop();
+			} else {
+				reversing = UpdateOwnerSpeed(math::fabs(oldSpeed), math::fabs(newSpeed), newSpeed);
+				oldSpeed = newSpeed = 0.f;
+			}
+		}
+	} else if ((flags & PRECOL_RUN_SKID) != 0) {
+		UpdateSkid();
+	}
+
+	if (!owner->pos.IsInBounds() && (owner->speed.w > MAX_UNIT_SPEED))
+		owner->ForcedKillUnit(nullptr, false, true, -CSolidObject::DAMAGE_KILLED_OOB);
 }
 
 void CGroundMoveType::UpdateUnitPosition() {
@@ -1428,7 +1518,7 @@ void CGroundMoveType::ChangeSpeed(float newWantedSpeed, bool wantReverse, bool f
  * Also updates world position of aim points, and orientation if walking over terrain slopes.
  * FIXME near-duplicate of HoverAirMoveType::UpdateHeading
  */
-void CGroundMoveType::ChangeHeading(short newHeading) {
+void CGroundMoveType::ChangeHeading(short newHeading, short* deferredScriptDelta, bool* deferredCallScript) {
 	RECOIL_DETAILED_TRACY_ZONE;
 	if (owner->IsFlying())
 		return;
@@ -1449,8 +1539,14 @@ void CGroundMoveType::ChangeHeading(short newHeading) {
 	#endif
 	const short absDeltaHeading = rawDeltaHeading * Sign(rawDeltaHeading);
 
-	if (absDeltaHeading >= minScriptChangeHeading)
-		owner->script->ChangeHeading(rawDeltaHeading);
+	if (absDeltaHeading >= minScriptChangeHeading) {
+		if (deferredScriptDelta != nullptr && deferredCallScript != nullptr) {
+			*deferredScriptDelta = rawDeltaHeading;
+			*deferredCallScript = true;
+		} else {
+			owner->script->ChangeHeading(rawDeltaHeading);
+		}
+	}
 
 	owner->AddHeading(rawDeltaHeading, !owner->upright && owner->IsOnGround(), owner->IsInAir(), owner->unitDef->upDirSmoothing);
 
@@ -1887,53 +1983,65 @@ float3 CGroundMoveType::GetObstacleAvoidanceDir(const float3& desiredDir) {
 	// note: should increase radius for smaller turnAccel values
 	const float avoidanceRadius = std::max(currentSpeed, 1.0f) * (avoider->radius * 2.0f);
 	const float avoiderRadius = avoiderMD->CalcFootPrintMinExteriorRadius();
+	const float avoiderGoalDistSq = avoider->pos.SqDistance2D(goalPos);
+	const float maxSpeedRangeBase = std::max(currentSpeed, 1.0f) * GAME_SPEED;
+	const float3 avoiderNextPos = avoider->pos + avoider->speed;
 
-	MoveTypes::CheckCollisionQuery avoiderInfo(avoider);
+	MoveTypes::CheckCollisionQuery avoiderInfo(avoider, false);
 
 	QuadFieldQuery qfQuery;
 	qfQuery.threadOwner = ThreadPool::GetThreadNum();
-	quadField.GetSolidsExact(qfQuery, avoider->pos, avoidanceRadius, 0xFFFFFFFF, CSolidObject::CSTATE_BIT_SOLIDOBJECTS);
+	quadField.GetUnitsExact(qfQuery, avoider->pos, avoidanceRadius, true);
 
-	for (const CSolidObject* avoidee: *qfQuery.solids) {
-		const MoveDef* avoideeMD = avoidee->moveDef;
-		const UnitDef* avoideeUD = dynamic_cast<const UnitDef*>(avoidee->GetDef());
+	for (const CUnit* avoidee: *qfQuery.units) {
+		// match GetSolidsExact(0xFFFFFFFF, CSTATE_BIT_SOLIDOBJECTS) unit filters
+		if (!avoidee->HasPhysicalStateBit(0xFFFFFFFF))
+			continue;
+		if (!avoidee->HasCollidableStateBit(CSolidObject::CSTATE_BIT_SOLIDOBJECTS))
+			continue;
 
 		// cases in which there is no need to avoid this obstacle
 		if (avoidee == owner)
 			continue;
+
+		const MoveDef* avoideeMD = avoidee->moveDef;
 		// do not avoid statics (it interferes too much with PFS)
 		if (avoideeMD == nullptr)
 			continue;
 		// ignore aircraft (or flying ground units)
 		if (avoidee->IsInAir() || avoidee->IsFlying())
 			continue;
+
+		const bool avoideeMovable = (avoidee->unitDef != nullptr && !avoidee->moveType->IsPushResistant());
+
+		// do not bother steering around idling MOBILE objects
+		// (since collision handling will just push them aside)
+		if (avoideeMovable) {
+			if (!avoiderMD->avoidMobilesOnPath || (!avoidee->IsMoving() && avoidee->allyteam == avoider->allyteam))
+				continue;
+		}
+
 		if (CMoveMath::IsNonBlocking(avoidee, &avoiderInfo))
 			continue;
 		if (!CMoveMath::CrushResistant(*avoiderMD, avoidee))
 			continue;
 
-		const bool avoideeMobile  = (avoideeMD != nullptr);
-		const bool avoideeMovable = (avoideeUD != nullptr && !static_cast<const CUnit*>(avoidee)->moveType->IsPushResistant());
-
-		const float3 avoideeVector = (avoider->pos + avoider->speed) - (avoidee->pos + avoidee->speed);
-
-		// use the avoidee's MoveDef footprint as radius if it is mobile
-		// use the avoidee's Unit (not UnitDef) footprint as radius otherwise
-		const float avoideeRadius = avoideeMobile?
-			avoideeMD->CalcFootPrintMinExteriorRadius():
-			avoidee->CalcFootPrintMinExteriorRadius();
-		const float avoidanceRadiusSum = avoiderRadius + avoideeRadius;
-		const float avoidanceMassSum = avoider->mass + avoidee->mass;
-		const float avoideeMassScale = avoideeMobile? (avoidee->mass / avoidanceMassSum): 1.0f;
+		const float3 avoideeVector = avoiderNextPos - (avoidee->pos + avoidee->speed);
 		const float avoideeDistSq = avoideeVector.SqLength();
-		const float avoideeDist   = math::sqrt(avoideeDistSq) + 0.01f;
 
-		// do not bother steering around idling MOBILE objects
-		// (since collision handling will just push them aside)
-		if (avoideeMobile && avoideeMovable) {
-			if (!avoiderMD->avoidMobilesOnPath || (!avoidee->IsMoving() && avoidee->allyteam == avoider->allyteam))
-				continue;
-		}
+		if (avoideeDistSq >= avoiderGoalDistSq)
+			continue;
+
+		// avoidee is guaranteed mobile (avoideeMD != nullptr)
+		const float avoideeRadius = avoideeMD->CalcFootPrintMinExteriorRadius();
+		const float avoidanceRadiusSum = avoiderRadius + avoideeRadius;
+
+		if (avoideeDistSq >= Square(maxSpeedRangeBase + avoidanceRadiusSum))
+			continue;
+
+		const float avoidanceMassSum = avoider->mass + avoidee->mass;
+		const float avoideeMassScale = (avoidee->mass / avoidanceMassSum);
+		const float avoideeDist      = math::sqrt(avoideeDistSq) + 0.01f;
 
 		// ignore objects that are more than this many degrees off-center from us
 		// NOTE:
@@ -1942,11 +2050,6 @@ float3 CGroundMoveType::GetObstacleAvoidanceDir(const float3& desiredDir) {
 		//   avoidance vector to oscillate --> units with turnInPlace = true will
 		//   slow to a crawl as a result
 		if (avoider->frontdir.dot(-(avoideeVector / avoideeDist)) < MAX_AVOIDEE_COSINE)
-			continue;
-
-		if (avoideeDistSq >= Square(std::max(currentSpeed, 1.0f) * GAME_SPEED + avoidanceRadiusSum))
-			continue;
-		if (avoideeDistSq >= avoider->pos.SqDistance2D(goalPos))
 			continue;
 
 		// if object and unit in relative motion are closing in on one another
@@ -1967,7 +2070,7 @@ float3 CGroundMoveType::GetObstacleAvoidanceDir(const float3& desiredDir) {
 		// between avoidee's and avoider's frontdir such that maximal
 		// avoidance occurs when they are anti-parallel
 		const float avoidanceCosAngle = std::clamp(avoider->frontdir.dot(avoidee->frontdir), -1.0f, 1.0f);
-		const float avoidanceResponse = (1.0f - avoidanceCosAngle * int(avoideeMobile)) + 0.1f;
+		const float avoidanceResponse = (1.0f - avoidanceCosAngle) + 0.1f;
 		const float avoidanceFallOff  = (1.0f - std::min(1.0f, avoideeDist / (5.0f * avoidanceRadiusSum)));
 
 		// if parties are anti-parallel, it is always more efficient for
@@ -2364,12 +2467,10 @@ void CGroundMoveType::SetNextWayPoint(int thread)
 		return;
 	}
 
-	MoveTypes::CheckCollisionQuery colliderInfo(owner);
-	
-	const auto CWP_BLOCK_MASK = CMoveMath::SquareIsBlocked(*owner->moveDef, earlyCurrWayPoint, &colliderInfo);
-	const auto NWP_BLOCK_MASK = CMoveMath::SquareIsBlocked(*owner->moveDef, earlyNextWayPoint, &colliderInfo);
+	MoveTypes::CheckCollisionQuery colliderInfo(owner, false);
 
-	if ((CWP_BLOCK_MASK & CMoveMath::BLOCK_STRUCTURE) == 0 && (NWP_BLOCK_MASK & CMoveMath::BLOCK_STRUCTURE) == 0){
+	if (!CMoveMath::SquareIsBlockedStructure(*owner->moveDef, earlyCurrWayPoint, &colliderInfo)
+	 && !CMoveMath::SquareIsBlockedStructure(*owner->moveDef, earlyNextWayPoint, &colliderInfo)) {
 		#ifdef PATHING_DEBUG
 		if (DEBUG_DRAWING_ENABLED) {
 			bool printMoveInfo = (selectedUnitsHandler.selectedUnits.size() == 1)
@@ -2537,8 +2638,9 @@ void CGroundMoveType::HandleObjectCollisions()
 	const float colliderFootPrintRadius = colliderMD->CalcFootPrintMaxInteriorRadius();
 	const float colliderAxisStretchFact = colliderMD->CalcFootPrintAxisStretchFactor();
 
-	HandleUnitCollisions(collider, {collider->speed.w, colliderFootPrintRadius, colliderAxisStretchFact}, colliderUD, colliderMD, curThread);
-	HandleFeatureCollisions(collider, {collider->speed.w, colliderFootPrintRadius, colliderAxisStretchFact}, colliderUD, colliderMD, curThread);
+	StaticYardMapCache yardMapCache;
+	HandleUnitCollisions(collider, {collider->speed.w, colliderFootPrintRadius, colliderAxisStretchFact}, colliderUD, colliderMD, curThread, &yardMapCache);
+	HandleFeatureCollisions(collider, {collider->speed.w, colliderFootPrintRadius, colliderAxisStretchFact}, colliderUD, colliderMD, curThread, &yardMapCache);
 
 	if (forceStaticObjectCheck) {
 		MoveTypes::CheckCollisionQuery colliderInfo(collider);
@@ -2583,7 +2685,8 @@ bool CGroundMoveType::HandleStaticObjectCollision(
 	bool canRequestPath,
 	bool checkYardMap,
 	bool checkTerrain,
-	int curThread
+	int curThread,
+	StaticYardMapCache* yardMapCache
 ) {
 	RECOIL_DETAILED_TRACY_ZONE;
 	// while being built, units that overlap their factory yardmap should not be moved at all
@@ -2591,6 +2694,18 @@ bool CGroundMoveType::HandleStaticObjectCollision(
 
 	if (checkTerrain && (!collider->IsMoving() || collider->IsInAir()))
 		return false;
+
+	if (checkYardMap && !checkTerrain && yardMapCache != nullptr && yardMapCache->computed) {
+		if (yardMapCache->setsPositionStuck && !positionStuck)
+			positionStuck = true;
+		if (yardMapCache->hasPushOut)
+			forceFromStaticCollidees += yardMapCache->pushOutVec;
+		if (yardMapCache->hasSummed) {
+			forceFromStaticCollidees += yardMapCache->summedVec;
+			limitSpeedForTurning = 2;
+		}
+		return (canRequestPath && (yardMapCache->summedVec != ZeroVector));
+	}
 
 	// for factories, check if collidee's position is behind us (which means we are likely exiting)
 	//
@@ -2666,7 +2781,7 @@ bool CGroundMoveType::HandleStaticObjectCollision(
 			geometryLock.unlock();
 		}
 
-		MoveTypes::CheckCollisionQuery colliderInfo(owner);
+		MoveTypes::CheckCollisionQuery colliderInfo(owner, false);
 
 		// check for blocked squares inside collider's MoveDef footprint zone
 		// interpret each square as a "collidee" and sum up separation vectors
@@ -2682,6 +2797,8 @@ bool CGroundMoveType::HandleStaticObjectCollision(
 		//   smoothing the cost-function, eg. blurring heightmap before PFS
 		//   sees it
 		//
+		bool setsPositionStuck = false;
+
 		for (int z = zmin; z <= zmax; z++) {
 			for (int x = xmin; x <= xmax; x++) {
 				const int xabs = xmid + x;
@@ -2689,7 +2806,7 @@ bool CGroundMoveType::HandleStaticObjectCollision(
 
 				if ( checkTerrain &&  (CMoveMath::GetPosSpeedMod(*colliderMD, xabs, zabs) > 0.f))
 					continue;
-				if ( checkYardMap && ((CMoveMath::SquareIsBlocked(*colliderMD, xabs, zabs, &colliderInfo) & CMoveMath::BLOCK_STRUCTURE) == 0))
+				if ( checkYardMap && !CMoveMath::SquareIsBlockedStructure(*colliderMD, xabs, zabs, &colliderInfo))
 					continue;
 
 				const float3 squarePos = float3(xabs * SQUARE_SIZE + (SQUARE_SIZE >> 1), pos.y, zabs * SQUARE_SIZE + (SQUARE_SIZE >> 1));
@@ -2707,8 +2824,11 @@ bool CGroundMoveType::HandleStaticObjectCollision(
 						intersectSqrSumPosition += (squarePos * XZVector);
 						intersectSqrCount++;
 					}
-					if (checkYardMap && !positionStuck)
-						positionStuck = true;
+					if (checkYardMap) {
+						setsPositionStuck = true;
+						if (!positionStuck)
+							positionStuck = true;
+					}
 				}
 
 				// ignore squares behind us (relative to velocity vector)
@@ -2725,10 +2845,11 @@ bool CGroundMoveType::HandleStaticObjectCollision(
 		}
 
 		// This pushes units directly away from static objects so they don't intersect.
+		float3 pushOutVec = ZeroVector;
 		if (intersectSqrCount > 0.f) {
 			intersectSqrSumPosition *= (1.0f / intersectSqrCount);
 			const float pushSpeed = std::min(-intersectDistance, maxSpeed);
-			const float3 pushOutVec = ((pos - intersectSqrSumPosition) * XZVector).SafeNormalize() * pushSpeed;
+			pushOutVec = ((pos - intersectSqrSumPosition) * XZVector).SafeNormalize() * pushSpeed;
 
 			forceFromStaticCollidees += pushOutVec;
 		}
@@ -2755,6 +2876,15 @@ bool CGroundMoveType::HandleStaticObjectCollision(
 			summedVec = strafeVec + bounceVec;
 			forceFromStaticCollidees += summedVec;
 			limitSpeedForTurning = 2;
+		}
+
+		if (checkYardMap && !checkTerrain && yardMapCache != nullptr) {
+			yardMapCache->computed = true;
+			yardMapCache->hasPushOut = (intersectSqrCount > 0.f);
+			yardMapCache->hasSummed = (sqrPenDistance.y > 0.0f);
+			yardMapCache->setsPositionStuck = setsPositionStuck;
+			yardMapCache->pushOutVec = pushOutVec;
+			yardMapCache->summedVec = summedVec;
 		}
 
 		// note:
@@ -2784,12 +2914,595 @@ bool CGroundMoveType::HandleStaticObjectCollision(
 	}
 }
 
+namespace {
+	struct alignas(64) UnitSimdBlock8 {
+		float posX[8];
+		float posZ[8];
+		float collDist[8];
+		float sepDist[8];
+	};
+
+	struct alignas(64) FeatureSimdBlock8 {
+		float posX[8];
+		float posY[8];
+		float posZ[8];
+		float collDist[8];
+	};
+
+	struct QuadSlice {
+		uint32_t blockBegin = 0;
+		uint16_t blockCount = 0;
+		uint16_t arenaId = 0;
+	};
+
+	struct alignas(64) ThreadArena {
+		std::vector<UnitSimdBlock8> unitBlocks;
+		std::vector<CUnit*> unitPtrs;
+		std::vector<FeatureSimdBlock8> featBlocks;
+		std::vector<CFeature*> featPtrs;
+	};
+
+	struct GroundMoveCollisionCache {
+		std::vector<QuadSlice> quadUnits;
+		std::vector<QuadSlice> quadFeats;
+		std::array<ThreadArena, ThreadPool::MAX_THREADS> arenas;
+
+		bool active = false;
+
+		void Build() {
+			const size_t numQuads = size_t(quadField.GetNumQuadsX()) * size_t(quadField.GetNumQuadsZ());
+			quadUnits.assign(numQuads, QuadSlice{0, 0, 0});
+			quadFeats.assign(numQuads, QuadSlice{0, 0, 0});
+
+			static constexpr float SENTINEL_POS = -1e15f;
+
+			const size_t numThreads = std::max<size_t>(1, ThreadPool::GetNumThreads());
+			const bool runParallel = (numThreads > 1 && numQuads >= 256);
+			const size_t sliceCount = runParallel ? numThreads : 1u;
+			const size_t chunk = (numQuads + sliceCount - 1) / sliceCount;
+
+			auto buildSlice = [this, numQuads, chunk](const int tid) {
+				const size_t qBeg = size_t(tid) * chunk;
+				const size_t qEnd = std::min(qBeg + chunk, numQuads);
+
+				ThreadArena& arena = arenas[tid];
+				arena.unitBlocks.clear();
+				arena.unitPtrs.clear();
+				arena.featBlocks.clear();
+				arena.featPtrs.clear();
+
+				if (qBeg >= qEnd)
+					return;
+
+				const uint16_t arenaId = static_cast<uint16_t>(tid);
+
+				for (size_t qi = qBeg; qi < qEnd; ++qi) {
+					const CQuadField::Quad& quad = quadField.GetQuad(qi);
+
+					if (quad.units.empty()) {
+						quadUnits[qi] = {0, 0, arenaId};
+					} else {
+						const uint32_t blkStart = static_cast<uint32_t>(arena.unitBlocks.size());
+						UnitSimdBlock8 blk;
+						CUnit* ptrs[8];
+						uint32_t lane = 0;
+
+						for (CUnit* u : quad.units) {
+							if (u->IsSkidding() || u->IsFlying())
+								continue;
+							if (!u->HasCollidableStateBit(CSolidObject::CSTATE_BIT_SOLIDOBJECTS))
+								continue;
+							if (!u->IsBlocking())
+								continue;
+							if (!u->pos.IsInBounds())
+								continue;
+							if (u->GetTransporter() != nullptr)
+								continue;
+
+							const MoveDef* uMD = u->moveDef;
+							blk.posX[lane] = u->pos.x;
+							blk.posZ[lane] = u->pos.z;
+							blk.collDist[lane] = (uMD != nullptr)
+								? (std::max(uMD->xsize, uMD->zsize) * (0.5f * SQUARE_SIZE))
+								: (std::max(u->xsize, u->zsize) * (0.5f * SQUARE_SIZE));
+							blk.sepDist[lane] = (uMD != nullptr)
+								? math::fabs(u->unitDef->separationDistance)
+								: 0.0f;
+							ptrs[lane] = u;
+
+							if (++lane == 8) {
+								arena.unitBlocks.push_back(blk);
+								arena.unitPtrs.insert(arena.unitPtrs.end(), ptrs, ptrs + 8);
+								lane = 0;
+							}
+						}
+
+						if (lane > 0) {
+							for (uint32_t k = lane; k < 8; ++k) {
+								blk.posX[k] = SENTINEL_POS;
+								blk.posZ[k] = SENTINEL_POS;
+								blk.collDist[k] = 0.0f;
+								blk.sepDist[k] = 0.0f;
+								ptrs[k] = nullptr;
+							}
+							arena.unitBlocks.push_back(blk);
+							arena.unitPtrs.insert(arena.unitPtrs.end(), ptrs, ptrs + 8);
+						}
+
+						quadUnits[qi] = {blkStart, static_cast<uint16_t>(arena.unitBlocks.size() - blkStart), arenaId};
+					}
+
+					if (quad.features.empty()) {
+						quadFeats[qi] = {0, 0, arenaId};
+					} else {
+						const uint32_t blkStart = static_cast<uint32_t>(arena.featBlocks.size());
+						FeatureSimdBlock8 blk;
+						CFeature* ptrs[8];
+						uint32_t lane = 0;
+
+						for (CFeature* f : quad.features) {
+							if (!f->HasCollidableStateBit(CSolidObject::CSTATE_BIT_SOLIDOBJECTS))
+								continue;
+							if (!f->IsBlocking())
+								continue;
+							if (!f->pos.IsInBounds())
+								continue;
+
+							blk.posX[lane] = f->pos.x;
+							blk.posY[lane] = f->pos.y;
+							blk.posZ[lane] = f->pos.z;
+							blk.collDist[lane] = std::max(f->xsize, f->zsize) * (0.5f * SQUARE_SIZE);
+							ptrs[lane] = f;
+
+							if (++lane == 8) {
+								arena.featBlocks.push_back(blk);
+								arena.featPtrs.insert(arena.featPtrs.end(), ptrs, ptrs + 8);
+								lane = 0;
+							}
+						}
+
+						if (lane > 0) {
+							for (uint32_t k = lane; k < 8; ++k) {
+								blk.posX[k] = SENTINEL_POS;
+								blk.posY[k] = SENTINEL_POS;
+								blk.posZ[k] = SENTINEL_POS;
+								blk.collDist[k] = 0.0f;
+								ptrs[k] = nullptr;
+							}
+							arena.featBlocks.push_back(blk);
+							arena.featPtrs.insert(arena.featPtrs.end(), ptrs, ptrs + 8);
+						}
+
+						quadFeats[qi] = {blkStart, static_cast<uint16_t>(arena.featBlocks.size() - blkStart), arenaId};
+					}
+				}
+			};
+
+			if (runParallel) {
+				for_mt(0, static_cast<int>(sliceCount), buildSlice);
+			} else {
+				buildSlice(0);
+			}
+
+			active = true;
+		}
+	};
+
+	static GroundMoveCollisionCache sColCache;
+
+	template<typename T>
+	struct SmallSeenSet {
+		static constexpr uint32_t INLINE_CAP = 32;
+		T inlineBuf[INLINE_CAP];
+		uint32_t inlineCount = 0;
+		std::vector<T> overflow;
+
+		void InsertUnsafe(T ptr) {
+			if likely(inlineCount < INLINE_CAP) {
+				inlineBuf[inlineCount++] = ptr;
+			} else {
+				overflow.push_back(ptr);
+			}
+		}
+
+		bool InsertAndCheckDuplicate(T ptr) {
+			for (uint32_t i = 0; i < inlineCount; ++i) {
+				if (inlineBuf[i] == ptr)
+					return true;
+			}
+			if likely(inlineCount < INLINE_CAP) {
+				inlineBuf[inlineCount++] = ptr;
+				return false;
+			}
+			for (T existing : overflow) {
+				if (existing == ptr)
+					return true;
+			}
+			overflow.push_back(ptr);
+			return false;
+		}
+	};
+
+	static uint32_t CollectCollisionQuads(
+		float3 pos,
+		float radius,
+		int* outQuads,
+		uint32_t maxQuads
+	) {
+		pos.AssertNaNs();
+		pos.ClampInBounds();
+
+		const int quadSizeX = quadField.GetQuadSizeX();
+		const int quadSizeZ = quadField.GetQuadSizeZ();
+		const int numQuadsX = quadField.GetNumQuadsX();
+		const int numQuadsZ = quadField.GetNumQuadsZ();
+
+		const int minX = std::clamp(int((pos.x - radius) / quadSizeX), 0, numQuadsX - 1);
+		const int minZ = std::clamp(int((pos.z - radius) / quadSizeZ), 0, numQuadsZ - 1);
+		const int maxX = std::clamp(int((pos.x + radius) / quadSizeX), 0, numQuadsX - 1);
+		const int maxZ = std::clamp(int((pos.z + radius) / quadSizeZ), 0, numQuadsZ - 1);
+
+		if (maxZ < minZ || maxX < minX)
+			return 0;
+
+		const float maxSqLength = (radius + quadSizeX * 0.72f) * (radius + quadSizeZ * 0.72f);
+		uint32_t count = 0;
+
+		for (int z = minZ; z <= maxZ; ++z) {
+			const float qz = z * quadSizeZ + quadSizeZ * 0.5f;
+			const int row = z * numQuadsX;
+			for (int x = minX; x <= maxX; ++x) {
+				const float3 quadPos(x * quadSizeX + quadSizeX * 0.5f, 0.0f, qz);
+				if (pos.SqDistance2D(quadPos) < maxSqLength) {
+					if likely(count < maxQuads) {
+						outQuads[count++] = row + x;
+					} else {
+						return maxQuads + 1;
+					}
+				}
+			}
+		}
+
+		return count;
+	}
+
+	#if defined(__GNUC__) && defined(__x86_64__)
+	__attribute__((target("avx")))
+	static uint32_t ScanUnitBlocksAVX(
+		const UnitSimdBlock8* blocks,
+		uint32_t blockCount,
+		float cx,
+		float cz,
+		float cRad,
+		float cSep,
+		uint32_t* outHits,
+		uint32_t maxHits,
+		uint32_t& outHitCount
+	) {
+		const __m256 vCx   = _mm256_set1_ps(cx);
+		const __m256 vCz   = _mm256_set1_ps(cz);
+		const __m256 vCRad = _mm256_set1_ps(cRad);
+		const __m256 vCSep = _mm256_set1_ps(cSep);
+		const __m256 vEps  = _mm256_set1_ps(1.0f);
+
+		uint32_t count = 0;
+		for (uint32_t b = 0; b < blockCount; ++b) {
+			const UnitSimdBlock8& blk = blocks[b];
+			const __m256 dx = _mm256_sub_ps(vCx, _mm256_load_ps(blk.posX));
+			const __m256 dz = _mm256_sub_ps(vCz, _mm256_load_ps(blk.posZ));
+			const __m256 distSq = _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dz, dz));
+
+			const __m256 effSep = _mm256_max_ps(vCSep, _mm256_load_ps(blk.sepDist));
+			const __m256 thresh = _mm256_add_ps(_mm256_add_ps(vCRad, _mm256_load_ps(blk.collDist)), effSep);
+			const __m256 threshSq = _mm256_add_ps(_mm256_mul_ps(thresh, thresh), vEps);
+
+			uint32_t mask = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_cmp_ps(distSq, threshSq, _CMP_LE_OQ)));
+			if unlikely(mask != 0) {
+				if unlikely(count + 8 > maxHits) {
+					outHitCount = count;
+					return b;
+				}
+				const uint32_t base = b * 8;
+				while (mask != 0) {
+					const uint32_t lane = static_cast<uint32_t>(std::countr_zero(mask));
+					outHits[count++] = base + lane;
+					mask &= (mask - 1);
+				}
+			}
+		}
+
+		outHitCount = count;
+		return blockCount;
+	}
+
+	__attribute__((target("avx")))
+	static uint32_t ScanFeatureBlocksAVX(
+		const FeatureSimdBlock8* blocks,
+		uint32_t blockCount,
+		float cx,
+		float cy,
+		float cz,
+		float cRad,
+		uint32_t* outHits,
+		uint32_t maxHits,
+		uint32_t& outHitCount
+	) {
+		const __m256 vCx   = _mm256_set1_ps(cx);
+		const __m256 vCy   = _mm256_set1_ps(cy);
+		const __m256 vCz   = _mm256_set1_ps(cz);
+		const __m256 vCRad = _mm256_set1_ps(cRad);
+		const __m256 vEps  = _mm256_set1_ps(1.0f);
+
+		uint32_t count = 0;
+		for (uint32_t b = 0; b < blockCount; ++b) {
+			const FeatureSimdBlock8& blk = blocks[b];
+			const __m256 dx = _mm256_sub_ps(vCx, _mm256_load_ps(blk.posX));
+			const __m256 dy = _mm256_sub_ps(vCy, _mm256_load_ps(blk.posY));
+			const __m256 dz = _mm256_sub_ps(vCz, _mm256_load_ps(blk.posZ));
+			const __m256 distSq = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)), _mm256_mul_ps(dz, dz));
+
+			const __m256 thresh = _mm256_add_ps(vCRad, _mm256_load_ps(blk.collDist));
+			const __m256 threshSq = _mm256_add_ps(_mm256_mul_ps(thresh, thresh), vEps);
+
+			uint32_t mask = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_cmp_ps(distSq, threshSq, _CMP_LE_OQ)));
+			if unlikely(mask != 0) {
+				if unlikely(count + 8 > maxHits) {
+					outHitCount = count;
+					return b;
+				}
+				const uint32_t base = b * 8;
+				while (mask != 0) {
+					const uint32_t lane = static_cast<uint32_t>(std::countr_zero(mask));
+					outHits[count++] = base + lane;
+					mask &= (mask - 1);
+				}
+			}
+		}
+
+		outHitCount = count;
+		return blockCount;
+	}
+	#endif
+
+	#if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+	static uint32_t ScanUnitBlocksSSE2(
+		const UnitSimdBlock8* blocks,
+		uint32_t blockCount,
+		float cx,
+		float cz,
+		float cRad,
+		float cSep,
+		uint32_t* outHits,
+		uint32_t maxHits,
+		uint32_t& outHitCount
+	) {
+		const __m128 vCx   = _mm_set1_ps(cx);
+		const __m128 vCz   = _mm_set1_ps(cz);
+		const __m128 vCRad = _mm_set1_ps(cRad);
+		const __m128 vCSep = _mm_set1_ps(cSep);
+		const __m128 vEps  = _mm_set1_ps(1.0f);
+
+		uint32_t count = 0;
+		for (uint32_t b = 0; b < blockCount; ++b) {
+			const UnitSimdBlock8& blk = blocks[b];
+
+			const __m128 dx0 = _mm_sub_ps(vCx, _mm_load_ps(blk.posX));
+			const __m128 dz0 = _mm_sub_ps(vCz, _mm_load_ps(blk.posZ));
+			const __m128 dSq0 = _mm_add_ps(_mm_mul_ps(dx0, dx0), _mm_mul_ps(dz0, dz0));
+			const __m128 th0 = _mm_add_ps(_mm_add_ps(vCRad, _mm_load_ps(blk.collDist)), _mm_max_ps(vCSep, _mm_load_ps(blk.sepDist)));
+			const __m128 thSq0 = _mm_add_ps(_mm_mul_ps(th0, th0), vEps);
+			const uint32_t m0 = static_cast<uint32_t>(_mm_movemask_ps(_mm_cmple_ps(dSq0, thSq0)));
+
+			const __m128 dx1 = _mm_sub_ps(vCx, _mm_load_ps(blk.posX + 4));
+			const __m128 dz1 = _mm_sub_ps(vCz, _mm_load_ps(blk.posZ + 4));
+			const __m128 dSq1 = _mm_add_ps(_mm_mul_ps(dx1, dx1), _mm_mul_ps(dz1, dz1));
+			const __m128 th1 = _mm_add_ps(_mm_add_ps(vCRad, _mm_load_ps(blk.collDist + 4)), _mm_max_ps(vCSep, _mm_load_ps(blk.sepDist + 4)));
+			const __m128 thSq1 = _mm_add_ps(_mm_mul_ps(th1, th1), vEps);
+			const uint32_t m1 = static_cast<uint32_t>(_mm_movemask_ps(_mm_cmple_ps(dSq1, thSq1)));
+
+			uint32_t mask = m0 | (m1 << 4);
+			if unlikely(mask != 0) {
+				if unlikely(count + 8 > maxHits) {
+					outHitCount = count;
+					return b;
+				}
+				const uint32_t base = b * 8;
+				while (mask != 0) {
+					const uint32_t lane = static_cast<uint32_t>(std::countr_zero(mask));
+					outHits[count++] = base + lane;
+					mask &= (mask - 1);
+				}
+			}
+		}
+
+		outHitCount = count;
+		return blockCount;
+	}
+
+	static uint32_t ScanFeatureBlocksSSE2(
+		const FeatureSimdBlock8* blocks,
+		uint32_t blockCount,
+		float cx,
+		float cy,
+		float cz,
+		float cRad,
+		uint32_t* outHits,
+		uint32_t maxHits,
+		uint32_t& outHitCount
+	) {
+		const __m128 vCx   = _mm_set1_ps(cx);
+		const __m128 vCy   = _mm_set1_ps(cy);
+		const __m128 vCz   = _mm_set1_ps(cz);
+		const __m128 vCRad = _mm_set1_ps(cRad);
+		const __m128 vEps  = _mm_set1_ps(1.0f);
+
+		uint32_t count = 0;
+		for (uint32_t b = 0; b < blockCount; ++b) {
+			const FeatureSimdBlock8& blk = blocks[b];
+
+			const __m128 dx0 = _mm_sub_ps(vCx, _mm_load_ps(blk.posX));
+			const __m128 dy0 = _mm_sub_ps(vCy, _mm_load_ps(blk.posY));
+			const __m128 dz0 = _mm_sub_ps(vCz, _mm_load_ps(blk.posZ));
+			const __m128 dSq0 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(dx0, dx0), _mm_mul_ps(dy0, dy0)), _mm_mul_ps(dz0, dz0));
+			const __m128 th0 = _mm_add_ps(vCRad, _mm_load_ps(blk.collDist));
+			const __m128 thSq0 = _mm_add_ps(_mm_mul_ps(th0, th0), vEps);
+			const uint32_t m0 = static_cast<uint32_t>(_mm_movemask_ps(_mm_cmple_ps(dSq0, thSq0)));
+
+			const __m128 dx1 = _mm_sub_ps(vCx, _mm_load_ps(blk.posX + 4));
+			const __m128 dy1 = _mm_sub_ps(vCy, _mm_load_ps(blk.posY + 4));
+			const __m128 dz1 = _mm_sub_ps(vCz, _mm_load_ps(blk.posZ + 4));
+			const __m128 dSq1 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(dx1, dx1), _mm_mul_ps(dy1, dy1)), _mm_mul_ps(dz1, dz1));
+			const __m128 th1 = _mm_add_ps(vCRad, _mm_load_ps(blk.collDist + 4));
+			const __m128 thSq1 = _mm_add_ps(_mm_mul_ps(th1, th1), vEps);
+			const uint32_t m1 = static_cast<uint32_t>(_mm_movemask_ps(_mm_cmple_ps(dSq1, thSq1)));
+
+			uint32_t mask = m0 | (m1 << 4);
+			if unlikely(mask != 0) {
+				if unlikely(count + 8 > maxHits) {
+					outHitCount = count;
+					return b;
+				}
+				const uint32_t base = b * 8;
+				while (mask != 0) {
+					const uint32_t lane = static_cast<uint32_t>(std::countr_zero(mask));
+					outHits[count++] = base + lane;
+					mask &= (mask - 1);
+				}
+			}
+		}
+
+		outHitCount = count;
+		return blockCount;
+	}
+	#else
+	static uint32_t ScanUnitBlocksScalar(
+		const UnitSimdBlock8* blocks,
+		uint32_t blockCount,
+		float cx,
+		float cz,
+		float cRad,
+		float cSep,
+		uint32_t* outHits,
+		uint32_t maxHits,
+		uint32_t& outHitCount
+	) {
+		uint32_t count = 0;
+		for (uint32_t b = 0; b < blockCount; ++b) {
+			const UnitSimdBlock8& blk = blocks[b];
+			if unlikely(count + 8 > maxHits) {
+				outHitCount = count;
+				return b;
+			}
+			const uint32_t base = b * 8;
+			for (uint32_t lane = 0; lane < 8; ++lane) {
+				const float dx = cx - blk.posX[lane];
+				const float dz = cz - blk.posZ[lane];
+				const float thresh = cRad + blk.collDist[lane] + std::max(cSep, blk.sepDist[lane]);
+				if (dx * dx + dz * dz <= thresh * thresh + 1.0f)
+					outHits[count++] = base + lane;
+			}
+		}
+		outHitCount = count;
+		return blockCount;
+	}
+
+	static uint32_t ScanFeatureBlocksScalar(
+		const FeatureSimdBlock8* blocks,
+		uint32_t blockCount,
+		float cx,
+		float cy,
+		float cz,
+		float cRad,
+		uint32_t* outHits,
+		uint32_t maxHits,
+		uint32_t& outHitCount
+	) {
+		uint32_t count = 0;
+		for (uint32_t b = 0; b < blockCount; ++b) {
+			const FeatureSimdBlock8& blk = blocks[b];
+			if unlikely(count + 8 > maxHits) {
+				outHitCount = count;
+				return b;
+			}
+			const uint32_t base = b * 8;
+			for (uint32_t lane = 0; lane < 8; ++lane) {
+				const float dx = cx - blk.posX[lane];
+				const float dy = cy - blk.posY[lane];
+				const float dz = cz - blk.posZ[lane];
+				const float thresh = cRad + blk.collDist[lane];
+				if (dx * dx + dy * dy + dz * dz <= thresh * thresh + 1.0f)
+					outHits[count++] = base + lane;
+			}
+		}
+		outHitCount = count;
+		return blockCount;
+	}
+	#endif
+
+	static inline uint32_t ScanUnitBlocks(
+		const UnitSimdBlock8* blocks,
+		uint32_t blockCount,
+		float cx,
+		float cz,
+		float cRad,
+		float cSep,
+		uint32_t* outHits,
+		uint32_t maxHits,
+		uint32_t& outHitCount
+	) {
+		#if defined(__GNUC__) && defined(__x86_64__)
+		static const bool useAVX = __builtin_cpu_supports("avx");
+		if (useAVX)
+			return ScanUnitBlocksAVX(blocks, blockCount, cx, cz, cRad, cSep, outHits, maxHits, outHitCount);
+		return ScanUnitBlocksSSE2(blocks, blockCount, cx, cz, cRad, cSep, outHits, maxHits, outHitCount);
+		#elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+		return ScanUnitBlocksSSE2(blocks, blockCount, cx, cz, cRad, cSep, outHits, maxHits, outHitCount);
+		#else
+		return ScanUnitBlocksScalar(blocks, blockCount, cx, cz, cRad, cSep, outHits, maxHits, outHitCount);
+		#endif
+	}
+
+	static inline uint32_t ScanFeatureBlocks(
+		const FeatureSimdBlock8* blocks,
+		uint32_t blockCount,
+		float cx,
+		float cy,
+		float cz,
+		float cRad,
+		uint32_t* outHits,
+		uint32_t maxHits,
+		uint32_t& outHitCount
+	) {
+		#if defined(__GNUC__) && defined(__x86_64__)
+		static const bool useAVX = __builtin_cpu_supports("avx");
+		if (useAVX)
+			return ScanFeatureBlocksAVX(blocks, blockCount, cx, cy, cz, cRad, outHits, maxHits, outHitCount);
+		return ScanFeatureBlocksSSE2(blocks, blockCount, cx, cy, cz, cRad, outHits, maxHits, outHitCount);
+		#elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+		return ScanFeatureBlocksSSE2(blocks, blockCount, cx, cy, cz, cRad, outHits, maxHits, outHitCount);
+		#else
+		return ScanFeatureBlocksScalar(blocks, blockCount, cx, cy, cz, cRad, outHits, maxHits, outHitCount);
+		#endif
+	}
+}
+
+void CGroundMoveType::BeginCollisionDetectionPass()
+{
+	sColCache.Build();
+}
+
+void CGroundMoveType::EndCollisionDetectionPass()
+{
+	sColCache.active = false;
+}
+
 void CGroundMoveType::HandleUnitCollisions(
 	CUnit* collider,
 	const float3& colliderParams, // .x := speed, .y := radius, .z := fpstretch
 	const UnitDef* colliderUD,
 	const MoveDef* colliderMD,
-	int curThread
+	int curThread,
+	StaticYardMapCache* yardMapCache
 ) {
 	RECOIL_DETAILED_TRACY_ZONE;
 	// NOTE: probably too large for most units (eg. causes tree falling animations to be skipped)
@@ -2811,20 +3524,16 @@ void CGroundMoveType::HandleUnitCollisions(
 	const float maxCollisionRadius = colliderParams.y + moveDefHandler.GetLargestFootPrintSizeH();
 	const float searchRadius = colliderParams.x + maxCollisionRadius + colliderSeparationDist;
 
-	MoveTypes::CheckCollisionQuery colliderInfo(collider);
+	MoveTypes::CheckCollisionQuery colliderInfo(collider, false);
 	if ( !colliderMD->overrideUnitWaterline )
 		colliderInfo.DisableHeightChecks();
 
-	// copy on purpose, since the below can call Lua
-	QuadFieldQuery qfQuery;
-	qfQuery.threadOwner = curThread;
-	quadField.GetUnitsExact(qfQuery, collider->pos, searchRadius);
+	const bool colliderPushBase = (!collider->beingBuilt && !collider->UsingScriptMoveType() && !pushResistant);
+	const bool skipCachedNonBlocking = (colliderInfo.IsHeightChecksEnabled() && !colliderInfo.IsInWater());
+	UnitCrushEvents* unitCrushEvents = nullptr;
+	UnitCollisionEvents* unitColEvents = nullptr;
 
-	for (CUnit* collidee: *qfQuery.units) {
-		if (collidee == collider) continue;
-		if (collidee->IsSkidding()) continue;
-		if (collidee->IsFlying()) continue;
-
+	auto processCollidee = [&](CUnit* collidee, float precomputedCollDist, bool fromCache) {
 		const UnitDef* collideeUD = collidee->unitDef;
 		const MoveDef* collideeMD = collidee->moveDef;
 
@@ -2832,53 +3541,60 @@ void CGroundMoveType::HandleUnitCollisions(
 		const bool collideeMobile = (collideeMD != nullptr); // maybe true
 
 		const bool unloadingCollidee = (collidee->unloadingTransportId == collider->id);
-		const bool unloadingCollider = (collider->unloadingTransportId == collidee->id);
+		const bool unloadingCollider = (!fromCache && collider->unloadingTransportId == collidee->id);
 
-		if (unloadingCollider)
+		if unlikely(unloadingCollider)
 			collider->requestRemoveUnloadTransportId = true;
 
 		// don't push/crush either party if the collidee does not block the collider (or vv.)
-		if (colliderMobile && CMoveMath::IsNonBlocking(collidee, &colliderInfo))
-			continue;
+		if (!(fromCache && skipCachedNonBlocking)) {
+			if (colliderMobile && CMoveMath::IsNonBlocking(collidee, &colliderInfo))
+				return;
+		}
 
 		// disable collisions between collider and collidee
 		// if collidee is currently inside any transporter,
 		// or if collider is being transported by collidee
-		if (collider->GetTransporter() == collidee) continue;
-		if (collidee->GetTransporter() != nullptr) continue;
+		if (!fromCache) {
+			if (collider->GetTransporter() == collidee) return;
+			if (collidee->GetTransporter() != nullptr) return;
+		}
 		// also disable collisions if either party currently
 		// has an order to load units (TODO: do we want this
 		// for unloading as well?)
-		if (collider->loadingTransportId == collidee->id) continue;
-		if (collidee->loadingTransportId == collider->id) continue;
+		if unlikely(collider->loadingTransportId == collidee->id) return;
+		if unlikely(collidee->loadingTransportId == collider->id) return;
 
-		const float collDist = (collideeMobile) ? collideeMD->CalcFootPrintMaxInteriorRadius() : collidee->CalcFootPrintMaxInteriorRadius();
+		const float collDist = (precomputedCollDist >= 0.0f)
+			? precomputedCollDist
+			: ((collideeMobile) ? collideeMD->CalcFootPrintMaxInteriorRadius() : collidee->CalcFootPrintMaxInteriorRadius());
 		const float2 collideeParams = {collidee->speed.w, collDist};
 		const float4 separationVect = {collider->pos - collidee->pos, Square(colliderParams.y + collideeParams.y)};
 
-		const int collisionFunc = (allowSAT && (forceSAT || (collideeMobile && collideeMD->CalcFootPrintAxisStretchFactor() > 0.1f)));
-		const bool isCollision = (checkCollisionFuncs[collisionFunc](separationVect, collider, collidee, colliderMD, collideeMD));
+		const bool collideeNeedsSAT = (collideeMobile && collideeMD->xsize != collideeMD->zsize && (std::abs(collideeMD->xsize - collideeMD->zsize) * 1.0f / (collideeMD->xsize + collideeMD->zsize)) > 0.1f);
+		const bool useSAT = (allowSAT && (forceSAT || collideeNeedsSAT));
+		const bool isCollision = useSAT
+			? CheckCollisionInclSAT(separationVect, collider, collidee, colliderMD, collideeMD)
+			: ((separationVect.SqLength() - separationVect.w) <= 0.01f);
 
 		// check for separation
 		float separationDist = 0.f;
 		if (!isCollision && collideeMobile) {
-			const bool useCollideeSeparationDistance = !( collidee->moveType->IsPushResistant() && collidee->moveType->IsPushResitanceBlockActive() );
-			const float collideeSeparationDist = (useCollideeSeparationDistance) ? colliderUD->separationDistance : 0.f;
 			separationDist = std::max(colliderSeparationDist, collideeUD->separationDistance);
-			const float separation = colliderParams.y + collideeParams.y + separationDist; 
+			const float separation = colliderParams.y + collideeParams.y + separationDist;
 			const bool isSeparation = static_cast<float3>(separationVect).SqLength2D() <= Square(separation);
 			if (!isSeparation)
-				continue;
+				return;
 		} else if (!isCollision)
-			continue;
+			return;
 
-		if (unloadingCollider) {
+		if unlikely(unloadingCollider) {
 			collider->requestRemoveUnloadTransportId = false;
-			continue;
+			return;
 		}
 
-		if (unloadingCollidee)
-			continue;
+		if unlikely(unloadingCollidee)
+			return;
 
 		// NOTE:
 		//   we exclude aircraft (which have NULL moveDef's) landed
@@ -2893,21 +3609,20 @@ void CGroundMoveType::HandleUnitCollisions(
 		if (isCollision) {
 			bool crushCollidee = false;
 
-			// const bool collideeYields = (collider->IsMoving() && !collidee->IsMoving());
-			// const bool ignoreCollidee = (collideeYields && alliedCollision);
-
 			crushCollidee |= (!alliedCollision || allowCAU);
 			crushCollidee &= ((colliderParams.x * collider->mass) > (collideeParams.x * collidee->mass));
 
 			if (crushCollidee && !CMoveMath::CrushResistant(*colliderMD, collidee)) {
-				auto& events = Sim::registry.get<UnitCrushEvents>(owner->entityReference);
-				events.value.emplace_back(collider, collidee, crushImpulse);
+				if (unitCrushEvents == nullptr)
+					unitCrushEvents = &Sim::registry.get<UnitCrushEvents>(owner->entityReference);
+				unitCrushEvents->value.emplace_back(collider, collidee, crushImpulse);
 			}
 
 			// Only trigger this event once for each colliding pair of units.
 			if (collider->id < collidee->id){
-				auto& events = Sim::registry.get<UnitCollisionEvents>(owner->entityReference);
-				events.value.emplace_back(collider, collidee);
+				if (unitColEvents == nullptr)
+					unitColEvents = &Sim::registry.get<UnitCollisionEvents>(owner->entityReference);
+				unitColEvents->value.emplace_back(collider, collidee);
 			}
 		}
 
@@ -2921,9 +3636,8 @@ void CGroundMoveType::HandleUnitCollisions(
 		//   behavior (making each party stop and block the other) has many corner-cases
 		//   so instead have collider respond as though collidee is semi-static obstacle
 		//   this also happens when both parties are pushResistant
-		pushCollider = pushCollider && (alliedCollision || allowPEU || !collider->blockEnemyPushing);
+		pushCollider = pushCollider && colliderPushBase && (alliedCollision || allowPEU || !collider->blockEnemyPushing);
 		pushCollidee = pushCollidee && (alliedCollision || allowPEU || !collidee->blockEnemyPushing);
-		pushCollider = pushCollider && (!collider->beingBuilt && !collider->UsingScriptMoveType() && !collider->moveType->IsPushResistant());
 		pushCollidee = pushCollidee && (!collidee->beingBuilt && !collidee->UsingScriptMoveType() && !collidee->moveType->IsPushResistant());
 
 		const bool isStatic = (!collideeMobile && !collideeUD->IsAirUnit()) || (!pushCollider && !pushCollidee);
@@ -2938,11 +3652,11 @@ void CGroundMoveType::HandleUnitCollisions(
 			const bool allowNewPath = (!atEndOfPath && !atGoal);
 			const bool checkYardMap = ((pushCollider || pushCollidee) || collideeUD->IsFactoryUnit());
 
-			if (HandleStaticObjectCollision(collider, collidee, colliderMD,  colliderParams.y, collideeParams.y,  separationVect, allowNewPath, checkYardMap, false, curThread)) {
+			if (HandleStaticObjectCollision(collider, collidee, colliderMD,  colliderParams.y, collideeParams.y,  separationVect, allowNewPath, checkYardMap, false, curThread, yardMapCache)) {
 				ReRequestPath(false);
 			}
 
-			continue;
+			return;
 		}
 
 		const bool moveCollider = ((pushCollider || !pushCollidee) && colliderMobile);
@@ -2957,6 +3671,93 @@ void CGroundMoveType::HandleUnitCollisions(
 				forceFromMovingCollidees += CalculatePushVector(colliderParams2, collideeParams2, allowUCO, separationVect2, collider, collidee);
 			}
 		}
+	};
+
+	if likely(sColCache.active && collider->unloadingTransportId < 0) {
+		static constexpr uint32_t MAX_STACK_QUADS = 64;
+		int quadIds[MAX_STACK_QUADS];
+		const uint32_t numQuads = CollectCollisionQuads(collider->pos, searchRadius, quadIds, MAX_STACK_QUADS);
+
+		if likely(numQuads <= MAX_STACK_QUADS) {
+			uint32_t nonEmptyCount = 0;
+			for (uint32_t q = 0; q < numQuads; ++q) {
+				if (sColCache.quadUnits[quadIds[q]].blockCount > 0)
+					quadIds[nonEmptyCount++] = quadIds[q];
+			}
+
+			if (nonEmptyCount == 0)
+				return;
+
+			const bool needDedup = (nonEmptyCount > 1);
+			SmallSeenSet<CUnit*> seen;
+
+			const float3& colliderPos = collider->pos;
+			const float cSep = math::fabs(colliderSeparationDist);
+
+			static constexpr uint32_t MAX_HIT_BUF = 128;
+			uint32_t hitBuf[MAX_HIT_BUF];
+
+			for (uint32_t q = 0; q < nonEmptyCount; ++q) {
+				const QuadSlice& slice = sColCache.quadUnits[quadIds[q]];
+				const ThreadArena& arena = sColCache.arenas[slice.arenaId];
+				const UnitSimdBlock8* allBlocks = arena.unitBlocks.data();
+				CUnit* const* allPtrs = arena.unitPtrs.data();
+				uint32_t blkOff = 0;
+
+				while (blkOff < slice.blockCount) {
+					uint32_t hitCount = 0;
+					const uint32_t processed = ScanUnitBlocks(
+						allBlocks + slice.blockBegin + blkOff,
+						slice.blockCount - blkOff,
+						colliderPos.x,
+						colliderPos.z,
+						colliderParams.y,
+						cSep,
+						hitBuf,
+						MAX_HIT_BUF,
+						hitCount
+					);
+
+					const uint32_t baseSlot = (slice.blockBegin + blkOff) * 8;
+					for (uint32_t h = 0; h < hitCount; ++h) {
+						const uint32_t slot = baseSlot + hitBuf[h];
+						CUnit* collidee = allPtrs[slot];
+						if unlikely(collidee == nullptr || collidee == collider)
+							continue;
+
+						if (needDedup) {
+							if (q == 0) {
+								seen.InsertUnsafe(collidee);
+							} else if (seen.InsertAndCheckDuplicate(collidee)) {
+								continue;
+							}
+						}
+
+						const float totRad = searchRadius + collidee->radius;
+						if (colliderPos.SqDistance(collidee->pos) >= (totRad * totRad))
+							continue;
+
+						processCollidee(collidee, allBlocks[slot >> 3].collDist[slot & 7], true);
+					}
+
+					blkOff += processed;
+				}
+			}
+			return;
+		}
+	}
+
+	// copy on purpose, since the below can call Lua
+	QuadFieldQuery qfQuery;
+	qfQuery.threadOwner = curThread;
+	quadField.GetUnitsExact(qfQuery, collider->pos, searchRadius);
+
+	for (CUnit* collidee: *qfQuery.units) {
+		if (collidee == collider) continue;
+		if (collidee->IsSkidding()) continue;
+		if (collidee->IsFlying()) continue;
+
+		processCollidee(collidee, -1.0f, false);
 	}
 }
 
@@ -3012,54 +3813,64 @@ void CGroundMoveType::HandleFeatureCollisions(
 	const float3& colliderParams,
 	const UnitDef* colliderUD,
 	const MoveDef* colliderMD,
-	int curThread
+	int curThread,
+	StaticYardMapCache* yardMapCache
 ) {
 	RECOIL_DETAILED_TRACY_ZONE;
 	const bool allowSAT = modInfo.allowSepAxisCollisionTest;
 	const bool forceSAT = (colliderParams.z > 0.1f);
+	const float featSearchRadius = colliderParams.x + (colliderParams.y * 2.0f);
 
 	const float3 crushImpulse = owner->speed * owner->mass * Sign(int(!reversing));
-	MoveTypes::CheckCollisionQuery colliderInfo(collider);
+	MoveTypes::CheckCollisionQuery colliderInfo(collider, false);
+	const bool skipCachedNonBlocking = (colliderInfo.IsHeightChecksEnabled() && !colliderInfo.IsInWater());
 
-	// copy on purpose, since DoDamage below can call Lua
-	QuadFieldQuery qfQuery;
-	qfQuery.threadOwner = curThread;
-	quadField.GetFeaturesExact(qfQuery, collider->pos, colliderParams.x + (colliderParams.y * 2.0f));
+	FeatureCrushEvents* featCrushEvents = nullptr;
+	FeatureCollisionEvents* featColEvents = nullptr;
+	FeatureMoveEvents* featMoveEvents = nullptr;
 
-	for (CFeature* collidee: *qfQuery.features) {
-		// const FeatureDef* collideeFD = collidee->def;
-
+	auto processFeature = [&](CFeature* collidee, float precomputedCollDist, bool fromCache) {
 		// use the collidee's Feature (not FeatureDef) footprint as radius
-		const float2 collideeParams = {0.0f, collidee->CalcFootPrintMaxInteriorRadius()};
+		const float collDist = (precomputedCollDist >= 0.0f) ? precomputedCollDist : collidee->CalcFootPrintMaxInteriorRadius();
+		const float2 collideeParams = {0.0f, collDist};
 		const float4 separationVect = {collider->pos - collidee->pos, Square(colliderParams.y + collideeParams.y)};
 
-		if (!checkCollisionFuncs[allowSAT && (forceSAT || (collidee->CalcFootPrintAxisStretchFactor() > 0.1f))](separationVect, collider, collidee, colliderMD, nullptr))
-			continue;
+		const bool collideeNeedsSAT = (collidee->xsize != collidee->zsize && (std::abs(collidee->xsize - collidee->zsize) * 1.0f / (collidee->xsize + collidee->zsize)) > 0.1f);
+		const bool useSAT = (allowSAT && (forceSAT || collideeNeedsSAT));
+		const bool isCollision = useSAT
+			? CheckCollisionInclSAT(separationVect, collider, collidee, colliderMD, nullptr)
+			: ((separationVect.SqLength() - separationVect.w) <= 0.01f);
 
+		if (!isCollision)
+			return;
 
-		if (CMoveMath::IsNonBlocking(collidee, &colliderInfo))
-			continue;
+		if (!(fromCache && skipCachedNonBlocking)) {
+			if (CMoveMath::IsNonBlocking(collidee, &colliderInfo))
+				return;
+		}
 
 		if (!CMoveMath::CrushResistant(*colliderMD, collidee)){
-			auto& events = Sim::registry.get<FeatureCrushEvents>(owner->entityReference);
-			events.value.emplace_back(collider, collidee, crushImpulse);
+			if (featCrushEvents == nullptr)
+				featCrushEvents = &Sim::registry.get<FeatureCrushEvents>(owner->entityReference);
+			featCrushEvents->value.emplace_back(collider, collidee, crushImpulse);
 		}
 		#if 0
 		if (pathController.IgnoreCollision(collider, collidee))
-			continue;
+			return;
 		#endif
 
 		{
-			auto& events = Sim::registry.get<FeatureCollisionEvents>(owner->entityReference);
-			events.value.emplace_back(collider, collidee);
+			if (featColEvents == nullptr)
+				featColEvents = &Sim::registry.get<FeatureCollisionEvents>(owner->entityReference);
+			featColEvents->value.emplace_back(collider, collidee);
 		}
 
 		if (!collidee->IsMoving()) {
-			if (HandleStaticObjectCollision(collider, collidee, colliderMD,  colliderParams.y, collideeParams.y,  separationVect, (!atEndOfPath && !atGoal), true, false, curThread)) {
+			if (HandleStaticObjectCollision(collider, collidee, colliderMD,  colliderParams.y, collideeParams.y,  separationVect, (!atEndOfPath && !atGoal), true, false, curThread, yardMapCache)) {
 				ReRequestPath(false);
 			}
 
-			continue;
+			return;
 		}
 
 		const float  sepDistance    = separationVect.Length() + 0.1f;
@@ -3090,9 +3901,92 @@ void CGroundMoveType::HandleFeatureCollisions(
 		forceFromMovingCollidees += colResponseVec * colliderMassScale;
 
 		{
-			auto& events = Sim::registry.get<FeatureMoveEvents>(owner->entityReference);
-			events.value.emplace_back(collider, collidee, -colResponseVec * collideeMassScale);
+			if (featMoveEvents == nullptr)
+				featMoveEvents = &Sim::registry.get<FeatureMoveEvents>(owner->entityReference);
+			featMoveEvents->value.emplace_back(collider, collidee, -colResponseVec * collideeMassScale);
 		}
+	};
+
+	if likely(sColCache.active) {
+		static constexpr uint32_t MAX_STACK_QUADS = 64;
+		int quadIds[MAX_STACK_QUADS];
+		const uint32_t numQuads = CollectCollisionQuads(collider->pos, featSearchRadius, quadIds, MAX_STACK_QUADS);
+
+		if likely(numQuads <= MAX_STACK_QUADS) {
+			uint32_t nonEmptyCount = 0;
+			for (uint32_t q = 0; q < numQuads; ++q) {
+				if (sColCache.quadFeats[quadIds[q]].blockCount > 0)
+					quadIds[nonEmptyCount++] = quadIds[q];
+			}
+
+			if (nonEmptyCount == 0)
+				return;
+
+			const bool needDedup = (nonEmptyCount > 1);
+			SmallSeenSet<CFeature*> seen;
+
+			const float3& colliderPos = collider->pos;
+
+			static constexpr uint32_t MAX_HIT_BUF = 128;
+			uint32_t hitBuf[MAX_HIT_BUF];
+
+			for (uint32_t q = 0; q < nonEmptyCount; ++q) {
+				const QuadSlice& slice = sColCache.quadFeats[quadIds[q]];
+				const ThreadArena& arena = sColCache.arenas[slice.arenaId];
+				const FeatureSimdBlock8* allBlocks = arena.featBlocks.data();
+				CFeature* const* allPtrs = arena.featPtrs.data();
+				uint32_t blkOff = 0;
+
+				while (blkOff < slice.blockCount) {
+					uint32_t hitCount = 0;
+					const uint32_t processed = ScanFeatureBlocks(
+						allBlocks + slice.blockBegin + blkOff,
+						slice.blockCount - blkOff,
+						colliderPos.x,
+						colliderPos.y,
+						colliderPos.z,
+						colliderParams.y,
+						hitBuf,
+						MAX_HIT_BUF,
+						hitCount
+					);
+
+					const uint32_t baseSlot = (slice.blockBegin + blkOff) * 8;
+					for (uint32_t h = 0; h < hitCount; ++h) {
+						const uint32_t slot = baseSlot + hitBuf[h];
+						CFeature* collidee = allPtrs[slot];
+						if unlikely(collidee == nullptr)
+							continue;
+
+						if (needDedup) {
+							if (q == 0) {
+								seen.InsertUnsafe(collidee);
+							} else if (seen.InsertAndCheckDuplicate(collidee)) {
+								continue;
+							}
+						}
+
+						const float totRad = featSearchRadius + collidee->radius;
+						if (colliderPos.SqDistance(collidee->pos) >= (totRad * totRad))
+							continue;
+
+						processFeature(collidee, allBlocks[slot >> 3].collDist[slot & 7], true);
+					}
+
+					blkOff += processed;
+				}
+			}
+			return;
+		}
+	}
+
+	// copy on purpose, since DoDamage below can call Lua
+	QuadFieldQuery qfQuery;
+	qfQuery.threadOwner = curThread;
+	quadField.GetFeaturesExact(qfQuery, collider->pos, featSearchRadius);
+
+	for (CFeature* collidee: *qfQuery.features) {
+		processFeature(collidee, -1.0f, false);
 	}
 }
 
@@ -3183,9 +4077,9 @@ void CGroundMoveType::KeepPointingTo(float3 pos, float distance, bool aggressive
 /**
 * @brief Orients owner so that weapon[0]'s arc includes mainHeadingPos
 */
-void CGroundMoveType::SetMainHeading() {
+void CGroundMoveType::SetMainHeading(short* deferredScriptDelta, bool* deferredCallScript) {
 	if (!useMainHeading || owner->weapons.empty()) {
-		ChangeHeading(owner->heading);
+		ChangeHeading(owner->heading, deferredScriptDelta, deferredCallScript);
 		return;
 	}
 
@@ -3209,7 +4103,7 @@ void CGroundMoveType::SetMainHeading() {
 	if (progressState == Active) {
 		if (owner->heading != newHeading) {
 			// start or continue turning
-			ChangeHeading(newHeading);
+			ChangeHeading(newHeading, deferredScriptDelta, deferredCallScript);
 		} else {
 			// stop turning
 			progressState = Done;
@@ -3340,17 +4234,6 @@ void CGroundMoveType::UpdatePos(const CUnit* unit, const float3& moveDir, float3
 	const float3 newPos = unit->pos + moveDir;
 	resultantMove = moveDir;
 
-	// The series of tests done here will benefit from using the same cached results.
-	MoveDef* md = unit->moveDef;
-	int tempNum = gs->GetMtTempNum(thread);
-
-	MoveTypes::CheckCollisionQuery virtualObject(unit);
-	MoveDefs::CollisionQueryStateTrack queryState;
-
-	const bool isSubmersible = md->IsComplexSubmersible();
-	if (!isSubmersible)
-		virtualObject.DisableHeightChecks();
-
 	auto toMapSquare = [](float3 pos) {
 		return int2({int(pos.x / SQUARE_SIZE), int(pos.z / SQUARE_SIZE)});
 	};
@@ -3359,7 +4242,21 @@ void CGroundMoveType::UpdatePos(const CUnit* unit, const float3& moveDir, float3
 		return (square.y * mapDims.mapx) + square.x;
 	};
 
-	auto isSquareOpen = [this, md, unit, &tempNum, thread, &toMapSquare, &virtualObject, &queryState, &isSubmersible](float3 pos) {
+	const int2 prevSquare = toMapSquare(prevPos);
+	const int2 newSquare = toMapSquare(newPos);
+	const int newPosStartSquare = toSquareId(newSquare);
+	if (!positionStuck && toSquareId(prevSquare) == newPosStartSquare) { return; }
+
+	MoveDef* md = unit->moveDef;
+
+	MoveTypes::CheckCollisionQuery virtualObject(unit);
+	MoveDefs::CollisionQueryStateTrack queryState;
+
+	const bool isSubmersible = md->IsComplexSubmersible();
+	if (!isSubmersible)
+		virtualObject.DisableHeightChecks();
+
+	auto isSquareOpen = [this, md, unit, thread, &toMapSquare, &virtualObject, &queryState, &isSubmersible](float3 pos) {
 		int2 checkSquare = toMapSquare(pos);
 		if ( checkSquare.x < 0
 			|| checkSquare.y < 0
@@ -3370,8 +4267,6 @@ void CGroundMoveType::UpdatePos(const CUnit* unit, const float3& moveDir, float3
 		
 		if (isSubmersible){
 			md->UpdateCheckCollisionQuery(virtualObject, queryState, checkSquare);
-			if (queryState.refreshCollisionCache)
-				tempNum = gs->GetMtTempNum(thread);
 		}
 
 		// separate calls because terrain is only checked for in the centre square, while
@@ -3379,7 +4274,7 @@ void CGroundMoveType::UpdatePos(const CUnit* unit, const float3& moveDir, float3
 		bool result = ( pathController.IgnoreTerrain(*md, pos) ||
 				 unit->moveDef->TestMoveSquare(virtualObject, pos, (pos - unit->pos), true, false, true, nullptr, nullptr, thread)
 			   )
-				&& unit->moveDef->TestMovePositionForObjects(&virtualObject, pos, tempNum, thread);
+				&& unit->moveDef->TestMovePositionForObjects(&virtualObject, pos, 0, thread);
 
 		return result;
 	};
@@ -3387,11 +4282,6 @@ void CGroundMoveType::UpdatePos(const CUnit* unit, const float3& moveDir, float3
 	auto toPosition = [](int2 square) {
 		return float3({float(square.x * SQUARE_SIZE + 1), 0.f, float(square.y * SQUARE_SIZE + 1)});
 	};
-
-	const int2 prevSquare = toMapSquare(prevPos);
-	const int2 newSquare = toMapSquare(newPos);
-	const int newPosStartSquare = toSquareId(newSquare);
-	if (!positionStuck && toSquareId(prevSquare) == newPosStartSquare) { return; }
 
 	bool isSquareBlocked = !isSquareOpen(newPos);
 	if (!isSquareBlocked) {

@@ -123,28 +123,38 @@ void CGroundBlockingObjectMap::RemoveGroundBlockingObject(CSolidObject* object)
 	const int sz = object->zsize;
 
 	object->ClearPhysicalStateBit(CSolidObject::PSTATE_BIT_BLOCKING);
-	ObjectCollisionMapHelper objectCol(*object);
 
-	for (int z = bz; z < bz + sz; ++z) {
-		for (int x = bx; x < bx + sx; ++x) {
-			auto yardmapState = object->GetGroundBlockingMaskAtPos({x * SQUARE_SIZE * 1.0f, 0.0f, z * SQUARE_SIZE * 1.0f});
+	if (object->GetBlockMap() == nullptr) {
+		for (int z = bz; z < bz + sz; ++z) {
+			const int row = z * mapDims.mapx;
+			for (int x = bx; x < bx + sx; ++x) {
+				CellErase(row + x, object);
+			}
+		}
+	} else {
+		ObjectCollisionMapHelper objectCol(*object);
 
-			// Remove Exit-only zone
-			if (yardmapState & YARDMAP_EXITONLY){
-				objectCol.ClearExitOnlyAt(x, z);
-				objectCol.ClearBlockBuildingAt(x, z);
-				continue;
-			}
-			if (yardmapState & YARDMAP_UNBUILDABLE) {
-				objectCol.ClearBlockBuildingAt(x, z);
-				continue;
-			}
-			if (yardmapState & (YARDMAP_YARD|YARDMAP_YARDINV)) {
-				objectCol.ClearBlockBuildingAt(x, z);
-				// may need to be removed from ground map
-			}
+		for (int z = bz; z < bz + sz; ++z) {
+			for (int x = bx; x < bx + sx; ++x) {
+				auto yardmapState = object->GetGroundBlockingMaskAtPos({x * SQUARE_SIZE * 1.0f, 0.0f, z * SQUARE_SIZE * 1.0f});
 
-			CellErase(z * mapDims.mapx + x, object);
+				// Remove Exit-only zone
+				if (yardmapState & YARDMAP_EXITONLY){
+					objectCol.ClearExitOnlyAt(x, z);
+					objectCol.ClearBlockBuildingAt(x, z);
+					continue;
+				}
+				if (yardmapState & YARDMAP_UNBUILDABLE) {
+					objectCol.ClearBlockBuildingAt(x, z);
+					continue;
+				}
+				if (yardmapState & (YARDMAP_YARD|YARDMAP_YARDINV)) {
+					objectCol.ClearBlockBuildingAt(x, z);
+					// may need to be removed from ground map
+				}
+
+				CellErase(z * mapDims.mapx + x, object);
+			}
 		}
 	}
 
@@ -153,6 +163,40 @@ void CGroundBlockingObjectMap::RemoveGroundBlockingObject(CSolidObject* object)
 		return;
 
 	pathManager->TerrainChange(bx, bz, bx + sx, bz + sz, TERRAINCHANGE_OBJECT_DELETED);
+}
+
+void CGroundBlockingObjectMap::ReblockSamePos(CSolidObject* object)
+{
+	RECOIL_DETAILED_TRACY_ZONE;
+	assert(object->GetBlockMap() == nullptr);
+	assert(object->IsBlocking());
+
+	const int bx = object->mapPos.x;
+	const int bz = object->mapPos.y;
+	const int sx = object->xsize;
+	const int sz = object->zsize;
+
+	for (int z = bz; z < bz + sz; ++z) {
+		const int row = z * mapDims.mapx;
+		for (int x = bx; x < bx + sx; ++x) {
+			const unsigned int sqr = row + x;
+			const ArrCell& ac = GetArrCell(sqr);
+			const uint32_t n = ac.GetNumObjs();
+
+			// Common case: sole occupant or already at the back (no spillover) —
+			// CellErase + CellInsertUnique leaves the cell bit-identical.
+			if likely(ac.GetVecIndx() == 0 && n > 0 && ac[n - 1] == object)
+				continue;
+
+			CellErase(sqr, object);
+			CellInsertUnique(sqr, object);
+		}
+	}
+
+	object->SetMapPos(object->mapPos);
+
+	if (object->moveDef != nullptr)
+		return;
 }
 
 

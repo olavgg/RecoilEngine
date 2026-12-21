@@ -495,7 +495,10 @@ void CProjectileDrawer::UpdateDrawFlags()
 	const CCamera* camUWRefl = CCameraHandler::GetCamera(CCamera::CAMTYPE_UWREFL);
 	const CCamera* camShadow = CCameraHandler::GetCamera(CCamera::CAMTYPE_SHADOW);
 
-	for_mt(0, renderProjectiles.size(), [this, reflMinRadius, drawReflPass, drawShadowPass, timeOffset, camPlayer, camUWRefl, camShadow](int i) {
+	const size_t count = renderProjectiles.size();
+	auto updateProj = [this, count, reflMinRadius, drawReflPass, drawShadowPass, timeOffset, camPlayer, camUWRefl, camShadow](int i) {
+		if (static_cast<size_t>(i + 4) < count)
+			__builtin_prefetch(renderProjectiles[i + 4], 1, 1);
 		CProjectile* p = renderProjectiles[i];
 		const bool hasModel = (p->model != nullptr);
 
@@ -546,7 +549,14 @@ void CProjectileDrawer::UpdateDrawFlags()
 			if (p->piece)
 				p->AddDrawFlag(DrawFlags::SO_SHTRAN_FLAG);
 		}
-	});
+	};
+
+	if (count < 64u) {
+		for (size_t i = 0; i < count; ++i)
+			updateProj(static_cast<int>(i));
+	} else {
+		for_mt_chunk(0, count, updateProj, 32, 128);
+	}
 
 }
 

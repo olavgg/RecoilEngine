@@ -12,7 +12,9 @@ public:
 	CNoWeapon(CUnit* owner = nullptr, const WeaponDef* def = nullptr): CWeapon(owner, def) {}
 
 	void Update() override final {}
+	bool SupportsMTUpdate() const override final { return false; }
 	void SlowUpdate() override final {}
+	SlowUpdatePreResult SlowUpdatePreAutoTarget() override final { return SlowUpdatePreResult::Done; }
 	void Init() override final {}
 
 private:

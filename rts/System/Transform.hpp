@@ -78,6 +78,15 @@ struct Transform {
 	void AssertNaNs() const;
 };
 
+inline Transform Transform::operator*(const Transform& childTra) const
+{
+	return Transform{
+		r * childTra.r,
+		t + r.Rotate(s * childTra.t),
+		s * childTra.s
+	};
+}
+
 inline float3 Transform::operator*(const float3& v) const
 {
 	// Scale, Rotate, Translate

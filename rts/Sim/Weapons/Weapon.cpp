@@ -9,6 +9,7 @@
 #include "Lua/LuaConfig.h"
 #include "Map/Ground.h"
 #include "Map/MapInfo.h"
+#include "Rendering/GlobalRendering.h"
 #include "Sim/Misc/CollisionHandler.h"
 #include "Sim/Misc/CollisionVolume.h"
 #include "Sim/Misc/GlobalSynced.h"
@@ -307,6 +308,14 @@ void CWeapon::UpdateWantedDir()
 	}
 }
 
+float3 CWeapon::ComputeWantedDirMT(const float3& targetPos, bool& outCacheMiss) const
+{
+	outCacheMiss = false;
+	if (!onlyForward)
+		return (targetPos - aimFromPos).SafeNormalize();
+	return owner->frontdir;
+}
+
 
 float CWeapon::GetPredictedImpactTime(const float3& p) const
 {
@@ -368,10 +377,15 @@ void CWeapon::UpdateAim()
 
 bool CWeapon::CheckAimingAngle() const
 {
+	return CheckAimingAngleForPos(currentTargetPos);
+}
+
+bool CWeapon::CheckAimingAngleForPos(const float3& targetPos) const
+{
 	RECOIL_DETAILED_TRACY_ZONE;
 	// check fire angle constraints
 	// TODO: write a per-weapontype CheckAim()?
-	const float3 worldTargetDir = (currentTargetPos - owner->pos).SafeNormalize();
+	const float3 worldTargetDir = (targetPos - owner->pos).SafeNormalize();
 	const float3 worldMainDir = owner->GetObjectSpaceVec(mainDir);
 
 	// weapon finished a previously started AimWeapon thread and wants to
@@ -381,13 +395,17 @@ bool CWeapon::CheckAimingAngle() const
 
 
 bool CWeapon::CanCallAimingScript(bool validAngle) const {
+	return CanCallAimingScriptForDir(wantedDir, validAngle);
+}
+
+bool CWeapon::CanCallAimingScriptForDir(const float3& dir, bool validAngle) const {
 	RECOIL_DETAILED_TRACY_ZONE;
 	constexpr float maxAimOffset = 0.93969262078590838405410927732473; // math::cos(20.0f * math::DEG_TO_RAD);
 
 	bool ret = (gs->frameNum >= (lastAimedFrame + reaimTime));
 
-	ret |= (wantedDir.dot(lastRequestedDir) <= weaponDef->maxFireAngle);
-	ret |= (wantedDir.dot(lastRequestedDir) <= maxAimOffset);
+	ret |= (dir.dot(lastRequestedDir) <= weaponDef->maxFireAngle);
+	ret |= (dir.dot(lastRequestedDir) <= maxAimOffset);
 
 	// NOTE: angleGood checks unit/maindir, not the weapon's current dir
 	// ret |= (!validAngle);
@@ -468,6 +486,145 @@ bool CWeapon::CanFire(bool ignoreAngleGood, bool ignoreTargetType, bool ignoreRe
 	return true;
 }
 
+bool CWeapon::CanFireWithState(bool curAngleGood, const float3& curWantedDir, const float3& curLastRequestedDir) const
+{
+	if (!curAngleGood)
+		return false;
+
+	if ((salvoLeft > 0) || (nextSalvo > gs->frameNum))
+		return false;
+
+	if (!HaveTarget())
+		return false;
+
+	if (reloadStatus > gs->frameNum)
+		return false;
+
+	if (weaponDef->stockpile && numStockpiled == 0)
+		return false;
+
+	if (!weaponDef->fireSubmersed && aimFromPos.y <= 0.0f)
+		return false;
+
+	if (weaponDef->maxFireAngle > -1.0f) {
+		if (curWantedDir.dot(curLastRequestedDir) <= weaponDef->maxFireAngle)
+			return false;
+	}
+
+	const CPlayer* fpsPlayer = owner->fpsControlPlayer;
+	if (fpsPlayer != nullptr && !fpsPlayer->fpsController.mouse1 && !fpsPlayer->fpsController.mouse2)
+		return false;
+
+	return true;
+}
+
+bool CWeapon::CanPrecomputeUpdateMT() const
+{
+	if (!HaveTarget())
+		return false;
+	if (currentTarget.type == Target_Intercept)
+		return false;
+	if (salvoLeft != 0 || weaponDef->stockpile || fastQueryPointUpdate)
+		return false;
+	if (owner->fpsControlPlayer != nullptr)
+		return false;
+	if (fastAutoRetargeting && currentTarget.unit != nullptr && currentTarget.unit->isDead)
+		return false;
+	if (HaveDeniedInterceptTarget())
+		return false;
+	return true;
+}
+
+void CWeapon::PrecomputeUpdateMT(MTUpdatePrecompute& out) const
+{
+	out.valid = false;
+	out.targetSnap = currentTarget;
+	out.ownerPosSnap = owner->pos;
+	out.aimFromPosSnap = aimFromPos;
+	out.muzzlePosSnap = weaponMuzzlePos;
+	out.lastRequestedDirSnap = lastRequestedDir;
+	out.reloadStatusSnap = reloadStatus;
+	out.nextSalvoSnap = nextSalvo;
+	out.lastAimedFrameSnap = lastAimedFrame;
+	out.rangeSnap = range;
+	out.angleGoodSnap = angleGood;
+	out.targetUnitDeadSnap = false;
+	if (currentTarget.type == Target_Unit && currentTarget.unit != nullptr) {
+		out.targetUnitPos = currentTarget.unit->pos;
+		out.targetUnitSpeed = currentTarget.unit->speed;
+		out.targetUnitDeadSnap = currentTarget.unit->isDead;
+	}
+
+	out.targetPos = GetLeadTargetPos(currentTarget);
+	out.wantedDir = ComputeWantedDirMT(out.targetPos, out.wantedDirCacheMiss);
+
+	const bool validAngle = CheckAimingAngleForPos(out.targetPos);
+	out.newAngleGood = angleGood & validAngle;
+	out.needAimScript = CanCallAimingScriptForDir(out.wantedDir, out.newAngleGood);
+	out.canFire = false;
+	out.testedTryTarget = false;
+	out.tryTargetOk = false;
+
+	if (!out.needAimScript) {
+		if (CanFireWithState(out.newAngleGood, out.wantedDir, lastRequestedDir)) {
+			out.canFire = true;
+			out.tryTargetOk = TryTarget(out.targetPos, currentTarget, true);
+			out.testedTryTarget = true;
+		}
+	}
+
+	out.valid = true;
+}
+
+bool CWeapon::TryCommitPrecomputedUpdate(const MTUpdatePrecompute& pre)
+{
+	if (!pre.valid)
+		return false;
+	if (salvoLeft != 0 || fastQueryPointUpdate || weaponDef->stockpile)
+		return false;
+	if (currentTarget != pre.targetSnap)
+		return false;
+	if (owner->pos != pre.ownerPosSnap || aimFromPos != pre.aimFromPosSnap || weaponMuzzlePos != pre.muzzlePosSnap)
+		return false;
+	if (angleGood != pre.angleGoodSnap || reloadStatus != pre.reloadStatusSnap
+		|| nextSalvo != pre.nextSalvoSnap || range != pre.rangeSnap
+		|| lastAimedFrame != pre.lastAimedFrameSnap || lastRequestedDir != pre.lastRequestedDirSnap)
+		return false;
+	if (currentTarget.type == Target_Unit) {
+		if (currentTarget.unit == nullptr)
+			return false;
+		if (currentTarget.unit->isDead != pre.targetUnitDeadSnap)
+			return false;
+		if (currentTarget.unit->pos != pre.targetUnitPos || currentTarget.unit->speed != pre.targetUnitSpeed)
+			return false;
+	}
+	if (pre.testedTryTarget && quadField.HasDirtyColQuad(aimFromPos, range))
+		return false;
+
+	currentTargetPos = pre.targetPos;
+	wantedDir = pre.wantedDir;
+	if (pre.wantedDirCacheMiss)
+		CommitWantedDirCache(pre.targetPos - aimFromPos, pre.wantedDir);
+
+	if (pre.needAimScript) {
+		CallAimingScript(!weaponDef->allowNonBlockingAim);
+		UpdateFire();
+		UpdateSalvo();
+		return true;
+	}
+
+	angleGood = pre.newAngleGood;
+	if (pre.canFire && pre.testedTryTarget && pre.tryTargetOk) {
+		// Re-run cheap non-raycast checks so mid-loop state mutations (e.g. target set crashing,
+		// LOS/neutral/transporter changes, or sibling weapon script edits) match serial Update().
+		if (CanFire(false, false, false) && TestTarget(pre.targetPos, currentTarget) && TestRange(pre.targetPos, currentTarget)) {
+			UpdateFireAfterTryTarget();
+			UpdateSalvo();
+		}
+	}
+	return true;
+}
+
 void CWeapon::UpdateFire()
 {
 	RECOIL_DETAILED_TRACY_ZONE;
@@ -482,6 +639,11 @@ void CWeapon::UpdateFire()
 	if (!TryTarget(currentTargetPos, currentTarget, true))
 		return;
 
+	UpdateFireAfterTryTarget();
+}
+
+void CWeapon::UpdateFireAfterTryTarget()
+{
 	// pre-check if we got enough resources (so CobBlockShot gets only called when really possible to shoot)
 	if (!weaponDef->stockpile && !owner->HaveResources(weaponDef->cost))
 		return;
@@ -736,6 +898,12 @@ bool CWeapon::AutoTarget()
 	if (!AllowWeaponAutoTarget())
 		return false;
 
+	return AutoTargetAllowed();
+}
+
+bool CWeapon::AutoTargetAllowed()
+{
+	RECOIL_DETAILED_TRACY_ZONE;
 	// search for other in-range targets
 	lastTargetRetry = gs->frameNum;
 
@@ -789,8 +957,89 @@ bool CWeapon::AutoTarget()
 	return false;
 }
 
+CUnit* CWeapon::FindAutoTargetMT(int threadNum, std::vector<WeaponTargetCand>& targetCands) const
+{
+	RECOIL_DETAILED_TRACY_ZONE;
+	const CUnit* avoidUnit = (avoidTarget && HaveUnitTarget()) ? currentTarget.unit : nullptr;
 
-void CWeapon::SlowUpdate()
+	const size_t n = CGameHelper::GenerateWeaponTargetsMT(threadNum, this, avoidUnit, targetCands);
+	if (n == 0)
+		return nullptr;
+
+	const auto candLess = [](const WeaponTargetCand& a, const WeaponTargetCand& b) {
+		return (a.priority != b.priority) ? (a.priority < b.priority) : (a.orderIdx < b.orderIdx);
+	};
+
+	const bool useBoost = (autoTargetRangeBoost > 0.0f);
+	const bool allowNeutral = (owner->fireState >= FIRESTATE_FIREATNEUTRAL);
+
+	// Fast O(N) top-1 check: avoids sorting all N targets when the highest-priority target is valid.
+	{
+		const auto minIt = std::min_element(targetCands.begin(), targetCands.end(), candLess);
+		CUnit* bestUnit = minIt->unit;
+		if (((bestUnit->category & badTargetCategory) == 0)
+			&& (allowNeutral || !bestUnit->IsNeutral())
+			&& TryTarget(SWeaponTarget(bestUnit, false, useBoost)))
+		{
+			return bestUnit;
+		}
+	}
+
+	CUnit* goodTargetUnit = nullptr;
+	CUnit*  badTargetUnit = nullptr;
+
+	auto scanRange = [&](size_t beg, size_t end) -> bool {
+		for (size_t i = beg; i < end; ++i) {
+			CUnit* unit = targetCands[i].unit;
+
+			const bool isBadTarget = (unit->category & badTargetCategory);
+
+			if (isBadTarget && (badTargetUnit != nullptr))
+				continue;
+
+			if (!TryTarget(SWeaponTarget(unit, false, useBoost)))
+				continue;
+
+			if (!allowNeutral && unit->IsNeutral())
+				continue;
+
+			if (isBadTarget) {
+				badTargetUnit = unit;
+				continue;
+			}
+
+			goodTargetUnit = unit;
+			return true;
+		}
+		return false;
+	};
+
+	constexpr size_t TOP_K = 8;
+	const size_t k = std::min(n, TOP_K);
+	std::partial_sort(targetCands.begin(), targetCands.begin() + k, targetCands.end(), candLess);
+
+	if (scanRange(0, k))
+		return goodTargetUnit;
+
+	if (n > k) {
+		std::sort(targetCands.begin() + k, targetCands.end(), candLess);
+		scanRange(k, n);
+	}
+
+	return (goodTargetUnit != nullptr) ? goodTargetUnit : badTargetUnit;
+}
+
+void CWeapon::ApplyAutoTargetResult(CUnit* targetUnit)
+{
+	RECOIL_DETAILED_TRACY_ZONE;
+	lastTargetRetry = gs->frameNum;
+
+	if (targetUnit != nullptr) {
+		SetAttackTarget(SWeaponTarget(targetUnit));
+	}
+}
+
+void CWeapon::SlowUpdateCommon()
 {
 	RECOIL_DETAILED_TRACY_ZONE;
 	errorVectorAdd = (gsRNG.NextVector() - errorVector) * (1.0f / UNIT_SLOWUPDATE_RATE);
@@ -820,8 +1069,30 @@ void CWeapon::SlowUpdate()
 		//Try to return fire
 		Attack(owner->lastAttacker);
 	}
+}
+
+void CWeapon::SlowUpdate()
+{
+	RECOIL_DETAILED_TRACY_ZONE;
+	SlowUpdateCommon();
 	// AutoTarget: Find new/better Target
 	AutoTarget();
+}
+
+CWeapon::SlowUpdatePreResult CWeapon::SlowUpdatePreAutoTarget()
+{
+	RECOIL_DETAILED_TRACY_ZONE;
+	SlowUpdateCommon();
+
+	if (!AllowWeaponAutoTarget())
+		return (slavedTo != nullptr) ? SlowUpdatePreResult::NeedsSlavedSync : SlowUpdatePreResult::Done;
+
+	if (hasTargetWeight || eventHandler.HasAllowWeaponTargetWatcher(weaponDef->id)) {
+		AutoTargetAllowed();
+		return SlowUpdatePreResult::Done;
+	}
+
+	return SlowUpdatePreResult::NeedsMTAutoTarget;
 }
 
 

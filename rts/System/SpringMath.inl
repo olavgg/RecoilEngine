@@ -157,6 +157,12 @@ inline float ClampRad(float f)
 {
 	// handle a special case of f==-0.0f, it can be eliminated by adding 0.0f
 	f += 0.0f;
+	// For every float in [0, TWOPI), f / TWOPI is strictly < 1.0f in IEEE-754 single precision
+	// so floor(f / TWOPI) == 0.0f and f - TWOPI * 0.0f == f. Avoids div + libm floorf call.
+	if likely(f >= 0.0f && f < math::TWOPI)
+		return f;
+	if likely(f > -math::TWOPI && f < 0.0f)
+		return f + math::TWOPI;
 	// fmod is not good here because it calculates the remainder, but we need the arithmetic modulus
 	/*
 	f  = math::fmod(f, math::TWOPI);

@@ -118,6 +118,7 @@ std::vector<float> CReadMap::maxHeightMap;
 std::array<std::vector<float>, CReadMap::numHeightMipMaps - 1> CReadMap::mipCenterHeightMaps;
 
 std::vector<float3> CReadMap::faceNormalsSynced;
+uint64_t CReadMap::syncedHeightMapEpoch = 0;
 std::vector<float3> CReadMap::faceNormalsUnsynced;
 std::vector<float3> CReadMap::centerNormalsSynced;
 std::vector<float3> CReadMap::centerNormalsUnsynced;
@@ -519,6 +520,7 @@ void CReadMap::UpdateDraw(bool firstCall)
 void CReadMap::UpdateHeightMapSynced(const SRectangle& hgtMapRect)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+	++syncedHeightMapEpoch;
 	const bool initialize = (hgtMapRect == SRectangle{ 0, 0, mapDims.mapx, mapDims.mapy });
 
 	const int2 mins = {hgtMapRect.x1 - 1, hgtMapRect.z1 - 1};
@@ -655,14 +657,29 @@ void CReadMap::UpdateMipHeightmaps(const SRectangle& rect, bool initialize)
 		float* topMipMap = mipPointerHeightMaps[i    ];
 		float* subMipMap = mipPointerHeightMaps[i + 1];
 
-		for (int y = sy; y < ey; y += 2) {
-			for (int x = sx; x < ex; x += 2) {
-				const float height =
-					topMipMap[(x    ) + (y    ) * hmapx] +
-					topMipMap[(x    ) + (y + 1) * hmapx] +
-					topMipMap[(x + 1) + (y    ) * hmapx] +
-					topMipMap[(x + 1) + (y + 1) * hmapx];
-				subMipMap[(x / 2) + (y / 2) * hmapx / 2] = height * 0.25f;
+		const int numRows = (ey - sy + 1) / 2;
+		if (numRows >= 64) {
+			for_mt_chunk(0, numRows, [sy, sx, ex, hmapx, topMipMap, subMipMap](const int row) {
+				const int y = sy + row * 2;
+				for (int x = sx; x < ex; x += 2) {
+					const float height =
+						topMipMap[(x    ) + (y    ) * hmapx] +
+						topMipMap[(x    ) + (y + 1) * hmapx] +
+						topMipMap[(x + 1) + (y    ) * hmapx] +
+						topMipMap[(x + 1) + (y + 1) * hmapx];
+					subMipMap[(x / 2) + (y / 2) * hmapx / 2] = height * 0.25f;
+				}
+			}, 1, 32);
+		} else {
+			for (int y = sy; y < ey; y += 2) {
+				for (int x = sx; x < ex; x += 2) {
+					const float height =
+						topMipMap[(x    ) + (y    ) * hmapx] +
+						topMipMap[(x    ) + (y + 1) * hmapx] +
+						topMipMap[(x + 1) + (y    ) * hmapx] +
+						topMipMap[(x + 1) + (y + 1) * hmapx];
+					subMipMap[(x / 2) + (y / 2) * hmapx / 2] = height * 0.25f;
+				}
 			}
 		}
 	}

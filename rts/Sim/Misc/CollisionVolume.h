@@ -131,6 +131,7 @@ public:
 private:
 	float GetPointSurfaceDistance(const CSolidObject* obj, const LocalModelPiece* lmp, const CMatrix44f& mat, const float3& pos) const;
 	float GetPointSurfaceDistance(const CMatrix44f& mv, const float3& p) const;
+	float GetPointSurfaceDistanceLocal(float3 pv) const;
 
 	float GetCylinderDistance(const float3& pv, size_t axisA = 0, size_t axisB = 1, size_t axisC = 2) const;
 	float GetEllipsoidDistance(const float3& pv) const;

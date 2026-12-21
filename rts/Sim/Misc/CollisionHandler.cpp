@@ -11,14 +11,20 @@
 
 #include "System/Misc/TracyDefs.h"
 
-unsigned int CCollisionHandler::numDiscTests = 0;
-unsigned int CCollisionHandler::numContTests = 0;
+std::array<CCollisionHandler::PaddedCounter, ThreadPool::MAX_THREADS> CCollisionHandler::numDiscTests = {};
+std::array<CCollisionHandler::PaddedCounter, ThreadPool::MAX_THREADS> CCollisionHandler::numContTests = {};
 
 
 
 void CCollisionHandler::PrintStats()
 {
-	LOG("[CCollisionHandler] dis-/continuous tests: %i/%i", numDiscTests, numContTests);
+	unsigned int discTotal = 0;
+	unsigned int contTotal = 0;
+	for (const auto& c : numDiscTests)
+		discTotal += c.value;
+	for (const auto& c : numContTests)
+		contTotal += c.value;
+	LOG("[CCollisionHandler] dis-/continuous tests: %i/%i", discTotal, contTotal);
 }
 
 
@@ -142,7 +148,7 @@ bool CCollisionHandler::CollisionFootPrint(const CSolidObject* o, const float3& 
 bool CCollisionHandler::Collision(const CollisionVolume* v, const CMatrix44f& m, const float3& p)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
-	numDiscTests += 1;
+	numDiscTests[ThreadPool::GetThreadNum()].value += 1;
 
 	// get the inverse volume transformation matrix and
 	// apply it to the projectile's position, then test
@@ -258,6 +264,37 @@ bool CCollisionHandler::IntersectPieceTreeHelper(
 }
 */
 
+static inline bool SegmentMissesSphere(const float3& p0, const float3& segDir, float segLenSq, float invSegLenSq, const float3& center, float radiusSq)
+{
+	const float3 toCenter = center - p0;
+	if (segLenSq > 1e-12f) {
+		const float proj = toCenter.dot(segDir);
+		if (proj <= 0.0f)
+			return (toCenter.SqLength() > radiusSq);
+		if (proj >= segLenSq)
+			return ((toCenter - segDir).SqLength() > radiusSq);
+		const float t = proj * invSegLenSq;
+		return ((toCenter - segDir * t).SqLength() > radiusSq);
+	}
+	return (toCenter.SqLength() > radiusSq);
+}
+
+static inline bool SegmentMissesSphereNoDiv(const float3& p0, const float3& p1, const float3& center, float radiusSq)
+{
+	const float3 toCenter = center - p0;
+	const float3 segDir = p1 - p0;
+	const float segLenSq = segDir.SqLength();
+	if (segLenSq <= 1e-12f)
+		return (toCenter.SqLength() > radiusSq);
+	const float proj = toCenter.dot(segDir);
+	if (proj <= 0.0f)
+		return (toCenter.SqLength() > radiusSq);
+	if (proj >= segLenSq)
+		return ((center - p1).SqLength() > radiusSq);
+	const float t = proj / segLenSq;
+	return ((toCenter - segDir * t).SqLength() > radiusSq);
+}
+
 bool CCollisionHandler::IntersectPiecesHelper(
 	const CSolidObject* o,
 	const CMatrix44f& m,
@@ -267,6 +304,10 @@ bool CCollisionHandler::IntersectPiecesHelper(
 ) {
 	RECOIL_DETAILED_TRACY_ZONE;
 	CMatrix44f volMat;
+
+	const float3 segDir = p1 - p0;
+	const float segLenSq = segDir.SqLength();
+	const float invSegLenSq = (segLenSq > 1e-12f) ? (1.0f / segLenSq) : 0.0f;
 
 	float minDistSq = std::numeric_limits<float>::max();
 	float curDistSq = minDistSq;
@@ -280,6 +321,11 @@ bool CCollisionHandler::IntersectPiecesHelper(
 
 		volMat = m * lmp->GetModelSpaceMatrix();
 		volMat.Translate(lmpVol->GetOffsets());
+
+		const float pieceScale = math::fabs(lmp->GetModelSpaceTransformRaw().s);
+		const float pieceRad = lmpVol->GetBoundingRadius() * pieceScale + 0.05f;
+		if (SegmentMissesSphere(p0, segDir, segLenSq, invSegLenSq, volMat.GetPos(), pieceRad * pieceRad))
+			continue;
 
 		CollisionQuery cqn;
 		if (!CCollisionHandler::Intersect(lmpVol, volMat, p0, p1, &cqn))
@@ -320,6 +366,14 @@ bool CCollisionHandler::IntersectPieceTree(
 	const LocalModel& lm = o->localModel;
 	const CollisionVolume* bv = lm.GetBoundingVolume();
 
+	// Fast bounding-sphere reject before building & inverting the OOBB matrix
+	const float3 segDir = p1 - p0;
+	const float segLenSq = segDir.SqLength();
+	const float invSegLenSq = (segLenSq > 1e-12f) ? (1.0f / segLenSq) : 0.0f;
+	const float bvRad = bv->GetBoundingRadius() + 0.05f;
+	if (SegmentMissesSphere(p0, segDir, segLenSq, invSegLenSq, m.Mul(bv->GetOffsets()), bvRad * bvRad))
+		return false;
+
 	// defer to IntersectBox for the early-out test; align OOBB
 	// to object's axes (unlike a regular CV this is positioned
 	// relative to o->pos, so pass scale=0 to ignore the normal
@@ -340,11 +394,19 @@ inline bool CCollisionHandler::Intersect(
 	float s
 ) {
 	RECOIL_DETAILED_TRACY_ZONE;
+	// Fast conservative bounding-sphere reject before copying and inverting the 4x4 transform matrix.
+	// Uses +0.05f safety margin so hits are bit-exact with the full InvertAffine() test below.
+	const float boundRad = v->GetBoundingRadius() + 0.05f;
+	const float3 center = m.Mul(o->relMidPos * s + v->GetOffsets());
+	if (SegmentMissesSphereNoDiv(p0, p1, center, boundRad * boundRad)) {
+		numContTests[ThreadPool::GetThreadNum()].value += 1;
+		return false;
+	}
+
 	// transform into midpos-relative space where the CV is
 	// positioned; we have to translate by relMidPos to get
 	// to midPos because GetTransformMatrix() only uses pos
 	// for all CSolidObject types
-	//
 	CMatrix44f mr = m;
 
 	mr.Translate(o->relMidPos * s);
@@ -356,7 +418,7 @@ inline bool CCollisionHandler::Intersect(
 bool CCollisionHandler::Intersect(const CollisionVolume* v, const CMatrix44f& m, const float3& p0, const float3& p1, CollisionQuery* q)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
-	numContTests += 1;
+	numContTests[ThreadPool::GetThreadNum()].value += 1;
 
 	const CMatrix44f mInv = m.InvertAffine();
 	const float3 pi0 = mInv.Mul(p0);

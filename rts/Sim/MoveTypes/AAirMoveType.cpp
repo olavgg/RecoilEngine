@@ -44,6 +44,8 @@ CR_REG_METADATA(AAirMoveType, (
 	CR_MEMBER(useSmoothMesh),
 	CR_MEMBER(canSubmerge),
 	CR_MEMBER(floatOnWater),
+	CR_IGNORED(mtSkipCollisionQuery),
+	CR_IGNORED(mtSkipAirAvoidQuery),
 
 	CR_MEMBER(lastCollidee),
 
@@ -251,6 +253,16 @@ void AAirMoveType::CheckForCollision()
 	if (!collide)
 		return;
 
+	if (lastCollidee != nullptr) {
+		DeleteDeathDependence(lastCollidee, DEPENDENCE_LASTCOLWARN);
+
+		lastCollidee = nullptr;
+		collisionState = COLLISION_NOUNIT;
+	}
+
+	if (mtSkipAirAvoidQuery)
+		return;
+
 	const SyncedFloat3& pos = owner->midPos;
 	const SyncedFloat3& forward = owner->frontdir;
 
@@ -258,13 +270,6 @@ void AAirMoveType::CheckForCollision()
 
 	QuadFieldQuery qfQuery;
 	quadField.GetUnitsExact(qfQuery, pos + forward * 121.0f, dist);
-
-	if (lastCollidee != nullptr) {
-		DeleteDeathDependence(lastCollidee, DEPENDENCE_LASTCOLWARN);
-
-		lastCollidee = nullptr;
-		collisionState = COLLISION_NOUNIT;
-	}
 
 	// find closest potential collidee
 	for (CUnit* unit: *qfQuery.units) {

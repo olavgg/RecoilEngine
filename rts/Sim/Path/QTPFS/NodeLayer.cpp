@@ -24,8 +24,10 @@ inline int __bsfd (int mask)
 #include "Node.h"
 
 #include "Map/MapInfo.h"
+#include "Map/ReadMap.h"
 #include "Sim/Misc/ModInfo.h"
 #include "Sim/Misc/GlobalSynced.h"
+#include "Sim/Misc/YardmapStatusEffectsMap.h"
 #include "Sim/MoveTypes/MoveDefHandler.h"
 #include "Sim/MoveTypes/MoveMath/MoveMath.h"
 #include "Sim/Objects/SolidObject.h"
@@ -129,10 +131,30 @@ bool QTPFS::NodeLayer::Update(UpdateThreadData& threadData, bool isInitialUpdate
 	MoveTypes::CheckCollisionQuery virtualObject(md);
 	MoveDefs::CollisionQueryStateTrack queryState;
 
-	const bool isSubmersible = md->IsComplexSubmersible();
-	if (!isSubmersible) {
-		CMoveMath::FloodFillRangeIsBlocked(*md, nullptr, threadData.areaMaxBlockBits, threadData.maxBlockBits, threadData.threadId);
+	bool useSubmersiblePath = md->IsComplexSubmersible();
+	if (useSubmersiblePath) {
+		const float* maxHeightMap = readMap->GetMaxHeightMapSynced();
+		bool anyBelowWater = false;
+		for (int z = blockRect.z1; z < blockRect.z2 && !anyBelowWater; ++z) {
+			const float* row = maxHeightMap + z * mapDims.mapx;
+			for (int x = blockRect.x1; x < blockRect.x2; ++x) {
+				if (row[x] < 0.0f) {
+					anyBelowWater = true;
+					break;
+				}
+			}
+		}
+		useSubmersiblePath = anyBelowWater;
 	}
+
+	const bool anyStructureBlock = (!useSubmersiblePath)
+		? CMoveMath::FloodFillRangeIsBlocked(*md, nullptr, threadData.areaMaxBlockBits, threadData.maxBlockBits, threadData.threadId)
+		: true;
+
+	const bool blockHasExitOnly = yardmapStatusEffectsMap.HasAnyFlagsInRect(
+		blockRect.x1, blockRect.z1, blockRect.x2 - 1, blockRect.z2 - 1,
+		YardmapStatusEffectsMap::EXIT_ONLY
+	);
 
 	auto rangeIsBlocked = [&blockRect, &blockBits](const MoveDef& md, int chmx, int chmz){
 		const int xmin = (chmx - md.xsizeh) - blockRect.x1;
@@ -140,18 +162,17 @@ bool QTPFS::NodeLayer::Update(UpdateThreadData& threadData, bool isInitialUpdate
 		const int xmax = (chmx + md.xsizeh) - blockRect.x1;
 		const int zmax = (chmz + md.zsizeh) - blockRect.z1;
 		const int blockRectWidth = blockRect.GetWidth();
-		int ret = 0;
 
 		// footprints are point-symmetric around <xSquare, zSquare>
 		for (int z = zmin; z <= zmax; z += 2/*FOOTPRINT_ZSTEP*/) {
+			const int rowOff = z * blockRectWidth;
 			for (int x = xmin; x <= xmax; x += 2/*FOOTPRINT_XSTEP*/) {
-				ret |= blockBits[z * blockRectWidth + x];
-				if ((ret & CMoveMath::BLOCK_STRUCTURE) != 0)
-					return ret;
+				if ((blockBits[rowOff + x] & CMoveMath::BLOCK_STRUCTURE) != 0)
+					return static_cast<int>(CMoveMath::BLOCK_STRUCTURE);
 			}
 		}
 
-		return ret;
+		return 0;
 	};
 
 	// Collisions around above/below water units is messy in the engine and trying to pass flags
@@ -184,8 +205,12 @@ bool QTPFS::NodeLayer::Update(UpdateThreadData& threadData, bool isInitialUpdate
 			const int chmx = std::clamp(int(hmx), md->xsizeh, mapDims.mapxm1 + (-md->xsizeh));
 			const int chmz = std::clamp(int(hmz), md->zsizeh, mapDims.mapym1 + (-md->zsizeh));
 
-			int maxBlockBit = (!isSubmersible) ? rangeIsBlocked(*md, chmx, chmz)
-											  : submersibleRangeIsBlocked(*md, chmx, chmz);
+			int maxBlockBit = 0;
+			if (useSubmersiblePath) {
+				maxBlockBit = submersibleRangeIsBlocked(*md, chmx, chmz);
+			} else if (anyStructureBlock) {
+				maxBlockBit = rangeIsBlocked(*md, chmx, chmz);
+			}
 
 			// NOTE:
 			//   movetype code checks ONLY the *CENTER* square of a unit's footprint
@@ -218,7 +243,7 @@ bool QTPFS::NodeLayer::Update(UpdateThreadData& threadData, bool isInitialUpdate
 			curSpeedMods[recIdx] = newRelSpeedMod * float(MaxSpeedModTypeValue());
 			curSpeedBins[recIdx] = newSpeedModBin;
 
-			const bool isExitOnlyZone = md->IsInExitOnly(chmx, chmz);
+			const bool isExitOnlyZone = blockHasExitOnly ? md->IsInExitOnly(chmx, chmz) : false;
 			MapSquareData curSquareState(curSpeedBins[recIdx], isExitOnlyZone);
 
 			unsigned int cacheIdx =  recIdx;

@@ -82,10 +82,7 @@ public:
 
 	void Draw() override;
 	void Update() override;
-	void PreDelete() {
-		collection = nullptr;
-		deleteMe = true;
-	}
+	void PreDelete();
 	void Reload(
 		ShieldSegmentCollection* collection,
 		const int xpart,

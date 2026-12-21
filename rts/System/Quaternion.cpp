@@ -49,13 +49,18 @@ CQuaternion CQuaternion::FromEulerYPR(const float3& angles)
 {
 	// CMatrix44f::RotateEulerYXZ defines it as (R=R(Z)*R(X)*R(Y))
 	// so R(r)*R(p)*R(y)
+	// Fast-path zero axes (sin(+-0.0f) == +-0.0f, cos(+-0.0f) == 1.0f) to preserve IEEE-754 bits
+	// while avoiding redundant libm trig calls on single-axis piece animations.
+	const float ap = angles[CMatrix44f::ANGLE_P] * 0.5f;
+	const float ay = angles[CMatrix44f::ANGLE_Y] * 0.5f;
+	const float ar = angles[CMatrix44f::ANGLE_R] * 0.5f;
 
-	const float sp = math::sin(angles[CMatrix44f::ANGLE_P] * 0.5f);
-	const float cp = math::cos(angles[CMatrix44f::ANGLE_P] * 0.5f);
-	const float sy = math::sin(angles[CMatrix44f::ANGLE_Y] * 0.5f);
-	const float cy = math::cos(angles[CMatrix44f::ANGLE_Y] * 0.5f);
-	const float sr = math::sin(angles[CMatrix44f::ANGLE_R] * 0.5f);
-	const float cr = math::cos(angles[CMatrix44f::ANGLE_R] * 0.5f);
+	const float sp = (ap == 0.0f) ? ap : math::sin(ap);
+	const float cp = (ap == 0.0f) ? 1.0f : math::cos(ap);
+	const float sy = (ay == 0.0f) ? ay : math::sin(ay);
+	const float cy = (ay == 0.0f) ? 1.0f : math::cos(ay);
+	const float sr = (ar == 0.0f) ? ar : math::sin(ar);
+	const float cr = (ar == 0.0f) ? 1.0f : math::cos(ar);
 
 	CQuaternion yprQ{
 		cr * cy * sp + cp * sr * sy,
@@ -348,24 +353,6 @@ CQuaternion& CQuaternion::InverseInPlaceNormalized()
 {
 	assert(Normalized());
 	return Conjugate();
-}
-
-CQuaternion CQuaternion::operator*(const CQuaternion& rhs) const
-{
-	// *this or rhs can be a vertex from CQuaternion::Rotate(), can't assume either of them is normalized
-
-	std::array<float, 3> crossProduct = {
-		(y * rhs.z) - (z * rhs.y),
-		(z * rhs.x) - (x * rhs.z),
-		(x * rhs.y) - (y * rhs.x)
-	};
-
-	return CQuaternion(
-		r * rhs.x + rhs.r * x + crossProduct[0],
-		r * rhs.y + rhs.r * y + crossProduct[1],
-		r * rhs.z + rhs.r * z + crossProduct[2],
-		r * rhs.r - (x * rhs.x + y * rhs.y + z * rhs.z)
-	);
 }
 
 CQuaternion& CQuaternion::operator*=(float f)
