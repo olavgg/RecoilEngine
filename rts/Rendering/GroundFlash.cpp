@@ -354,6 +354,44 @@ bool CSimpleGroundFlash::Update()
 }
 
 
+bool CStandardGroundFlash::GetLightParams(float3& outColor, float& outRadius, float& outIntensity) const
+{
+	const float a = flashAlpha * std::max(0.0f, 1.0f - flashAge);
+	if (a <= 0.02f || flashSize <= 1.0f)
+		return false;
+	outColor = float3(color[0] * (1.0f / 255.0f), color[1] * (1.0f / 255.0f), color[2] * (1.0f / 255.0f));
+	outRadius = std::clamp(flashSize * 3.0f, 60.0f, 3600.0f);
+	outIntensity = a * 1.25f;
+	return true;
+}
+
+bool CSimpleGroundFlash::GetLightParams(float3& outColor, float& outRadius, float& outIntensity) const
+{
+	if (colorMap == nullptr || age >= 1.0f || size <= 1.0f)
+		return false;
+	unsigned char col[4] = { 0, 0, 0, 0 };
+	colorMap->GetColor(col, age);
+	const float a = col[3] * (1.0f / 255.0f);
+	const float maxC = std::max(col[0], std::max(col[1], col[2])) * (1.0f / 255.0f);
+	const float strength = std::max(a, maxC * 0.85f) * std::max(0.0f, 1.0f - age);
+	if (strength <= 0.03f || maxC <= 0.04f)
+		return false;
+	outColor = float3(col[0] * (1.0f / 255.0f), col[1] * (1.0f / 255.0f), col[2] * (1.0f / 255.0f));
+	outRadius = std::clamp(size * 3.0f, 60.0f, 3600.0f);
+	outIntensity = strength * 1.25f;
+	return true;
+}
+
+bool CSeismicGroundFlash::GetLightParams(float3& outColor, float& outRadius, float& outIntensity) const
+{
+	if (alpha <= 0.03f || size <= 1.0f)
+		return false;
+	outColor = float3(color[0] * (1.0f / 255.0f), color[1] * (1.0f / 255.0f), color[2] * (1.0f / 255.0f));
+	outRadius = std::clamp(size * 1.55f, 55.0f, 300.0f);
+	outIntensity = alpha * 0.65f;
+	return true;
+}
+
 bool CSimpleGroundFlash::GetMemberInfo(SExpGenSpawnableMemberInfo& memberInfo)
 {
 	if (CGroundFlash::GetMemberInfo(memberInfo))

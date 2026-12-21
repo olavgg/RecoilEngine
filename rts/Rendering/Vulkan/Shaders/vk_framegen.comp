@@ -1,0 +1,111 @@
+#version 460
+/* This file is part of the Spring engine (GPL v2 or later), see LICENSE.html */
+#extension GL_GOOGLE_include_directive : require
+#include "vk_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform FrameUBOBinding { FrameUBOData ubo; };
+layout(set = 1, binding = 1) uniform sampler2D uPrevDisplay; // previous real frame LDR (unused when static)
+layout(set = 1, binding = 2) uniform sampler2D uCurrDisplay; // latest real frame LDR (t = N)
+layout(set = 1, binding = 3) uniform sampler2D uMotionTex;   // motion vector (t_{N-1} - t_N)
+layout(set = 1, binding = 4) uniform sampler2D uDepthTex;    // latest real frame depth (t = N)
+layout(set = 1, binding = 5) uniform sampler2D uNormalTex;   // latest real frame world normal + model flag (t = N)
+layout(set = 1, binding = 6, rgba16f) writeonly uniform image2D uUnusedHdr;
+layout(set = 1, binding = 7, rgba8)   writeonly uniform image2D uOutDisplay;
+layout(set = 1, binding = 8, r32f)    writeonly uniform image2D uOutDepth;
+layout(set = 1, binding = 9, rgba8)   writeonly uniform image2D uOutNormal;
+
+// Flicker-Free Zero-Latency Forward-Reprojection 2x Frame Generation:
+//  - ubo.unjitteredViewProj = current generated frame's exact camera VP (t = N + 0.5)
+//  - ubo.invViewProj        = inverse(current VP)
+//  - ubo.prevViewProj       = latest real frame's exact camera VP (t = N)
+//  - ubo.viewProj           = inverse(latest real frame's VP)
+//  - ubo.shadowViewProj     = previous-previous real frame's VP (t = N - 1) for separating camera vs object motion
+void main() {
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 dispRes = ivec2(ubo.renderParams.zw);
+	if (px.x >= dispRes.x || px.y >= dispRes.y) return;
+
+	vec2 uv = (vec2(px) + 0.5) / vec2(dispRes);
+
+	// 1. Two-step exact 3D depth-aware camera reprojection from current camera (t = N + 0.5) into latest real frame (t = N)
+	float d0 = texture(uDepthTex, uv).r;
+	vec2 srcUV = uv;
+	float outDepth = d0;
+
+	if (d0 < 0.9999) {
+		// Step 1: initial estimate using depth at uv
+		vec3 wp0 = ReconstructWorldPos(uv, d0, ubo.invViewProj);
+		vec4 p0 = ubo.prevViewProj * vec4(wp0, 1.0);
+		if (p0.w > 1e-5) {
+			vec2 uv1 = clamp((p0.xy / p0.w) * 0.5 + 0.5, vec2(0.0), vec2(1.0));
+			// Step 2: refine using depth sampled at uv1 in the real frame's camera space
+			float d1 = texture(uDepthTex, uv1).r;
+			if (d1 < 0.9999) {
+				vec3 wp1 = ReconstructWorldPos(uv1, d1, ubo.viewProj);
+				vec4 c1 = ubo.unjitteredViewProj * vec4(wp1, 1.0);
+				if (c1.w > 1e-5) {
+					vec2 proj1 = (c1.xy / c1.w) * 0.5 + 0.5;
+					// Newton step corrects residual parallax on slopes & unit silhouettes
+					vec2 uv2 = uv1 + (uv - proj1);
+					if (uv2.x >= 0.0 && uv2.x <= 1.0 && uv2.y >= 0.0 && uv2.y <= 1.0) {
+						float d2 = texture(uDepthTex, uv2).r;
+						if (d2 < 0.9999) {
+							vec3 wp2 = ReconstructWorldPos(uv2, d2, ubo.viewProj);
+							vec4 c2 = ubo.unjitteredViewProj * vec4(wp2, 1.0);
+							if (c2.w > 1e-5) {
+								srcUV = uv2;
+								outDepth = clamp(c2.z / c2.w, 0.0, 1.0);
+							}
+						}
+					} else {
+						srcUV = uv1;
+						outDepth = clamp(c1.z / c1.w, 0.0, 1.0);
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Smooth forward extrapolation (+0.5 frame) for moving units ONLY (zero backward ping-pong, zero static flicker!)
+	vec4 gn = texture(uNormalTex, srcUV);
+	bool isModel = (gn.w > 0.01);
+	if (isModel && outDepth < 0.9999) {
+		// Isolate dynamic object velocity by subtracting static camera reprojection between real frames N-1 and N
+		float dReal = texture(uDepthTex, srcUV).r;
+		vec3 wpReal = ReconstructWorldPos(srcUV, dReal, ubo.viewProj);
+		vec4 prevPrevClip = ubo.shadowViewProj * vec4(wpReal, 1.0);
+		vec2 camMv = (prevPrevClip.w > 1e-5) ? (((prevPrevClip.xy / prevPrevClip.w) * 0.5 + 0.5) - srcUV) : vec2(0.0);
+		vec2 totalMv = texture(uMotionTex, srcUV).rg;
+		vec2 objMv = totalMv - camMv;
+		float objSpeed = length(objMv);
+		// Only apply bounded forward extrapolation for smooth moving units (never smears fast teleports/projectiles)
+		if (objSpeed > 0.00025 && objSpeed < 0.035) {
+			vec2 candUV = clamp(srcUV + objMv * 0.5, vec2(0.0), vec2(1.0));
+			vec4 candGn = texture(uNormalTex, candUV);
+			if (candGn.w > 0.01) {
+				srcUV = candUV;
+				gn = candGn;
+			}
+		}
+	}
+
+	// Clamp camera cut / out-of-bounds gracefully without tearing
+	vec2 camJump = abs(srcUV - uv);
+	if (max(camJump.x, camJump.y) > 0.25) {
+		srcUV = uv;
+		outDepth = d0;
+		gn = texture(uNormalTex, uv);
+		isModel = (gn.w > 0.01);
+	}
+
+	vec3 outRgb = texture(uCurrDisplay, srcUV).rgb;
+	float emitAmt = clamp(max(outRgb.r, max(outRgb.g, outRgb.b)) - 0.85, 0.0, 1.0);
+	float meta = isModel ? (0.50 + 0.50 * emitAmt) : ((outDepth < 0.9999) ? 0.25 : 0.0);
+	vec3 encN = (dot(gn.xyz, gn.xyz) > 0.01) ? (normalize(gn.xyz) * 0.5 + 0.5) : vec3(0.5, 1.0, 0.5);
+
+	imageStore(uOutDisplay, px, vec4(outRgb, 1.0));
+	imageStore(uOutDepth,   px, vec4(outDepth, 0.0, 0.0, 1.0));
+	imageStore(uOutNormal,  px, vec4(encN, meta));
+}

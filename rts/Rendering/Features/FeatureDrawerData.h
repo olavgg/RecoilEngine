@@ -33,4 +33,6 @@ private:
 public:
 	float featureDrawDistance;
 	float featureFadeDistance;
+	bool frameDrawReflPass = false;
+	bool frameDrawShadowPass = false;
 };

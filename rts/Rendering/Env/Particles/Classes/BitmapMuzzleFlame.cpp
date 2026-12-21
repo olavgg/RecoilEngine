@@ -2,7 +2,10 @@
 
 #include "BitmapMuzzleFlame.h"
 
+#include <algorithm>
 #include <cmath>
+
+#include "Map/Ground.h"
 
 #include "Sim/Misc/GlobalSynced.h"
 #include "Game/GlobalUnsynced.h"
@@ -213,6 +216,57 @@ int CBitmapMuzzleFlame::GetProjectilesCount() const
 {
 	RECOIL_DETAILED_TRACY_ZONE;
 	return 2 * IsValidTexture(sideTexture) + 1 * IsValidTexture(frontTexture);
+}
+
+bool CBitmapMuzzleFlame::GetDynamicLightParams(
+	float3& outPosA, float3& outPosB, float3& outColor,
+	float& outRadius, float& outIntensity, bool& outIsCapsule
+) const
+{
+	if (colorMap == nullptr || deleteMe || ttl <= 0 || invttl <= 0.0f)
+		return false;
+	const float curLife = 1.0f - static_cast<float>(ttl) * invttl;
+	if (curLife < 0.0f || curLife >= 1.0f)
+		return false;
+	if (std::max(std::fabs(size), std::fabs(length)) < 18.0f)
+		return false;
+
+	unsigned char col[4] = { 0, 0, 0, 0 };
+	colorMap->GetColor(col, curLife);
+	const float maxC = static_cast<float>(std::max(col[0], std::max(col[1], col[2]))) * (1.0f / 255.0f);
+	const float alpha = static_cast<float>(col[3]) * (1.0f / 255.0f);
+	const float strength = std::max(maxC, alpha) * (1.0f - curLife * 0.65f);
+	if (maxC < 0.18f || strength < 0.12f)
+		return false;
+
+	const float curScale = GetSizeScale(curLife);
+	const float curSize = std::fabs(size * curScale);
+	const float curLen = std::fabs(length * curScale);
+	const float maxDim = std::max(curSize, curLen);
+	const float gY = CGround::GetHeightReal(pos.x, pos.z, false);
+
+	outPosA = pos + dir * std::max(0.0f, frontOffset * curLen);
+	if (maxDim >= 150.0f) {
+		outPosA.y = std::max(outPosA.y, gY + 68.0f);
+		outIsCapsule = (curLen >= 65.0f);
+		outPosB = outPosA + dir * std::min(curLen * 0.85f, 240.0f);
+		outPosB.y = std::max(outPosB.y, outPosA.y + 160.0f);
+	} else {
+		outPosA.y = std::max(outPosA.y, gY + 14.0f);
+		outIsCapsule = (curLen >= 65.0f);
+		outPosB = outPosA + dir * std::min(curLen * 0.85f, 240.0f);
+		outPosB.y = std::max(outPosB.y, gY + 26.0f);
+	}
+
+	outColor = float3(col[0] * (1.0f / 255.0f), col[1] * (1.0f / 255.0f), col[2] * (1.0f / 255.0f));
+	if (maxDim >= 150.0f) {
+		outRadius = std::clamp(std::max(curSize * 3.2f, curLen * 2.6f), 90.0f, 950.0f);
+		outIntensity = std::clamp(strength * (2.4f + std::min(outRadius / 140.0f, 5.2f)), 0.4f, 9.5f);
+	} else {
+		outRadius = std::clamp(std::max(curSize * 1.45f, curLen * 1.35f), 90.0f, 520.0f);
+		outIntensity = std::clamp(strength * (1.6f + std::min(outRadius / 200.0f, 2.0f)), 0.4f, 4.5f);
+	}
+	return true;
 }
 
 

@@ -1,0 +1,109 @@
+#version 460
+/* This file is part of the Spring engine (GPL v2 or later), see LICENSE.html */
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#include "vk_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform FrameUBOBinding { FrameUBOData ubo; };
+layout(set = 1, binding = 1) uniform accelerationStructureEXT uTlas;
+layout(std430, set = 1, binding = 2) readonly buffer RTMetaBuf { RTInstanceMeta rtMeta[]; };
+layout(set = 1, binding = 3) uniform sampler2D uGDepth;
+layout(set = 1, binding = 4) uniform sampler2D uGAlbedo;
+layout(set = 1, binding = 5) uniform sampler2D uGNormal;
+layout(set = 1, binding = 6) uniform sampler2D uGMotion;
+layout(set = 1, binding = 7) uniform sampler2D uRtxHistory;
+layout(set = 1, binding = 8) uniform sampler2D uHdrIn;
+layout(set = 1, binding = 9, rgba16f) writeonly uniform image2D uRtxOut;
+layout(set = 1, binding = 10, rgba16f) writeonly uniform image2D uHdrOut;
+layout(std430, set = 1, binding = 11) readonly buffer DynLightBuf { DynamicLight dynLights[]; };
+
+void main() {
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 res = ivec2(ubo.renderParams.xy);
+	if (px.x >= res.x || px.y >= res.y) return;
+
+	vec2 uv = (vec2(px) + 0.5) / vec2(res);
+	vec4 nrmMeta = texelFetch(uGNormal, px, 0);
+	float depth = texelFetch(uGDepth, px, 0).r;
+
+	if (depth >= 0.99999 || dot(nrmMeta.xyz, nrmMeta.xyz) < 0.01) {
+		imageStore(uRtxOut, px, vec4(0.0, 0.0, 0.0, 1.0));
+		return;
+	}
+
+	vec3 N = normalize(nrmMeta.xyz);
+	vec3 L = normalize(ubo.sunDir.xyz);
+	vec3 wp = ReconstructWorldPos(uv, depth, ubo.invViewProj);
+	float camDist = length(wp - ubo.cameraPos.xyz);
+	vec3 liftDir = normalize(N + vec3(0.0, 0.70, 0.0));
+	vec3 origin = wp + liftDir * max(1.4, camDist * 0.0018);
+
+	uint seed = PcHash(uint(px.x) * 3571u + uint(px.y) * 7919u + ubo.featureFlags.y * 41201u);
+
+	// 1 cosine-weighted hemisphere hardware RT bounce ray per pixel (temporally accumulated!)
+	vec3 bounceDir = SampleCosineHemisphere(normalize(mix(N, liftDir, 0.30)), Rand01(seed), Rand01(seed));
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(rq, uTlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, 0xFF, origin, 0.5, bounceDir, 4000.0);
+	while (rayQueryProceedEXT(rq)) {}
+
+	vec3 giRad;
+	if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+		// Sky hemisphere bounce (physically gives natural sky-tinted ambient occlusion!)
+		giRad = EvalSkyRadiance(bounceDir, L, ubo.skyColor.rgb, ubo.sunColor.rgb, ubo.fogColor.rgb) * 0.42;
+	} else {
+		float hitT = rayQueryGetIntersectionTEXT(rq, true);
+		uint customIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+		RTInstanceMeta meta = rtMeta[customIdx];
+		vec3 hitPos = origin + bounceDir * hitT;
+
+		// Check if bounce hit point is lit by the sun (2nd-order shadow visibility!)
+		rayQueryEXT srq;
+		rayQueryInitializeEXT(
+			srq, uTlas,
+			gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+			0xFF, hitPos - bounceDir * 0.25 + L * 0.35, 0.05, L, 12000.0
+		);
+		while (rayQueryProceedEXT(srq)) {}
+		float sunLit = (rayQueryGetIntersectionTypeEXT(srq, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.18;
+
+		// Color bleeding from hit unit/terrain + emissive glow + dynamic explosion/laser bounce!
+		vec3 bounceSurf = meta.albedo.rgb * (ubo.sunDiffuseMap.rgb * sunLit * 0.85 + ubo.sunAmbientMap.rgb * 0.35);
+		uint numDyn = min(uint(ubo.nanoParams4.w + 0.5), 64u);
+		vec3 dynAcc = vec3(0.0);
+		for (uint li = 0u; li < numDyn; ++li) {
+			vec4 pr = dynLights[li].posRadius;
+			vec3 toL = pr.xyz - hitPos;
+			float d2 = dot(toL, toL);
+			float r2 = pr.w * pr.w;
+			if (d2 < r2) {
+				float u = clamp(1.0 - d2 / r2, 0.0, 1.0);
+				float att = (u * u) / (1.0 + d2 * 0.00075);
+				dynAcc += dynLights[li].colorIntensity.rgb * (dynLights[li].colorIntensity.a * att);
+			}
+		}
+		float dynPeak = max(dynAcc.r, max(dynAcc.g, dynAcc.b));
+		vec3 dynCapped = (dynPeak > 1e-4) ? (dynAcc * (0.65 / (0.65 + dynPeak))) : vec3(0.0);
+		bounceSurf += meta.albedo.rgb * dynCapped * 0.45;
+		bounceSurf += meta.albedo.rgb * meta.albedo.a * 1.5;
+		giRad = bounceSurf;
+	}
+
+	// Preserve existing shadow alpha from uRtxHistory if RTX shadows also ran
+	float shadowAlpha = 1.0;
+	vec3 accumGi = giRad;
+	if ((ubo.featureFlags.x & VK_FLAG_HISTORY_VALID) != 0u) {
+		vec2 mv = texelFetch(uGMotion, px, 0).rg;
+		vec2 prevUV = uv + mv;
+		if (prevUV.x > 0.0 && prevUV.x < 1.0 && prevUV.y > 0.0 && prevUV.y < 1.0) {
+			vec4 prev = texture(uRtxHistory, prevUV);
+			shadowAlpha = prev.a;
+			// Firefly clamping + exponential moving average (converges in ~10 frames)
+			vec3 clampedGi = min(giRad, vec3(3.0));
+			accumGi = mix(prev.rgb, clampedGi, 0.14);
+		}
+	}
+
+	imageStore(uRtxOut, px, vec4(accumGi, shadowAlpha));
+}

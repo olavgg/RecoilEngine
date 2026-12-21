@@ -8,10 +8,17 @@
 #include <iomanip>
 
 #include <SDL.h>
+#ifndef HEADLESS
+#include <SDL_vulkan.h>
+#endif
 
 #include "GlobalRendering.h"
 #include "GlobalRenderingInfo.h"
 #include "Rendering/VerticalSync.h"
+#include "Rendering/Vulkan/VkRenderer.h"
+#ifndef HEADLESS
+#include "Rendering/Vulkan/VkGLShim.h"
+#endif
 #include "Rendering/GL/StreamBuffer.h"
 #include "Rendering/GL/RenderBuffers.h"
 #include "Rendering/GL/myGL.h"
@@ -502,7 +509,8 @@ SDL_GLContext CGlobalRendering::CreateGLContext(const int2& minCtx)
 		return nullptr;
 	}
 
-	if ((newContext = SDL_GL_CreateContext(sdlWindow)) != nullptr)
+	SDL_Window* glWin = GetGLWindow();
+	if ((newContext = SDL_GL_CreateContext(glWin)) != nullptr)
 		return newContext;
 
 	const char* frmts[] = {"[GR::%s] error (\"%s\") creating main GL%d.%d %s-context", "[GR::%s] created main GL%d.%d %s-context"};
@@ -518,7 +526,7 @@ SDL_GLContext CGlobalRendering::CreateGLContext(const int2& minCtx)
 		for (uint32_t mask: {SDL_GL_CONTEXT_PROFILE_CORE, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY}) {
 			SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, mask);
 
-			if ((newContext = SDL_GL_CreateContext(sdlWindow)) == nullptr) {
+			if ((newContext = SDL_GL_CreateContext(glWin)) == nullptr) {
 				LOG_L(L_WARNING, frmts[false], __func__, SDL_GetError(), tmpCtx.x, tmpCtx.y, profs[mask == SDL_GL_CONTEXT_PROFILE_CORE]);
 			} else {
 				// save the lowest successfully created fallback compatibility-context
@@ -543,11 +551,23 @@ SDL_GLContext CGlobalRendering::CreateGLContext(const int2& minCtx)
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY);
 
 	// should never fail at this point
-	return (newContext = SDL_GL_CreateContext(sdlWindow));
+	return (newContext = SDL_GL_CreateContext(glWin));
 }
 
 bool CGlobalRendering::CreateWindowAndContext(const char* title)
 {
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(HEADLESS)
+	// Prefer native Wayland for Vulkan on Wayland desktops so compositors expose HDR10/scRGB color spaces
+	if (configHandler != nullptr && configHandler->GetBool("VulkanRenderer")
+	 && getenv("WAYLAND_DISPLAY") != nullptr && getenv("SDL_VIDEODRIVER") == nullptr) {
+		setenv("SDL_VIDEODRIVER", "wayland,x11", 0);
+		setenv("RECOIL_AUTO_WAYLAND", "1", 1);
+	} else if (configHandler != nullptr && !configHandler->GetBool("VulkanRenderer")
+	 && getenv("RECOIL_AUTO_WAYLAND") != nullptr) {
+		unsetenv("SDL_VIDEODRIVER");
+		unsetenv("RECOIL_AUTO_WAYLAND");
+	}
+#endif
 	if (SDL_Init(SDL_INIT_VIDEO) == -1) {
 		LOG_L(L_FATAL, "[GR::%s] error \"%s\" initializing SDL", __func__, SDL_GetError());
 		return false;
@@ -605,7 +625,61 @@ bool CGlobalRendering::CreateWindowAndContext(const char* title)
 		WindowManagerHelper::DisableWindowGhosting();
 	}
 
-	if ((sdlWindow = CreateSDLWindow(title)) == nullptr)
+	vulkanWindowActive = false;
+	glCompatWindow = nullptr;
+
+#if !defined(HEADLESS)
+	// When VulkanRenderer=1 at startup, run 100% Zero-OpenGL: create ONLY SDL_WINDOW_VULKAN,
+	// initialize Vulkan 1.4 + VK_KHR_swapchain + VkOverlayRenderer + VkGLShim (ZERO GL context, ZERO GLX)!
+	// When VulkanRenderer=0, this block is skipped and stock OpenGL runs 100% untouched.
+	if (configHandler->GetBool("VulkanRenderer")) {
+		bool vkLibOk = false;
+		const char* bundledPath = vkRenderer.GetVulkanLoaderPath();
+		if (bundledPath != nullptr && SDL_Vulkan_LoadLibrary(bundledPath) == 0)
+			vkLibOk = true;
+		else if (SDL_Vulkan_LoadLibrary(nullptr) == 0)
+			vkLibOk = true;
+
+		if (vkLibOk) {
+			const bool borderless_ = configHandler->GetBool("WindowBorderless");
+			const bool fullScreen_ = configHandler->GetBool("Fullscreen");
+			const int winPosX_ = configHandler->GetInt("WindowPosX");
+			const int winPosY_ = configHandler->GetInt("WindowPosY");
+			const int2 newRes = GetCfgWinRes();
+
+			uint32_t vkFlags  = (SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
+			         vkFlags |= (borderless_ ? SDL_WINDOW_FULLSCREEN_DESKTOP : SDL_WINDOW_FULLSCREEN) * fullScreen_;
+			         vkFlags |= (SDL_WINDOW_HIDDEN * backgroundWindow);
+			         vkFlags |= (SDL_WINDOW_BORDERLESS * borderless_);
+
+			SDL_Window* vkWin = SDL_CreateWindow(title, winPosX_, winPosY_, newRes.x, newRes.y, vkFlags);
+			if (vkWin != nullptr) {
+				int actualW = newRes.x, actualH = newRes.y;
+				SDL_GetWindowSize(vkWin, &actualW, &actualH);
+				if (vkRenderer.InitZeroGLContext(vkWin, static_cast<uint32_t>(std::max(1, actualW)), static_cast<uint32_t>(std::max(1, actualH)))) {
+					sdlWindow = vkWin;
+					glCompatWindow = nullptr;
+					glContext = nullptr;
+					vulkanWindowActive = true;
+					UpdateWindowBorders(sdlWindow);
+					RecoilVk::VkGLShim::Install(&vkRenderer);
+					LOG("[GR::%s] Pure Zero-OpenGL Vulkan 1.4 mode active (%dx%d, ZERO SDL_GL context, ZERO GLX)", __func__, actualW, actualH);
+				} else {
+					SDL_DestroyWindow(vkWin);
+					LOG_L(L_WARNING, "[GR::%s] Zero-GL Vulkan initialization failed; falling back to stock OpenGL window", __func__);
+				}
+			} else {
+				vkRenderer.MarkInitFailed();
+				LOG_L(L_WARNING, "[GR::%s] Native Vulkan window creation failed (%s); falling back to stock OpenGL window", __func__, SDL_GetError());
+			}
+		} else {
+			vkRenderer.MarkInitFailed();
+			LOG_L(L_WARNING, "[GR::%s] SDL_Vulkan_LoadLibrary failed (%s); falling back to stock OpenGL window", __func__, SDL_GetError());
+		}
+	}
+#endif
+
+	if (sdlWindow == nullptr && (sdlWindow = CreateSDLWindow(title)) == nullptr)
 		return false;
 
 	// a window shown without activation still opens on top of the others, so it is
@@ -634,6 +708,15 @@ bool CGlobalRendering::CreateWindowAndContext(const char* title)
 		WindowManagerHelper::BlockCompositing(sdlWindow);
 #endif
 
+	if (vkRenderer.IsZeroGLMode()) {
+		msaaLevel = 0;
+		globalRenderingInfo.glContextVersion = { 3, 3 };
+		globalRenderingInfo.glContextIsCore = false;
+		GL::VRAMTracker::Init();
+		SDL_DisableScreenSaver();
+		return true;
+	}
+
 	if ((glContext = CreateGLContext(minCtx)) == nullptr)
 		return false;
 
@@ -645,7 +728,7 @@ bool CGlobalRendering::CreateWindowAndContext(const char* title)
 		GLAD_GL_EXT_framebuffer_blit &= (glBlitFramebufferEXT != nullptr);
 	}
 	GL::VRAMTracker::Init(); // before anything allocates
-	GLX::Load(sdlWindow);
+	GLX::Load(GetGLWindow());
 
 	if (!CheckGLContextVersion(minCtx)) {
 		int ctxProfile = 0;
@@ -667,7 +750,8 @@ bool CGlobalRendering::CreateWindowAndContext(const char* title)
 
 
 void CGlobalRendering::MakeCurrentContext(bool clear) const {
-	SDL_GL_MakeCurrent(sdlWindow, clear ? nullptr : glContext);
+	if (glContext != nullptr)
+		SDL_GL_MakeCurrent(GetGLWindow(), clear ? nullptr : glContext);
 }
 
 
@@ -680,7 +764,24 @@ void CGlobalRendering::DestroyWindowAndContext() {
 
 	GL::DebugGroupTimers::Kill(); // frees its GL queries, needs the context still current
 	GL::VRAMTracker::Kill();
-	SDL_GL_MakeCurrent(sdlWindow, nullptr);
+
+	if (vkRenderer.IsZeroGLMode()) {
+		vkRenderer.ShutdownAll();
+		SDL_DestroyWindow(sdlWindow);
+		sdlWindow = nullptr;
+		glCompatWindow = nullptr;
+		glContext = nullptr;
+		vulkanWindowActive = false;
+		return;
+	}
+
+	vkRenderer.ShutdownAll();
+	if (glContext != nullptr)
+		SDL_GL_MakeCurrent(GetGLWindow(), nullptr);
+	if (glCompatWindow != nullptr) {
+		SDL_DestroyWindow(glCompatWindow);
+		glCompatWindow = nullptr;
+	}
 	SDL_DestroyWindow(sdlWindow);
 
 	#if !defined(HEADLESS)
@@ -690,6 +791,7 @@ void CGlobalRendering::DestroyWindowAndContext() {
 
 	sdlWindow = nullptr;
 	glContext = nullptr;
+	vulkanWindowActive = false;
 
 	GLX::Unload();
 }
@@ -725,6 +827,12 @@ void CGlobalRendering::PostInit() {
 	RenderBuffer::InitStatic();
 	GL::shapes.Init();
 
+#ifndef HEADLESS
+	if (vulkanWindowActive) {
+		// Pure Zero-GL Vulkan swapchain is already initialized in InitZeroGLContext().
+	}
+#endif
+
 	UpdateTimer();
 }
 
@@ -749,9 +857,6 @@ void CGlobalRendering::SwapBuffers(bool allowSwapBuffers, bool clearErrors)
 		RenderBuffer::SwapRenderBuffers(); //all RBs are swapped here
 		IStreamBufferConcept::PutBufferLocks();
 
-		//https://stackoverflow.com/questions/68480028/supporting-opengl-screen-capture-by-third-party-applications
-		glBindFramebuffer(GL_READ_FRAMEBUFFER_EXT, 0);
-		
 		#ifdef _WIN32
 			using DwmFlushT = HRESULT(WINAPI*)();
 			if (forceDWMFlush == 1){ 
@@ -760,8 +865,13 @@ void CGlobalRendering::SwapBuffers(bool allowSwapBuffers, bool clearErrors)
 					reinterpret_cast<DwmFlushT>(DwmFlush)();
 			}
 		#endif
-		
-		SDL_GL_SwapWindow(sdlWindow);
+
+		if (vkRenderer.HasNativeSwapchain()) {
+			vkRenderer.PresentSwapchain();
+		} else {
+			glBindFramebuffer(GL_READ_FRAMEBUFFER_EXT, 0);
+			SDL_GL_SwapWindow(sdlWindow);
+		}
 
 		#ifdef _WIN32
 			if (forceDWMFlush == 2){ 

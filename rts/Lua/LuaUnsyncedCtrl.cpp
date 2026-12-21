@@ -60,6 +60,9 @@
 #include "Rendering/Models/IModelParser.h"
 #include "Rendering/Features/FeatureDrawer.h"
 #include "Rendering/Units/UnitDrawer.h"
+#include "Rendering/ShadowHandler.h"
+#include "Rendering/Vulkan/VkRenderer.h"
+#include "System/SpringApp.h"
 #include "Rendering/Map/InfoTexture/IInfoTextureHandler.h"
 #include "Rendering/Textures/Bitmap.h"
 #include "Rendering/Textures/NamedTextures.h"
@@ -3411,6 +3414,21 @@ static int ReloadOrRestart(const std::string& springArgs, const std::string& scr
 	const std::string scriptFullName = dataDirLocater.GetWriteDirPath() + "script.txt";
 
 	if (!newProcess) {
+		// FileConfigSource::SetString already persists synchronously via ReadModifyWrite;
+		// flush pending config observers before reloading.
+		if (configHandler != nullptr)
+			configHandler->Update();
+#ifndef HEADLESS
+		// Switching OpenGL <-> Vulkan requires a clean process re-exec after SpringApp::Kill().
+		// Skip if Vulkan already failed to initialize in this process so we do not loop on OpenGL fallback.
+		const bool wantVkNow = (configHandler != nullptr && configHandler->GetInt("VulkanRenderer") != 0);
+		const bool vkActive = vkRenderer.IsActive();
+		if (configHandler != nullptr && wantVkNow != vkActive && !(wantVkNow && vkRenderer.HasInitFailed())) {
+			SpringApp::RequestExecRestart(scriptText);
+			LOG("[%s] Spring \"%s\" queued clean exec restart for renderer switch", __func__, springFullName.c_str());
+			return 0;
+		}
+#endif
 		// signal SpringApp
 		gameSetup->reloadScript = scriptText;
 		gu->globalReload = true;
@@ -3419,39 +3437,67 @@ static int ReloadOrRestart(const std::string& springArgs, const std::string& scr
 		return 0;
 	}
 
+	// Spring.Start(springArgs, scriptText): spawn a new process without terminating the caller.
+	// Whitelist only harmless display flags so untrusted Lua cannot override write-dir/config/archive paths.
 	std::array<std::string, 32> processArgs;
-
-	processArgs[0] = springFullName;
-	processArgs[1] = " ";
-
-	#if 0
-	// arguments to Spring binary given by Lua code, if any
-	if (!springArgs.empty())
-		processArgs[1] = springArgs;
-	#endif
-
-	if (!scriptText.empty()) {
-		// create file 'script.txt' with contents given by Lua code
-		nowide::ofstream scriptFile(scriptFullName.c_str());
-
-		scriptFile.write(scriptText.c_str(), scriptText.size());
-		scriptFile.close();
-
-		processArgs[2] = scriptFullName;
+	size_t argIdx = 0;
+	processArgs[argIdx++] = springFullName;
+	if (!springArgs.empty()) {
+		static constexpr const char* kAllowedStartFlags[] = {
+			"--window", "--fullscreen", "--hidden", "--safemode"
+		};
+		size_t pos = 0;
+		while (pos < springArgs.size() && argIdx + 2u < processArgs.size()) {
+			while (pos < springArgs.size() && std::isspace(static_cast<unsigned char>(springArgs[pos])))
+				++pos;
+			if (pos >= springArgs.size())
+				break;
+			std::string tok;
+			char quote = 0;
+			while (pos < springArgs.size()) {
+				const char c = springArgs[pos++];
+				if (quote != 0) {
+					if (c == quote)
+						quote = 0;
+					else
+						tok.push_back(c);
+				} else if (c == '"' || c == '\'') {
+					quote = c;
+				} else if (std::isspace(static_cast<unsigned char>(c))) {
+					break;
+				} else {
+					tok.push_back(c);
+				}
+			}
+			if (!tok.empty()) {
+				bool allowed = false;
+				for (const char* flag : kAllowedStartFlags) {
+					if (tok == flag) {
+						allowed = true;
+						break;
+					}
+				}
+				if (allowed)
+					processArgs[argIdx++] = std::move(tok);
+				else
+					LOG_L(L_WARNING, "[%s] ignoring disallowed Spring.Start argument \"%s\"", __func__, tok.c_str());
+			}
+		}
 	}
 
-	#ifdef _WIN32
-	// else OpenAL crashes when using execvp
-	ISound::Shutdown(false);
-	#endif
-	// close local socket to avoid "bind: Address already in use"
-	spring::SafeDelete(gameServer);
+	if (!scriptText.empty() && argIdx < processArgs.size()) {
+		nowide::ofstream scriptFile(scriptFullName.c_str());
+		scriptFile.write(scriptText.c_str(), scriptText.size());
+		scriptFile.close();
+		processArgs[argIdx++] = scriptFullName;
+	}
 
-	LOG("[%s] Spring \"%s\" should be restarting", __func__, springFullName.c_str());
-	Platform::ExecuteProcess(processArgs, newProcess);
-
-	// only reached on execvp failure
-	return 1;
+	LOG("[%s] Spring \"%s\" starting new process", __func__, springFullName.c_str());
+	if (const char* err = Platform::ExecuteProcess(processArgs, true); err != nullptr) {
+		LOG_L(L_WARNING, "[%s] failed to start new process: %s", __func__, err);
+		return 1;
+	}
+	return 0;
 }
 
 
@@ -5503,11 +5549,9 @@ int LuaUnsyncedCtrl::Restart(lua_State* L)
  *
  * @function Spring.Start
  *
- * If this call returns, something went wrong
- *
- * @param commandline_args string commandline arguments passed to spring executable.
- * @param startScript string the CONTENT of the script.txt spring should use to start (if empty, no start-script is added, you can still point spring to your custom script.txt when you add the file-path to commandline_args.
- * @return nil
+ * @param commandline_args string optional display flags (`--window`, `--fullscreen`, `--hidden`, `--safemode`); all other arguments are ignored.
+ * @param startScript string the CONTENT of the script.txt spring should use to start (if empty, no start-script is added).
+ * @return boolean? Returns `false` if launching the new process fails, or `nil` on success.
  */
 int LuaUnsyncedCtrl::Start(lua_State* L)
 {

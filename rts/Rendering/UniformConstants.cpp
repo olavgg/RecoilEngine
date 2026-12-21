@@ -5,6 +5,9 @@
 
 #include "Rendering/GlobalRendering.h"
 #include "Rendering/ShadowHandler.h"
+#ifndef HEADLESS
+#include "Rendering/Vulkan/VkRenderer.h"
+#endif
 #include "Rendering/Env/ISky.h"
 #include "Rendering/Env/SunLighting.h"
 #include "Rendering/GL/VBO.h"
@@ -178,9 +181,19 @@ void UniformConstants::UpdateMatricesImpl(UniformMatricesBuffer* updateBuffer)
 	updateBuffer->cameraProjInv = camPlayer->GetProjectionMatrixInverse();
 	updateBuffer->cameraViewProjInv = camPlayer->GetViewProjectionMatrixInverse();
 
-	updateBuffer->shadowView = shadowHandler.GetShadowViewMatrix(CShadowHandler::SHADOWMAT_TYPE_DRAWING);
-	updateBuffer->shadowProj = shadowHandler.GetShadowProjMatrix(CShadowHandler::SHADOWMAT_TYPE_DRAWING);
-	updateBuffer->shadowViewProj = updateBuffer->shadowProj * updateBuffer->shadowView;
+#ifndef HEADLESS
+	CMatrix44f vkShView;
+	if (vkRenderer.GetZeroGLShadowViewMatrix(vkShView)) {
+		updateBuffer->shadowView = vkShView;
+		updateBuffer->shadowProj.LoadIdentity();
+		updateBuffer->shadowViewProj = vkShView;
+	} else
+#endif
+	{
+		updateBuffer->shadowView = shadowHandler.GetShadowViewMatrix(CShadowHandler::SHADOWMAT_TYPE_DRAWING);
+		updateBuffer->shadowProj = shadowHandler.GetShadowProjMatrix(CShadowHandler::SHADOWMAT_TYPE_DRAWING);
+		updateBuffer->shadowViewProj = updateBuffer->shadowProj * updateBuffer->shadowView;
+	}
 
 	{
 		const auto* prvCam = CCameraHandler::GetSetActiveCamera(CCamera::CAMTYPE_UWREFL);

@@ -7,6 +7,7 @@
 
 #include "Rendering/GlobalRendering.h"
 #include "Rendering/GL/glDebugGroup.hpp"
+#include "Rendering/Vulkan/VkRenderer.h"
 #include "Rendering/Shaders/Shader.h"
 #include "Rendering/Shaders/ShaderHandler.h"
 #include "System/Config/ConfigHandler.h"
@@ -223,7 +224,11 @@ void CSceneTarget::ReadSettings()
 
 	info.requested = configHandler->GetString("SceneTarget");
 	wantHDR = (info.requested == "hdr");
-	if (!wantHDR && info.requested != "direct")
+	if (wantHDR && vkRenderer.IsZeroGLMode()) {
+		wantHDR = false;
+		note("SceneTarget=hdr is disabled in Zero-GL Vulkan mode, using direct");
+	}
+	if (!wantHDR && info.requested != "direct" && !(info.requested == "hdr" && vkRenderer.IsZeroGLMode()))
 		note("SceneTarget=" + info.requested + " is unknown, using direct");
 
 	info.requestedDepthFormat = configHandler->GetString("SceneDepthFormat");
@@ -587,7 +592,7 @@ void CSceneTarget::Present(Boundary at)
 		}
 		ResolveScene(GL_COLOR_BUFFER_BIT);
 		ResolveToneMapMask();
-		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		glBindFramebuffer(GL_FRAMEBUFFER, externalDefaultFBO);
 		glViewport(0, 0, width, height);
 
 		bool gameDrew = false;
@@ -602,7 +607,7 @@ void CSceneTarget::Present(Boundary at)
 
 		CopyDepthToWindow();
 	}
-	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	glBindFramebuffer(GL_FRAMEBUFFER, externalDefaultFBO);
 }
 
 void CSceneTarget::DrawDisplayPass()
@@ -635,7 +640,7 @@ void CSceneTarget::CopyDepthToWindow()
 			DrainGLErrors();
 
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, sceneFBO);
-		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, externalDefaultFBO);
 		glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST);
 
 		// checked once per allocation: a window with a different depth format refuses the blit
@@ -661,7 +666,7 @@ void CSceneTarget::CopyDepthToWindow()
 
 	ResolveScene(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
 	resolvedThisFrame = true;
-	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	glBindFramebuffer(GL_FRAMEBUFFER, externalDefaultFBO);
 
 	// this path cannot copy stencil, so leave it zero
 	glStencilMask(~0u);
@@ -777,7 +782,7 @@ DisplayTransformTestResult CSceneTarget::TestDisplayTransforms()
 		displayShader->Disable();
 	}
 
-	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	glBindFramebuffer(GL_FRAMEBUFFER, externalDefaultFBO);
 	glDeleteFramebuffers(1, &outFBO);
 	glDeleteTextures(1, &inTex);
 	glDeleteTextures(1, &outTex);

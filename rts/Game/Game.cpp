@@ -33,6 +33,12 @@
 #include "ExternalAI/EngineOutHandler.h"
 #include "ExternalAI/SkirmishAIHandler.h"
 #include "Rendering/WorldDrawer.h"
+#ifndef HEADLESS
+#pragma push_macro("None")
+#undef None
+#include "Rendering/Vulkan/VkRenderer.h"
+#pragma pop_macro("None")
+#endif
 #include "Rendering/GL/SceneTarget.h"
 #include "Rendering/Env/IWater.h"
 #include "Rendering/Env/WaterRendering.h"
@@ -1573,6 +1579,10 @@ bool CGame::Draw() {
 	{
 		SCOPED_TIMER("Draw::Screen");
 		SCOPED_GL_DEBUGGROUP("Draw::Screen");
+#ifndef HEADLESS
+		if (vkRenderer.IsZeroGLMode())
+			vkRenderer.GetOverlayRenderer().MarkScreenUiPhase();
+#endif
 		if (CUnitDrawer::UseScreenIcons())
 			unitDrawer->DrawUnitIconsScreen();
 

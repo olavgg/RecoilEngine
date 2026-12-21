@@ -9,7 +9,9 @@
 #include "Sim/Features/FeatureDef.h"
 #include "Rendering/LuaObjectDrawer.h"
 #include "Rendering/ShadowHandler.h"
+#include "Rendering/Env/IWater.h"
 #include "Rendering/Common/ModelDrawerHelpers.h"
+#include "Rendering/Vulkan/VkRenderer.h"
 
 #include "System/Misc/TracyDefs.h"
 
@@ -90,6 +92,10 @@ void CFeatureDrawerData::ConfigNotify(const std::string& key, const std::string&
 void CFeatureDrawerData::Update()
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+	const bool vkActive = vkRenderer.IsActive();
+	frameDrawReflPass = !vkActive && IWater::GetWater()->CanDrawReflectionPass();
+	frameDrawShadowPass = !vkActive && ((shadowHandler.shadowGenBits & CShadowHandler::SHADOWGEN_BIT_MODEL) != 0);
+
 	if (mtModelDrawer) {
 		for_mt_chunk(0, unsortedObjects.size(), [this](const int k) {
 			CFeature* f = unsortedObjects[k];
@@ -118,89 +124,57 @@ void CFeatureDrawerData::UpdateObjectDrawFlags(CSolidObject* o) const
 	CFeature* f = static_cast<CFeature*>(o);
 	f->ResetDrawFlag();
 
-	for (uint32_t camType = CCamera::CAMTYPE_PLAYER; camType < CCamera::CAMTYPE_ENVMAP; ++camType) {
-		if (camType == CCamera::CAMTYPE_UWREFL && !IWater::GetWater()->CanDrawReflectionPass())
-			continue;
+	if (!f->noDraw && !f->IsInVoid() && (f->IsInLosForAllyTeam(gu->myAllyTeam) || gu->spectatingFullView)) {
+		const float drawRadius = f->GetDrawRadius();
 
-		if (camType == CCamera::CAMTYPE_SHADOW && ((shadowHandler.shadowGenBits & CShadowHandler::SHADOWGEN_BIT_MODEL) == 0))
-			continue;
+		const CCamera* camPlayer = CCameraHandler::GetCamera(CCamera::CAMTYPE_PLAYER);
+		if (camPlayer->InView(f->drawMidPos, drawRadius)) {
+			if (!f->alphaFade) {
+				f->SetDrawFlag(DrawFlags::SO_OPAQUE_FLAG);
+				f->drawAlpha = 1.0f;
+			} else {
+				const float camDistSq = (f->drawPos - camPlayer->GetPos()).SqLength();
+				const float drawDistSq = featureDrawDistance * featureDrawDistance;
+				const float fadeDistSq = featureFadeDistance * featureFadeDistance;
 
-		const CCamera* cam = CCameraHandler::GetCamera(camType);
-
-		if (f->noDraw)
-			continue;
-
-		if (f->IsInVoid())
-			continue;
-
-		if (!f->IsInLosForAllyTeam(gu->myAllyTeam) && !gu->spectatingFullView)
-			continue;
-
-		if (!cam->InView(f->drawMidPos, f->GetDrawRadius()))
-			continue;
-
-		switch (camType)
-			{
-			case CCamera::CAMTYPE_PLAYER: {
-				const float camDist = (f->drawPos - cam->GetPos()).Length();
-
-				// special case for non-fading features
-				if (!f->alphaFade) {
-					f->SetDrawFlag(DrawFlags::SO_OPAQUE_FLAG);
-					f->drawAlpha = 1.0f;
-					continue;
-				}
-
-				// too far, don't draw at all
-				if (camDist > featureDrawDistance) {
+				if (camDistSq > drawDistSq) {
 					f->drawAlpha = 0.0f;
-					continue;
-				}
-
-				// close enough to draw solid
-				if (camDist < featureFadeDistance) {
+				} else if (camDistSq < fadeDistSq) {
 					f->drawAlpha = 1.0f;
 					f->SetDrawFlag(DrawFlags::SO_OPAQUE_FLAG);
 					if (f->IsInWater())
 						f->AddDrawFlag(DrawFlags::SO_REFRAC_FLAG);
-
-					continue;
-				}
-
-				// fading is disabled, just don't draw
-				if (featureDrawDistance == featureFadeDistance) {
+				} else if (featureDrawDistance == featureFadeDistance) {
 					f->drawAlpha = 0.0f;
-					continue;
+				} else {
+					const float camDist = math::sqrt(camDistSq);
+					f->drawAlpha = std::max(0.0f, 1.0f - (camDist - featureFadeDistance) / (featureDrawDistance - featureFadeDistance));
+					f->SetDrawFlag(DrawFlags::SO_ALPHAF_FLAG);
+					if (f->IsInWater())
+						f->AddDrawFlag(DrawFlags::SO_REFRAC_FLAG);
 				}
+			}
+		}
 
-				f->drawAlpha = std::max(0.0f, 1.0f - (camDist - featureFadeDistance) / (featureDrawDistance - featureFadeDistance));
-				f->SetDrawFlag(DrawFlags::SO_ALPHAF_FLAG);
-				if (f->IsInWater())
-					f->AddDrawFlag(DrawFlags::SO_REFRAC_FLAG);
-			} break;
+		if (frameDrawReflPass && f->drawAlpha > 0.0f
+		 && (f->HasDrawFlag(DrawFlags::SO_OPAQUE_FLAG) || f->HasDrawFlag(DrawFlags::SO_ALPHAF_FLAG)))
+		{
+			const CCamera* camRefl = CCameraHandler::GetCamera(CCamera::CAMTYPE_UWREFL);
+			if (camRefl->InView(f->drawMidPos, drawRadius)
+			 && CModelDrawerHelper::ObjectVisibleReflection(f->drawMidPos, camRefl->GetPos(), drawRadius))
+			{
+				f->AddDrawFlag(DrawFlags::SO_REFLEC_FLAG);
+			}
+		}
 
-			case CCamera::CAMTYPE_UWREFL: {
-				if (f->drawAlpha <= 0.0f)
-					continue;
-
-				if (!f->HasDrawFlag(DrawFlags::SO_OPAQUE_FLAG) && !f->HasDrawFlag(DrawFlags::SO_ALPHAF_FLAG))
-					continue;
-
-				if (CModelDrawerHelper::ObjectVisibleReflection(f->drawMidPos, cam->GetPos(), f->GetDrawRadius()))
-					f->AddDrawFlag(DrawFlags::SO_REFLEC_FLAG);
-			} break;
-
-			case CCamera::CAMTYPE_SHADOW: {
-				if (f->drawAlpha <= 0.0f)
-					continue;
-
+		if (frameDrawShadowPass && f->drawAlpha > 0.0f) {
+			const CCamera* camShadow = CCameraHandler::GetCamera(CCamera::CAMTYPE_SHADOW);
+			if (camShadow->InView(f->drawMidPos, drawRadius)) {
 				if unlikely(IsAlpha(f))
 					f->AddDrawFlag(DrawFlags::SO_SHTRAN_FLAG);
 				else
 					f->AddDrawFlag(DrawFlags::SO_SHOPAQ_FLAG);
-			} break;
-
-			default: { assert(false); } break;
+			}
 		}
 	}
 

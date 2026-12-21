@@ -208,6 +208,9 @@ public:
 	float iconZoomDist;
 	float iconSizeBase = 32.0f;
 	float iconScale = 1.0f;
+
+	bool frameDrawReflPass = false;
+	bool frameDrawShadowPass = false;
 	float iconFadeStart = 3000.0f;
 	float iconFadeVanish = 1000.0f;
 

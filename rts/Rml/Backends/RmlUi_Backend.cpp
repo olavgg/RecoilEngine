@@ -48,6 +48,8 @@
 
 #ifndef HEADLESS
 #include "RmlUi_Renderer_GL3_Recoil.h"
+#include "RmlUi_Renderer_Vk_Recoil.h"
+#include "Rendering/Vulkan/VkRenderer.h"
 #else
 #include "RmlUi_Renderer_Headless.h"
 #endif
@@ -91,9 +93,40 @@ public:
 
 	RmlSystemInterface system_interface;
 #ifndef HEADLESS
-	RenderInterface_GL3_Recoil render_interface;
+	std::unique_ptr<RenderInterface_GL3_Recoil> gl_render_interface;
+	std::unique_ptr<RenderInterface_Vk_Recoil>  vk_render_interface;
+
+	bool InitRenderInterface() {
+		if (vkRenderer.IsZeroGLMode()) {
+			vk_render_interface = std::make_unique<RenderInterface_Vk_Recoil>();
+			return static_cast<bool>(*vk_render_interface);
+		}
+		gl_render_interface = std::make_unique<RenderInterface_GL3_Recoil>();
+		return static_cast<bool>(*gl_render_interface);
+	}
+	Rml::RenderInterface* GetRenderInterfacePtr() {
+		if (vk_render_interface) return vk_render_interface.get();
+		return gl_render_interface.get();
+	}
+	void SetRenderViewport(int w, int h) {
+		if (vk_render_interface) vk_render_interface->SetViewport(w, h);
+		else if (gl_render_interface) gl_render_interface->SetViewport(w, h);
+	}
+	void BeginRenderFrame() {
+		if (vk_render_interface) vk_render_interface->BeginFrame();
+		else if (gl_render_interface) gl_render_interface->BeginFrame();
+	}
+	void EndRenderFrame() {
+		if (vk_render_interface) vk_render_interface->EndFrame();
+		else if (gl_render_interface) gl_render_interface->EndFrame();
+	}
 #else
 	RenderInterface_Headless render_interface;
+	bool InitRenderInterface() { return static_cast<bool>(render_interface); }
+	Rml::RenderInterface* GetRenderInterfacePtr() { return &render_interface; }
+	void SetRenderViewport(int w, int h) { render_interface.SetViewport(w, h); }
+	void BeginRenderFrame() { render_interface.BeginFrame(); }
+	void EndRenderFrame() { render_interface.EndFrame(); }
 #endif
 	VFSFileInterface file_interface;
 
@@ -140,7 +173,7 @@ bool RmlGui::Initialize()
 	LOG_L(L_INFO, "[RmlUi::%s] Beginning RmlUi Initialization", __func__);
 	state = Rml::MakeUnique<BackendState>();
 
-	if (!((bool) state->render_interface)) {
+	if (!state->InitRenderInterface()) {
 		state.reset();
 		LOG_L(L_ERROR, "[RmlGui::%s] Could not initialize render interface.", __func__);
 		return false;
@@ -154,7 +187,7 @@ bool RmlGui::Initialize()
 	Rml::SetSystemInterface(RmlGui::GetSystemInterface());
 	Rml::SetRenderInterface(RmlGui::GetRenderInterface());
 
-	state->render_interface.SetViewport(winX, winY);
+	state->SetRenderViewport(winX, winY);
 	state->winX = winX;
 	state->winY = winY;
 
@@ -276,7 +309,7 @@ Rml::SystemInterface* RmlGui::GetSystemInterface()
 
 Rml::RenderInterface* RmlGui::GetRenderInterface()
 {
-	return &state->render_interface;
+	return state->GetRenderInterfacePtr();
 }
 
 bool RmlGui::IsMouseInteractingWith()
@@ -418,12 +451,12 @@ void RmlGui::RenderFrame()
 
 void RmlGui::BeginFrame()
 {
-	state->render_interface.BeginFrame();
+	state->BeginRenderFrame();
 }
 
 void RmlGui::PresentFrame()
 {
-	state->render_interface.EndFrame();
+	state->EndRenderFrame();
 	RMLUI_FrameMark;
 }
 
@@ -570,7 +603,7 @@ bool processContextEvent(Rml::Context* context, const SDL_Event& event)
 				auto x = event.window.data1;
 				auto y = event.window.data2;
 
-				state->render_interface.SetViewport(x, y);
+				state->SetRenderViewport(x, y);
 				state->winX = x;
 				state->winY = y;
 			}

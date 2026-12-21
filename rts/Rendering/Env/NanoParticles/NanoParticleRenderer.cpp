@@ -132,6 +132,14 @@ void Draw(bool drawAboveWater, bool drawBelowWater, bool drawReflection, bool dr
 	renderer->Draw(drawAboveWater, drawBelowWater, drawReflection, drawRefraction);
 }
 
+size_t CollectForVulkan(void* dstBuf, size_t maxInstances)
+{
+	if (renderer == nullptr)
+		return 0;
+
+	return renderer->CollectForVulkan(dstBuf, maxInstances);
+}
+
 void DrawOnMinimap()
 {
 	if (renderer == nullptr)
@@ -724,6 +732,54 @@ void Renderer::Draw(bool drawAboveWater, bool drawBelowWater, bool drawReflectio
 	}
 
 	shader->Disable();
+}
+
+size_t Renderer::CollectForVulkan(void* dstBuf, size_t maxInstances)
+{
+	ZoneScopedN("NanoParticles::CollectForVulkan");
+	if (dstBuf == nullptr || maxInstances == 0 || !GetConfig().enabled)
+		return 0;
+
+	const int frame = gs->frameNum;
+	const int camType = camera->GetCamType();
+
+	SyncPersistentBuffer();
+	if (!gatheredValid || gatheredDrawFrame != globalRendering->drawFrame || gatheredCamType != camType) {
+		GatherVisibleEnemies(frame);
+		gatheredDrawFrame = globalRendering->drawFrame;
+		gatheredCamType = camType;
+		gatheredValid = true;
+	}
+
+	const size_t total = std::min(persistentVertices.size() + transientVertices.size(), maxInstances);
+	if (total == 0)
+		return 0;
+
+	struct VkNanoOut {
+		float startPos[4];
+		float velocity[4];
+		float frames[4];
+		float color[4];
+	};
+	auto* out = static_cast<VkNanoOut*>(dstBuf);
+	size_t idx = 0;
+
+	auto emit = [&](const std::vector<InstanceVertex>& src) {
+		constexpr float inv255 = 1.0f / 255.0f;
+		for (const InstanceVertex& v : src) {
+			if (idx >= total)
+				break;
+			VkNanoOut& o = out[idx++];
+			o.startPos[0] = v.startPos.x; o.startPos[1] = v.startPos.y; o.startPos[2] = v.startPos.z; o.startPos[3] = 0.0f;
+			o.velocity[0] = v.velocity.x; o.velocity[1] = v.velocity.y; o.velocity[2] = v.velocity.z; o.velocity[3] = 0.0f;
+			o.frames[0] = v.frames.x; o.frames[1] = v.frames.y; o.frames[2] = v.frames.z; o.frames[3] = v.frames.w;
+			o.color[0] = v.color.r * inv255; o.color[1] = v.color.g * inv255; o.color[2] = v.color.b * inv255; o.color[3] = v.color.a * inv255;
+		}
+	};
+
+	emit(persistentVertices);
+	emit(transientVertices);
+	return idx;
 }
 
 } // namespace NanoParticles

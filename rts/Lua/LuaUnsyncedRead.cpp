@@ -39,6 +39,7 @@
 #include "Rendering/VerticalSync.h"
 #include "Rendering/GlobalRenderingInfo.h"
 #include "Rendering/ShadowHandler.h"
+#include "Rendering/Vulkan/VkRenderer.h"
 #include "Rendering/Units/UnitDrawer.h"
 #include "Rendering/Env/IWater.h"
 #include "Rendering/GL/SceneTarget.h"
@@ -2893,7 +2894,7 @@ int LuaUnsyncedRead::IsBackgroundWindow(lua_State* L)
  */
 int LuaUnsyncedRead::HaveShadows(lua_State* L)
 {
-	lua_pushboolean(L, shadowHandler.ShadowsLoaded());
+	lua_pushboolean(L, shadowHandler.ShadowsLoaded() || vkRenderer.HandlesShadows());
 	return 1;
 }
 

@@ -1345,8 +1345,7 @@ void CMiniMap::DrawForReal(bool useNormalizedCoors, bool updateTex, bool luaCall
 
 	glActiveTexture(GL_TEXTURE0);
 
-	if (!updateTex) {
-		RenderCachedTexture(useNormalizedCoors);
+	if (!updateTex && RenderCachedTexture(useNormalizedCoors)) {
 		return;
 	}
 

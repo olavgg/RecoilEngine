@@ -1,0 +1,224 @@
+#version 460
+/* This file is part of the Spring engine (GPL v2 or later), see LICENSE.html */
+#extension GL_GOOGLE_include_directive : require
+#include "vk_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform FrameUBOBinding { FrameUBOData ubo; };
+layout(set = 1, binding = 1) uniform sampler2D uCurrentHdr; // render-res HDR (jittered by +0.5 * jitterParams.xy)
+layout(set = 1, binding = 2) uniform sampler2D uHistoryHdr; // display-res previous reconstructed HDR
+layout(set = 1, binding = 3) uniform sampler2D uMotionTex;  // render-res motion vectors
+layout(set = 1, binding = 4) uniform sampler2D uDepthTex;   // render-res depth
+layout(set = 1, binding = 5) uniform sampler2D uNormalTex;  // render-res world normal + model flag
+layout(set = 1, binding = 6, rgba16f) writeonly uniform image2D uOutHistory; // display-res reconstructed HDR
+layout(set = 1, binding = 7, rgba8)   writeonly uniform image2D uOutDisplay; // written by display-res RCAS pass
+layout(set = 1, binding = 8, r32f)    writeonly uniform image2D uOutDepth;   // written by display-res RCAS pass
+layout(set = 1, binding = 9, rgba8)   writeonly uniform image2D uOutNormal;  // written by display-res RCAS pass
+
+const float PI = 3.14159265359;
+
+vec3 RgbToYCoCg(vec3 c) {
+	return vec3(
+		 0.25 * c.r + 0.50 * c.g + 0.25 * c.b,
+		 0.50 * c.r              - 0.50 * c.b,
+		-0.25 * c.r + 0.50 * c.g - 0.25 * c.b
+	);
+}
+
+vec3 YCoCgToRgb(vec3 y) {
+	return vec3(
+		y.x + y.y - y.z,
+		y.x       + y.z,
+		y.x - y.y - y.z
+	);
+}
+
+// Perceptual Reinhard-luma weighting prevents fireflies and preserves sharp dark/bright edges during reconstruction
+vec3 ToneWeight(vec3 c) {
+	float l = dot(max(c, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+	return c / (1.0 + l);
+}
+
+vec3 UntoneWeight(vec3 c) {
+	float l = dot(max(c, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+	return c / max(1.0 - l, 1e-4);
+}
+
+// Crisp Lanczos-2 1D filter kernel for true sub-pixel reconstruction
+float Lanczos2(float x) {
+	float ax = abs(x);
+	if (ax < 1e-4) return 1.0;
+	if (ax >= 2.0) return 0.0;
+	float px = PI * ax;
+	return (sin(px) / px) * (sin(px * 0.5) / (px * 0.5));
+}
+
+// Catmull-Rom 5-tap bicubic history filter for crisp high-resolution temporal feedback
+vec3 SampleHistoryCatmullRom(vec2 uv, vec2 texSize) {
+	vec2 pos = uv * texSize;
+	vec2 center = floor(pos - 0.5) + 0.5;
+	vec2 f = pos - center;
+	vec2 f2 = f * f;
+	vec2 f3 = f2 * f;
+
+	vec2 w0 = f2 - 0.5 * (f3 + f);
+	vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+	vec2 w3 = 0.5 * (f3 - f2);
+	vec2 w2 = 1.0 - w0 - w1 - w3;
+
+	vec2 w12 = w1 + w2;
+	vec2 tc0  = clamp((center - 1.0) / texSize, vec2(0.0), vec2(1.0));
+	vec2 tc12 = clamp((center + w2 / max(w12, vec2(1e-5))) / texSize, vec2(0.0), vec2(1.0));
+	vec2 tc3  = clamp((center + 2.0) / texSize, vec2(0.0), vec2(1.0));
+
+	vec3 res = vec3(0.0);
+	res += texture(uHistoryHdr, vec2(tc12.x, tc0.y )).rgb * (w12.x * w0.y);
+	res += texture(uHistoryHdr, vec2(tc0.x , tc12.y)).rgb * (w0.x  * w12.y);
+	res += texture(uHistoryHdr, vec2(tc12.x, tc12.y)).rgb * (w12.x * w12.y);
+	res += texture(uHistoryHdr, vec2(tc3.x , tc12.y)).rgb * (w3.x  * w12.y);
+	res += texture(uHistoryHdr, vec2(tc12.x, tc3.y )).rgb * (w12.x * w3.y);
+	float wSum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+	return max(res / max(wSum, 1e-5), vec3(0.0));
+}
+
+// Clip history toward current neighborhood center along YCoCg ray (avoids corner color shifts!)
+vec3 ClipToAABB(vec3 histY, vec3 centerY, vec3 aabbMin, vec3 aabbMax) {
+	vec3 dir = histY - centerY;
+	vec3 nearBound = mix(aabbMin, aabbMax, step(vec3(0.0), dir));
+	vec3 tVec = (nearBound - centerY) / (dir + vec3(1e-6) * sign(dir + vec3(1e-7)));
+	float t = clamp(min(tVec.x, min(tVec.y, tVec.z)), 0.0, 1.0);
+	// If already inside AABB, keep untouched
+	bool inside = all(greaterThanEqual(histY, aabbMin)) && all(lessThanEqual(histY, aabbMax));
+	return inside ? histY : (centerY + dir * t);
+}
+
+// Jitter-Aware Sub-Pixel Temporal Super-Resolution (TSR / FSR2-class):
+//  1. Un-jitters display pixel into exact render-pixel coordinates using Halton jitterParams.xy
+//  2. Reconstructs current frame with anti-ringing Lanczos-2 over exact integer render texels (zero bilinear blur!)
+//  3. Computes true sub-pixel hit confidence so only display pixels hit by this frame's Halton sample update strongly,
+//     while neighboring display pixels retain their high-res sub-pixel samples from prior Halton phases!
+//  4. Followed by display-resolution 1-pixel RCAS in vk_post.comp.
+void main() {
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 dispRes = ivec2(ubo.renderParams.zw);
+	ivec2 rendRes = ivec2(ubo.renderParams.xy);
+	if (px.x >= dispRes.x || px.y >= dispRes.y) return;
+
+	vec2 uv = (vec2(px) + 0.5) / vec2(dispRes);
+	bool isDlaa = (ubo.jitterParams.z > 0.5 && ubo.jitterParams.z < 1.5);
+	float scaleRatio = float(dispRes.x) / max(float(rendRes.x), 1.0); // 1.0 (DLAA), 1.5 (Qual), 1.72 (Bal), 2.0 (Perf)
+
+	// Exact mapping from un-jittered display pixel into jittered render-res pixel coordinates:
+	// BuildVulkanProjMatrix shifts NDC by +jitterParams.xy => UV by +0.5*jitterParams.xy
+	vec2 jitterRenderPx = 0.5 * ubo.jitterParams.xy * vec2(rendRes);
+	vec2 renderPos = uv * vec2(rendRes) + jitterRenderPx;
+	ivec2 baseTexel = clamp(ivec2(floor(renderPos)), ivec2(0), rendRes - ivec2(1));
+
+	// Exact 3x3 render-texel Lanczos-2 reconstruction + YCoCg neighborhood envelope + closest-depth velocity dilation
+	vec3 lanczosNum = vec3(0.0);
+	float lanczosDen = 0.0;
+	vec3 minRgb = vec3(1e9);
+	vec3 maxRgb = vec3(-1e9);
+
+	vec3 m1 = vec3(0.0);
+	vec3 m2 = vec3(0.0);
+	vec3 minY = vec3(1e9);
+	vec3 maxY = vec3(-1e9);
+
+	float bestDepth = 1.0;
+	ivec2 bestTexel = baseTexel;
+	float nearestDist2 = 1e9;
+	vec3 nearestRgb = vec3(0.0);
+
+	for (int dy = -1; dy <= 1; ++dy) {
+		for (int dx = -1; dx <= 1; ++dx) {
+			ivec2 tp = clamp(baseTexel + ivec2(dx, dy), ivec2(0), rendRes - ivec2(1));
+			vec3 cRgb = max(texelFetch(uCurrentHdr, tp, 0).rgb, vec3(0.0));
+			vec3 cTw  = ToneWeight(cRgb);
+			vec3 cY   = RgbToYCoCg(cTw);
+
+			vec2 tc = vec2(tp) + 0.5;
+			vec2 delta = tc - renderPos;
+			float d2 = dot(delta, delta);
+			if (d2 < nearestDist2) {
+				nearestDist2 = d2;
+				nearestRgb = cRgb;
+			}
+
+			// Lanczos-2 kernel over exact render texel offsets
+			float w = Lanczos2(delta.x) * Lanczos2(delta.y);
+			lanczosNum += cTw * w;
+			lanczosDen += w;
+
+			// Track tight 3x3 cross/box bounds for anti-ringing
+			if (abs(dx) + abs(dy) <= 1 || d2 < 1.25) {
+				minRgb = min(minRgb, cTw);
+				maxRgb = max(maxRgb, cTw);
+			}
+
+			m1 += cY;
+			m2 += cY * cY;
+			minY = min(minY, cY);
+			maxY = max(maxY, cY);
+
+			float d = texelFetch(uDepthTex, tp, 0).r;
+			if (d < bestDepth) {
+				bestDepth = d;
+				bestTexel = tp;
+			}
+		}
+	}
+
+	// Anti-ringing Lanczos-2 reconstructed current frame sample (sharper than bilinear, zero halo ringing!)
+	vec3 currTw = (abs(lanczosDen) > 1e-4) ? (lanczosNum / lanczosDen) : ToneWeight(nearestRgb);
+	currTw = clamp(currTw, minRgb, maxRgb);
+	vec3 currY = RgbToYCoCg(currTw);
+	vec3 outTw = currTw;
+
+	if ((ubo.featureFlags.x & VK_FLAG_HISTORY_VALID) != 0u) {
+		vec2 mv = texelFetch(uMotionTex, bestTexel, 0).rg;
+		vec2 prevUV = uv + mv;
+		if (prevUV.x > 0.0 && prevUV.x < 1.0 && prevUV.y > 0.0 && prevUV.y < 1.0) {
+			vec3 histRgb = SampleHistoryCatmullRom(prevUV, vec2(dispRes));
+			vec3 histTw  = ToneWeight(histRgb);
+			vec3 histY   = RgbToYCoCg(histTw);
+
+			float speed = length(mv * vec2(dispRes));
+			float motionFactor = clamp(speed * 0.14, 0.0, 1.0);
+
+			// True sub-pixel hit confidence: high when THIS frame's Halton jitter sample landed on this display pixel,
+			// low when it landed on a neighboring display pixel (preserving prior high-res sub-pixel detail!)
+			float hitConf = exp(-nearestDist2 * (isDlaa ? 4.5 : 8.0));
+
+			// Scale-aware variance clipping: wide enough when static to preserve full display-res detail (grid lines, armor!),
+			// tightening smoothly under motion to prevent ghosting
+			vec3 meanY  = m1 * (1.0 / 9.0);
+			vec3 sigmaY = sqrt(max(m2 * (1.0 / 9.0) - meanY * meanY, vec3(0.0)));
+			float staticGamma = isDlaa ? 1.25 : mix(1.45, 2.05, clamp(scaleRatio - 1.0, 0.0, 1.0));
+			float clampGamma  = mix(staticGamma, 0.90, motionFactor);
+			vec3 aabbMin = min(minY, meanY - sigmaY * clampGamma);
+			vec3 aabbMax = max(maxY, meanY + sigmaY * clampGamma);
+			// On rapid motion, strictly bound to variance box to kill disocclusion trails immediately
+			if (motionFactor > 0.15) {
+				aabbMin = mix(aabbMin, meanY - sigmaY * clampGamma, motionFactor);
+				aabbMax = mix(aabbMax, meanY + sigmaY * clampGamma, motionFactor);
+			}
+
+			vec3 clippedHistY = ClipToAABB(histY, currY, aabbMin, aabbMax);
+			vec3 clippedHistTw = max(YCoCgToRgb(clippedHistY), vec3(0.0));
+
+			// Sub-pixel temporal accumulation: inject crisp direct Halton sample hits at higher weight,
+			// protect non-hit display pixels with low weight so all 4x sub-pixel quadrants converge to native crispness!
+			vec3 directTw = ToneWeight(nearestRgb);
+			vec3 sampleTw = mix(currTw, directTw, hitConf * (isDlaa ? 0.35 : 0.78));
+
+			float hitAlpha  = isDlaa ? 0.18 : mix(0.035, 0.28, hitConf);
+			float alpha     = clamp(mix(hitAlpha, 0.48, motionFactor), 0.03, 0.58);
+			outTw = mix(clippedHistTw, sampleTw, alpha);
+		}
+	}
+
+	vec3 outHdr = max(UntoneWeight(clamp(outTw, vec3(0.0), vec3(0.9995))), vec3(0.0));
+	imageStore(uOutHistory, px, vec4(outHdr, 1.0));
+}

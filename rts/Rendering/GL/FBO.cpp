@@ -189,7 +189,7 @@ void FBO::GLContextLost()
 		glReadBuffer(oldReadBuffer);
 	}
 
-	glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, 0);
+	glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, sceneTarget.GetDefaultFBO());
 }
 
 

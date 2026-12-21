@@ -27,6 +27,7 @@ public:
 	/// @return false when it should be deleted
 	virtual bool Update() { return false; }
 	void Init(const CUnit* owner, const float3& offset) override {}
+	virtual bool GetLightParams(float3& outColor, float& outRadius, float& outIntensity) const { return false; }
 
 	float3 CalcNormal(const float3 midPos, const float3 camDir, float quadSize) const;
 
@@ -62,6 +63,7 @@ public:
 
 	void Draw() override;
 	bool Update() override;
+	bool GetLightParams(float3& outColor, float& outRadius, float& outIntensity) const override;
 
 	static bool GetMemberInfo(SExpGenSpawnableMemberInfo& memberInfo);
 
@@ -100,6 +102,7 @@ public:
 	void Init(const CUnit* owner, const float3& offset) override;
 	void Draw() override;
 	bool Update() override;
+	bool GetLightParams(float3& outColor, float& outRadius, float& outIntensity) const override;
 
 	static bool GetMemberInfo(SExpGenSpawnableMemberInfo& memberInfo);
 
@@ -142,6 +145,7 @@ public:
 	void Draw() override;
 	/// @return false when it should be deleted
 	bool Update() override;
+	bool GetLightParams(float3& outColor, float& outRadius, float& outIntensity) const override;
 
 private:
 	float3 side1;

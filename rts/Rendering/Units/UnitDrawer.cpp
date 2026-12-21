@@ -30,6 +30,7 @@
 #include "Rendering/IconHandler.h"
 #include "Rendering/LuaObjectDrawer.h"
 #include "Rendering/ShadowHandler.h"
+#include "Rendering/Vulkan/VkRenderer.h"
 #include "Rendering/Textures/Bitmap.h"
 #include "Rendering/Textures/3DOTextureHandler.h"
 #include "Rendering/Textures/S3OTextureHandler.h"
@@ -1619,6 +1620,24 @@ void CUnitDrawerGLSL::DrawIndividualDefAlpha(const SolidObjectDef* objectDef, in
 	if (model == nullptr)
 		return;
 
+#ifndef HEADLESS
+	if (vkRenderer.IsActive() && !toScreen) {
+		CMatrix44f mv;
+		glGetFloatv(GL_MODELVIEW_MATRIX, mv.m);
+		// In DrawWorld rawState=true calls, GL_MODELVIEW already contains the camera view matrix;
+		// strip it so QueueGhostModel receives pure world-space transform before vk_model.vert applies viewProj.
+		if (rawState) {
+			const CCamera* cam = CCameraHandler::GetActiveCamera();
+			if (cam != nullptr)
+				mv = cam->GetViewMatrixInverse() * mv;
+		}
+		float col[4] = { 1.0f, 1.0f, 1.0f, 0.4f };
+		glGetFloatv(GL_CURRENT_COLOR, col);
+		vkRenderer.QueueGhostModel(model, mv, col, teamID);
+		return;
+	}
+#endif
+
 	if (!rawState) {
 		if (!CModelDrawerHelper::DIDCheckMatrixMode(GL_MODELVIEW))
 			return;
@@ -1809,6 +1828,25 @@ void CUnitDrawerGLSL::DrawBuildIcons(const std::vector<CCursorIcons::BuildIcon>&
 	if (buildIcons.empty())
 		return;
 
+#ifndef HEADLESS
+	if (vkRenderer.IsActive()) {
+		const float ghostTint[4] = { 0.9f, 0.9f, 0.9f, 0.35f };
+		for (const auto& buildIcon : buildIcons) {
+			const auto* unitDef = unitDefHandler->GetUnitDefByID(-(buildIcon.cmd));
+			if (unitDef == nullptr)
+				continue;
+			const auto* model = unitDef->LoadModel();
+			if (model == nullptr || !camera->InView(buildIcon.pos, model->GetDrawRadius()))
+				continue;
+			CMatrix44f staticWorldMat;
+			staticWorldMat.Translate(buildIcon.pos);
+			staticWorldMat.RotateY(-buildIcon.facing * math::DEG_TO_RAD * 90.0f);
+			vkRenderer.QueueGhostModel(model, staticWorldMat, ghostTint, buildIcon.team);
+		}
+		return;
+	}
+#endif
+
 	glEnable(GL_DEPTH_TEST);
 	glColor4f(1.0f, 1.0f, 1.0f, 0.3f);
 
@@ -1843,6 +1881,25 @@ void CUnitDrawerGL4::DrawBuildIcons(const std::vector<CCursorIcons::BuildIcon>& 
 	RECOIL_DETAILED_TRACY_ZONE;
 	if (buildIcons.empty())
 		return;
+
+#ifndef HEADLESS
+	if (vkRenderer.IsActive()) {
+		const float ghostTint[4] = { 0.9f, 0.9f, 0.9f, 0.35f };
+		for (const auto& buildIcon : buildIcons) {
+			const auto* unitDef = unitDefHandler->GetUnitDefByID(-(buildIcon.cmd));
+			if (unitDef == nullptr)
+				continue;
+			const auto* model = unitDef->LoadModel();
+			if (model == nullptr || !camera->InView(buildIcon.pos, model->GetDrawRadius()))
+				continue;
+			CMatrix44f staticWorldMat;
+			staticWorldMat.Translate(buildIcon.pos);
+			staticWorldMat.RotateY(-buildIcon.facing * math::DEG_TO_RAD * 90.0f);
+			vkRenderer.QueueGhostModel(model, staticWorldMat, ghostTint, buildIcon.team);
+		}
+		return;
+	}
+#endif
 
 	glEnable(GL_DEPTH_TEST);
 	SetupAlphaDrawing(false);

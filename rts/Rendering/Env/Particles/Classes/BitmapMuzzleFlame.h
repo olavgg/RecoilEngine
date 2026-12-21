@@ -23,6 +23,10 @@ public:
 
 	int GetProjectilesCount() const override;
 	float GetDrawRadius() const override;
+	bool GetDynamicLightParams(
+		float3& outPosA, float3& outPosB, float3& outColor,
+		float& outRadius, float& outIntensity, bool& outIsCapsule
+	) const override;
 
 	static bool GetMemberInfo(SExpGenSpawnableMemberInfo& memberInfo);
 

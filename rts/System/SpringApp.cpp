@@ -3,6 +3,10 @@
 #include <functional>
 #include <iostream>
 #include <chrono>
+#include <array>
+#include <filesystem>
+#include <vector>
+#include <nowide/fstream.hpp>
 
 #include <SDL.h>
 #include <System/GflagsExt.h>
@@ -27,6 +31,10 @@
 #include "System/SpringApp.h"
 #ifndef HEADLESS
 #include "aGui/Gui.h"
+#pragma push_macro("None")
+#undef None
+#include "Rendering/Vulkan/VkRenderer.h"
+#pragma pop_macro("None")
 #endif
 #include "ExternalAI/AILibraryManager.h"
 #include "Game/CameraHandler.h"
@@ -80,6 +88,7 @@
 #include "System/creg/creg_runtime_tests.h"
 #include "System/FileSystem/ArchiveScanner.h"
 #include "System/FileSystem/DataDirLocater.h"
+#include "System/Platform/Misc.h"
 #include "System/FileSystem/DataDirsAccess.h"
 #include "System/FileSystem/FileHandler.h"
 #include "System/FileSystem/FileSystem.h"
@@ -169,6 +178,9 @@ int spring::exitCode = spring::EXIT_CODE_SUCCESS;
 
 static unsigned int reloadCount = 0;
 static unsigned int killedCount = 0;
+static std::vector<std::string> savedCliArgs;
+static bool pendingExecRestart = false;
+static std::string pendingExecScriptPath;
 
 static constexpr auto RECOIL_SDL_WINDOWEVENT_DISPLAY_CHANGED = 18;
 
@@ -204,7 +216,26 @@ SpringApp::SpringApp(int argc, char** argv)
 	//   even in the unusual event it is not given as first arg
 	gflags::SetUsageMessage("Usage: " + std::string(argv[0]) + " [options] [path_to_script.txt or demo.sdfz]");
 	gflags::SetVersionString(SpringVersion::GetFull());
+	// Preserve original non-positional CLI flags (--write-dir, --config, --isolation, --menu, etc.) for clean exec restarts
+	std::vector<std::string> origArgs;
+	origArgs.reserve(static_cast<size_t>(std::max(0, argc)));
+	for (int i = 1; i < argc; ++i) {
+		if (argv[i] != nullptr)
+			origArgs.emplace_back(argv[i]);
+	}
 	gflags::ParseCommandLineFlags(&argc, &argv, true);
+	savedCliArgs.clear();
+	for (const std::string& arg : origArgs) {
+		bool isPositional = false;
+		for (int i = 1; i < argc; ++i) {
+			if (argv[i] != nullptr && arg == argv[i]) {
+				isPositional = true;
+				break;
+			}
+		}
+		if (!isPositional)
+			savedCliArgs.push_back(arg);
+	}
 	Recoil::InitConsole();
 
 	// also initializes configHandler and logOutput
@@ -819,6 +850,10 @@ void SpringApp::Reload(const std::string script)
 
 	LuaOpenGL::Free();
 	LuaOpenGL::Init();
+#ifndef HEADLESS
+	if (vkRenderer.IsZeroGLMode())
+		vkRenderer.FlushReloadTransient();
+#endif
 
 	/*
 	* // Some bitmaps are still allocated even after CglFont::ReallocSystemFontAtlases(true);
@@ -969,7 +1004,54 @@ int SpringApp::Run()
 	// cleanup signal handlers, etc
 	CrashHandler::Remove();
 
+	if (pendingExecRestart) {
+		pendingExecRestart = false;
+		std::array<std::string, 32> processArgs;
+		size_t argIdx = 0;
+		processArgs[argIdx++] = Platform::GetProcessExecutableFile();
+		for (const std::string& arg : savedCliArgs) {
+			if (argIdx + 1u >= processArgs.size())
+				break;
+			if (!arg.empty())
+				processArgs[argIdx++] = arg;
+		}
+		if (!pendingExecScriptPath.empty() && argIdx < processArgs.size())
+			processArgs[argIdx++] = pendingExecScriptPath;
+
+		LOG("[SpringApp::%s] Cleanly re-executing \"%s\" (%u args)", __func__, processArgs[0].c_str(), static_cast<unsigned int>(argIdx));
+		FlushExit();
+		// Restore the original working directory before exec so relative CLI arguments (--write-dir, --config, etc.) still resolve.
+		if (!Platform::GetOrigCWD().empty()) {
+			std::error_code ec;
+			std::filesystem::current_path(Platform::GetOrigCWD(), ec);
+		}
+#ifdef _WIN32
+		Platform::ExecuteProcess(processArgs, true);
+#else
+		Platform::ExecuteProcess(processArgs, false);
+#endif
+	}
+
 	return spring::exitCode;
+}
+
+void SpringApp::RequestExecRestart(const std::string& scriptText)
+{
+	if (configHandler != nullptr)
+		configHandler->Update();
+
+	pendingExecScriptPath.clear();
+	if (!scriptText.empty()) {
+		const std::string scriptFullName = dataDirLocater.GetWriteDirPath() + "script.txt";
+		nowide::ofstream scriptFile(scriptFullName.c_str());
+		if (scriptFile.is_open()) {
+			scriptFile.write(scriptText.c_str(), static_cast<std::streamsize>(scriptText.size()));
+			scriptFile.close();
+			pendingExecScriptPath = scriptFullName;
+		}
+	}
+	pendingExecRestart = true;
+	gu->globalQuit = true;
 }
 
 

@@ -38,6 +38,11 @@ public:
 
 	void DrawOpaque(bool drawReflection, bool drawRefraction = false);
 	void DrawAlpha(bool drawAboveWater, bool drawBelowWater, bool drawReflection, bool drawRefraction);
+	void FillAlphaForVulkan(void* dstVerts, size_t maxVerts, size_t& outVertCount, uint32_t* dstIndcs, size_t maxIndcs, size_t& outIndxCount);
+
+	int GetWantSoften() const { return wantSoften; }
+	static float GetSoftenThreshold() { return softenThreshold[0]; }
+	static float GetSoftenExponent() { return softenExponent[0]; }
 
 	void DrawProjectilesMiniMap();
 

@@ -31,6 +31,7 @@ public:
 
 	static int PostKill(Threading::Error&&);
 	static void Kill(bool fromRun);                 //!< Shuts down application
+	static void RequestExecRestart(const std::string& scriptText);
 
 private:
 	static void UpdateInterfaceGeometry();
