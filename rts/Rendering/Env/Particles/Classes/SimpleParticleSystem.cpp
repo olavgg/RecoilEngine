@@ -198,10 +198,6 @@ void CSimpleParticleSystem::Init(const CUnit* owner, const float3& offset)
 	RECOIL_DETAILED_TRACY_ZONE;
 	CProjectile::Init(owner, offset);
 
-	const float3 up = emitVector;
-	const float3 right = up.cross(float3(up.y, up.z, -up.x));
-	const float3 forward = up.cross(right);
-
 	// FIXME: should catch these earlier and for more projectile-types
 	if (colorMap == nullptr) {
 		colorMap = CColorMap::LoadFromFloatVector(std::vector<float>(8, 1.0f));
@@ -213,17 +209,39 @@ void CSimpleParticleSystem::Init(const CUnit* owner, const float3& offset)
 	}
 
 	particles.resize(numParticles);
-	for (auto& p: particles) {
-		float az = guRNG.NextFloat() * math::TWOPI;
-		float ay = (emitRot + (emitRotSpread * guRNG.NextFloat())) * math::DEG_TO_RAD;
+	if (numParticles > 0) {
+		const bool hasSpeed = (particleSpeed != 0.0f) || (particleSpeedSpread != 0.0f);
+		if (hasSpeed) {
+			const float3 up = emitVector;
+			const float3 right = up.cross(float3(up.y, up.z, -up.x));
+			const float3 forward = up.cross(right);
+			const float3 upScaled = up * emitMul.y;
+			const float3 rightScaled = right * emitMul.x;
+			const float3 forwardScaled = forward * emitMul.z;
 
-		p.pos = offset;
-		p.speed = ((up * emitMul.y) * fastmath::cos(ay) - ((right * emitMul.x) * fastmath::cos(az) - (forward * emitMul.z) * fastmath::sin(az)) * fastmath::sin(ay)) * (particleSpeed + (guRNG.NextFloat() * particleSpeedSpread));
-		p.rotVal = rotParams.z; //initial rotation value
-		p.rotVel = rotParams.x; //initial rotation velocity
-		p.life = 0.0f;
-		p.decayrate = 1.0f / (particleLife + (guRNG.NextFloat() * particleLifeSpread));
-		p.size = particleSize + guRNG.NextFloat() * particleSizeSpread;
+			for (auto& p: particles) {
+				const float az = guRNG.NextFloat() * math::TWOPI;
+				const float ay = (emitRot + (emitRotSpread * guRNG.NextFloat())) * math::DEG_TO_RAD;
+
+				p.pos = offset;
+				p.speed = (upScaled * fastmath::cos(ay) - (rightScaled * fastmath::cos(az) - forwardScaled * fastmath::sin(az)) * fastmath::sin(ay)) * (particleSpeed + (guRNG.NextFloat() * particleSpeedSpread));
+				p.rotVal = rotParams.z; //initial rotation value
+				p.rotVel = rotParams.x; //initial rotation velocity
+				p.life = 0.0f;
+				p.decayrate = 1.0f / (particleLife + (guRNG.NextFloat() * particleLifeSpread));
+				p.size = particleSize + guRNG.NextFloat() * particleSizeSpread;
+			}
+		} else {
+			for (auto& p: particles) {
+				p.pos = offset;
+				p.speed = ZeroVector;
+				p.rotVal = rotParams.z; //initial rotation value
+				p.rotVel = rotParams.x; //initial rotation velocity
+				p.life = 0.0f;
+				p.decayrate = 1.0f / (particleLife + (guRNG.NextFloat() * particleLifeSpread));
+				p.size = particleSize + guRNG.NextFloat() * particleSizeSpread;
+			}
+		}
 	}
 
 	drawRadius = (particleSpeed + particleSpeedSpread) * (particleLife + particleLifeSpread);

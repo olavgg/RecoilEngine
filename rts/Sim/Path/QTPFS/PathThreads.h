@@ -78,32 +78,61 @@ namespace QTPFS {
             }
         }
 
-        T& InsertINode(int nodeId) {
+        FORCE_INLINE T& InsertINode(int nodeId) {
             assert(size_t(nodeId) < sparseIndex.size());
             assert( !isSet(nodeId) );
-            InsertAtIndex(T(nodeId), nodeId);
-            return operator[](nodeId);
+            const uint32_t denseIdx = static_cast<uint32_t>(denseData.size());
+            sparseIndex[nodeId] = denseIdx | (currentGeneration << GEN_SHIFT);
+            return denseData.emplace_back(nodeId);
         }
 
-        T& InsertINodeIfNotPresent(int nodeId) {
+        template<typename... Args>
+        FORCE_INLINE T& EmplaceNewNode(int nodeId, Args&&... args) {
             assert(size_t(nodeId) < sparseIndex.size());
-            if ( !isSet(nodeId) )
-                InsertAtIndex(T(nodeId), nodeId);
-            return operator[](nodeId);
+            assert( !isSet(nodeId) );
+            const uint32_t denseIdx = static_cast<uint32_t>(denseData.size());
+            sparseIndex[nodeId] = denseIdx | (currentGeneration << GEN_SHIFT);
+            return denseData.emplace_back(nodeId, std::forward<Args>(args)...);
         }
 
-        auto& operator[](const size_t i) {
+        FORCE_INLINE T& InsertINodeIfNotPresent(int nodeId) {
+            assert(size_t(nodeId) < sparseIndex.size());
+            const uint32_t entry = sparseIndex[nodeId];
+            if ((entry >> GEN_SHIFT) == currentGeneration)
+                return denseData[entry & DENSE_MASK];
+            const uint32_t denseIdx = static_cast<uint32_t>(denseData.size());
+            sparseIndex[nodeId] = denseIdx | (currentGeneration << GEN_SHIFT);
+            return denseData.emplace_back(nodeId);
+        }
+
+        FORCE_INLINE T* Find(size_t i) {
+            assert(i < sparseIndex.size());
+            const uint32_t entry = sparseIndex[i];
+            if ((entry >> GEN_SHIFT) == currentGeneration)
+                return &denseData[entry & DENSE_MASK];
+            return nullptr;
+        }
+
+        FORCE_INLINE const T* Find(size_t i) const {
+            assert(i < sparseIndex.size());
+            const uint32_t entry = sparseIndex[i];
+            if ((entry >> GEN_SHIFT) == currentGeneration)
+                return &denseData[entry & DENSE_MASK];
+            return nullptr;
+        }
+
+        FORCE_INLINE auto& operator[](const size_t i) {
             assert(i < sparseIndex.size());
             assert( isSet(i) );
             return denseData[GetDenseIndex(i)];
         }
-        const auto& operator[](const size_t i) const {
+        FORCE_INLINE const auto& operator[](const size_t i) const {
             assert(i < sparseIndex.size());
             assert( isSet(i) );
             return denseData[GetDenseIndex(i)];
         }
 
-        bool isSet(size_t i) const {
+        FORCE_INLINE bool isSet(size_t i) const {
             assert(i < sparseIndex.size());
             uint32_t gen = sparseIndex[i] >> GEN_SHIFT;
             return (gen == currentGeneration);
@@ -142,12 +171,92 @@ namespace QTPFS {
     // ShouldMoveTowardsBottomOfPriorityQueue here means the smallest value will be top()
     // typedef std::priority_queue<SearchQueueNode, std::vector<SearchQueueNode>, ShouldMoveTowardsBottomOfPriorityQueue> SearchPriorityQueue;
 
-    // This approach avoids the slow method of clearing by calling pop() until empty; however, the underlying objects must all be trivial objects.
-    struct SearchPriorityQueue : public std::priority_queue<SearchQueueNode, std::vector<SearchQueueNode>, ShouldMoveTowardsBottomOfPriorityQueue> {
-        void clear() { c.clear(); }
+    // 4-ary min-heap ordered by ascending (heapPriority, nodeIndex).
+    // Strictly total-ordered so pop sequence matches std::priority_queue bit-for-bit,
+    // with half the tree height and all 4 children (32 bytes) fitting in one cache line.
+    struct SearchPriorityQueue {
+        using value_type = SearchQueueNode;
+        std::vector<SearchQueueNode> c;
+
+        FORCE_INLINE static bool IsLess(const SearchQueueNode& a, const SearchQueueNode& b) noexcept {
+            return (a.heapPriority < b.heapPriority)
+                || (a.heapPriority == b.heapPriority && a.nodeIndex < b.nodeIndex);
+        }
+
+        FORCE_INLINE bool empty() const noexcept { return c.empty(); }
+        FORCE_INLINE size_t size() const noexcept { return c.size(); }
+        FORCE_INLINE const SearchQueueNode& top() const noexcept { return c.front(); }
+        FORCE_INLINE void clear() noexcept { c.clear(); }
+        FORCE_INLINE void reserve(size_t n) { c.reserve(n); }
+
+        FORCE_INLINE void emplace(int nodeIndex, float heapPriority) {
+            const SearchQueueNode val{nodeIndex, heapPriority};
+            size_t idx = c.size();
+            c.push_back(val);
+            SearchQueueNode* const data = c.data();
+            while (idx > 0) {
+                const size_t parent = (idx - 1) >> 2;
+                if (!IsLess(val, data[parent]))
+                    break;
+                data[idx] = data[parent];
+                idx = parent;
+            }
+            data[idx] = val;
+        }
+
+        FORCE_INLINE void pop() {
+            const size_t n = c.size() - 1;
+            if (n == 0) {
+                c.pop_back();
+                return;
+            }
+            const SearchQueueNode last = c[n];
+            c.pop_back();
+
+            size_t idx = 0;
+            SearchQueueNode* const data = c.data();
+            while (true) {
+                const size_t firstChild = (idx << 2) + 1;
+                if (firstChild >= n)
+                    break;
+
+                size_t best;
+                if (firstChild + 4 <= n) {
+                    const size_t b0 = IsLess(data[firstChild + 1], data[firstChild    ]) ? (firstChild + 1) : (firstChild    );
+                    const size_t b1 = IsLess(data[firstChild + 3], data[firstChild + 2]) ? (firstChild + 3) : (firstChild + 2);
+                    best = IsLess(data[b1], data[b0]) ? b1 : b0;
+                } else {
+                    best = firstChild;
+                    for (size_t ch = firstChild + 1; ch < n; ++ch) {
+                        if (IsLess(data[ch], data[best]))
+                            best = ch;
+                    }
+                }
+
+                if (!IsLess(data[best], last))
+                    break;
+
+                data[idx] = data[best];
+                idx = best;
+            }
+            data[idx] = last;
+        }
     };
 
     static_assert(std::is_trivially_destructible_v<SearchQueueNode>);
+
+    struct TracePoint {
+        float3 point;
+        uint32_t nodeId;
+        uint32_t nodeNumber;
+        int xmin;
+        int zmin;
+        int xmax;
+        int zmax;
+        bool isBad = false;
+        float dist = 0.f;
+        uint32_t index = 0;
+    };
 
 	struct SearchThreadData {
 
@@ -158,6 +267,8 @@ namespace QTPFS {
 		SparseData<SearchNode> allSearchedNodes[SEARCH_DIRECTIONS];
         SearchPriorityQueue openNodes[SEARCH_DIRECTIONS];
         std::vector<INode*> tmpNodesStore;
+        std::vector<TracePoint> traceFwdPoints;
+        std::vector<TracePoint> traceBwdPoints;
         int threadId = 0;
 
 		SearchThreadData(size_t nodeCount, int curThreadId)
@@ -166,7 +277,10 @@ namespace QTPFS {
         {
             for (int i=0; i<SEARCH_DIRECTIONS; ++i) {
                 allSearchedNodes[i].Reset(POOL_TOTAL_SIZE);
+                openNodes[i].reserve(256);
             }
+            traceFwdPoints.reserve(64);
+            traceBwdPoints.reserve(64);
         }
 
         void ResetQueue() { ZoneScoped; for (int i=0; i<SEARCH_DIRECTIONS; ++i) ResetQueue(i); }
@@ -178,9 +292,11 @@ namespace QTPFS {
 
             for (int i=0; i<SEARCH_DIRECTIONS; ++i) {
                 allSearchedNodes[i].InitNewSearch();
-                allSearchedNodes[i].denseData.reserve(denseSize);
+                if (allSearchedNodes[i].denseData.capacity() < denseSize)
+                    allSearchedNodes[i].denseData.reserve(denseSize);
             }
-            tmpNodesStore.reserve(tmpNodeStoreInitialReserve);
+            if (tmpNodesStore.capacity() < tmpNodeStoreInitialReserve)
+                tmpNodesStore.reserve(tmpNodeStoreInitialReserve);
             ResetQueue();
 		}
 

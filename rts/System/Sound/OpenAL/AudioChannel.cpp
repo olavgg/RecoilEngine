@@ -69,9 +69,17 @@ void AudioChannel::FindSourceAndPlay(size_t id, const float3& pos, const float3&
 	if (id == 0 || volume <= 0.0f)
 		return;
 
+	// Lock-free fast reject during mass-explosion audio storms (re-checked under lock below)
+	if (!enabled || emitsThisFrame >= emitsPerFrame) [[unlikely]]
+		return;
+
 	std::lock_guard<spring::recursive_mutex> lck(soundMutex);
 
 	if (!enabled)
+		return;
+
+	// don't spam too many sounds per frame
+	if (emitsThisFrame >= emitsPerFrame)
 		return;
 
 	// get the sound item, then find a source for it
@@ -82,17 +90,14 @@ void AudioChannel::FindSourceAndPlay(size_t id, const float3& pos, const float3&
 		return;
 	}
 
-	// check distance to listener
-	if (pos.distance(sound->GetListenerPos()) > sndItem->MaxDistance()) {
+	// check squared distance to listener (avoid sqrtf on rejected distant battle sounds)
+	const float maxDist = sndItem->MaxDistance();
+	if (pos.SqDistance(sound->GetListenerPos()) > (maxDist * maxDist)) {
 		if (!relative)
 			return;
 
 		LOG("[AudioChannel::%s] maximum distance ignored for relative playback of sound-item \"%s\"", __func__, (sndItem->Name()).c_str());
 	}
-
-	// don't spam to many sounds per frame
-	if (emitsThisFrame >= emitsPerFrame)
-		return;
 
 	emitsThisFrame++;
 

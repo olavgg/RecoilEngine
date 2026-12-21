@@ -176,6 +176,7 @@ class CEventHandler
 		bool MoveCtrlNotify(const CUnit* unit, int data);
 
 		int AllowWeaponTargetCheck(unsigned int attackerID, unsigned int attackerWeaponNum, unsigned int attackerWeaponDefID);
+		bool HasAllowWeaponTargetWatcher(unsigned int attackerWeaponDefID) const;
 		bool AllowWeaponTarget(
 			unsigned int attackerID,
 			unsigned int targetID,

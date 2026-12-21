@@ -1,5 +1,7 @@
 /* This file is part of the Spring engine (GPL v2 or later), see LICENSE.html */
 
+#include <optional>
+
 #include "Game/GameHelper.h"
 #include "Map/Ground.h"
 #include "Rendering/Colors.h"
@@ -194,7 +196,12 @@ void CWeaponProjectile::Explode(
 	float3 impactPos,
 	float3 impactDir
 ) {
-	const DamageArray& damageArray = damages->GetDynamicDamages(startPos, impactPos);
+	std::optional<DamageArray> dynDamageStorage;
+	if unlikely(damages->dynDamageExp > 0.0f)
+		dynDamageStorage.emplace(damages->GetDynamicDamages(startPos, impactPos));
+	const DamageArray& damageArray = dynDamageStorage.has_value()
+		? *dynDamageStorage
+		: static_cast<const DamageArray&>(*damages);
 	const CExplosionParams params = {
 		.pos                  = impactPos,
 		.dir                  = impactDir.SafeNormalize(),

@@ -73,14 +73,51 @@ public:
 	 */
 	bool AddBuildPower(CUnit* builder, float amount) override;
 	void DoDamage(const DamageArray& damages, const float3& impulse, CUnit* attacker, int weaponDefID, int projectileID) override;
+	void DoDamageScalar(float baseDamage, int paralyzeDamageTime, const float3& impulse, CUnit* attacker, int weaponDefID, int projectileID);
 	void SetVelocity(const float3& v) override;
 	void ForcedMove(const float3& newPos) override;
 	void ForcedSpin(const float3& newDir) override;
 	void ForcedSpin(const float3& newFrontDir, const float3& newRightDir) override; 
 
-	bool Update();
+	static constexpr uint8_t FEAT_MT_NEEDS_SERIAL = 0;
+	static constexpr uint8_t FEAT_MT_HANDLED      = 1;
+	static constexpr uint8_t FEAT_MT_REMOVE       = 2;
+	static constexpr uint8_t FEAT_MT_EMIT_SMOKE   = 4;
+	static constexpr uint8_t FEAT_MT_DELETE_FIRE  = 8;
+	static constexpr uint8_t FEAT_MT_UNSETTLED_PRE = 16;
+
+	struct UnsettledPrecompute {
+		float3 origPos;
+		float3 origSpeed;
+		float3 origUpdir;
+		float3 origMovMask;
+		float3 origVelMask;
+		float3 speed;
+		float3 postClampSpeed;
+		float3 horizMove;
+		float3 vertMove;
+		float3 groundClampMove;
+		float3 clampedPos;
+		float3 frontdir;
+		float3 rightdir;
+		float3 updir;
+		CMatrix44f transMat;
+		float speedLen = 0.0f;
+		float curGroundHeight = 0.0f;
+		unsigned int physState = 0;
+		short origHeading = 0;
+		bool horiz = false;
+		bool clampedOOB = false;
+		bool moved = false;
+	};
+
+	bool Update(bool canEmitSmoke = true);
+	uint8_t TryUpdateSettledMT(bool canEmitSmoke, UnsettledPrecompute& outPre);
+	bool CommitUnsettledPrecomputeST(const UnsettledPrecompute& pre, bool canEmitSmoke);
+	void SyncSettledState();
+	void EmitSettledSmoke(int prevSmokeTime);
 	bool UpdatePosition();
-	bool UpdateVelocity(const float3& dragAccel, const float3& gravAccel, const float3& movMask, const float3& velMask);
+	bool UpdateVelocity(const float3& dragAccel, const float3& gravAccel, const float3& movMask, const float3& velMask, float& outGroundHeight);
 
 	void SetTransform(const CMatrix44f& m, bool synced) { transMatrix[synced] = m; }
 	void UpdateTransform(const float3& p, bool synced);
@@ -120,6 +157,7 @@ public:
 	bool inUpdateQue = false;
 	bool deleteMe = false;
 	bool alphaFade = true; // unsynced
+	bool isSettled = false;
 
 	float drawAlpha = 1.0f; // unsynced
 	float resurrectProgress = 0.0f;

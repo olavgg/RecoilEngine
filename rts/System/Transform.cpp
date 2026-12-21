@@ -124,15 +124,6 @@ Transform Transform::operator+(const Transform& origTra) const
 	};
 }
 
-Transform Transform::operator*(const Transform& childTra) const
-{
-	return Transform{
-		r * childTra.r,
-		t + r.Rotate(s * childTra.t),
-		s * childTra.s
-	};
-}
-
 float4 Transform::operator*(const float4& v) const
 {
 	// roughly the same as above

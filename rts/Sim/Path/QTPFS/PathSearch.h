@@ -165,7 +165,7 @@ namespace QTPFS {
 		}
 
 
-		void IterateNodes(unsigned int searchDir);
+		SearchNode* IterateNodes(unsigned int searchDir);
 		void IterateNodeNeighbors(const INode* curNode, unsigned int searchDir);
 
 		float3 FindNearestPointOnNodeToGoal(const QTPFS::SearchNode& node, const float3& goalPos) const;

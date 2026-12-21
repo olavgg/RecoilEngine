@@ -89,6 +89,10 @@ public:
 	bool canSubmerge = false;
 	bool floatOnWater = false;
 
+	// Per-frame parallel broadphase hints set by GeneralMoveSystem::Update() (unsynced cache, 100% deterministic)
+	bool mtSkipCollisionQuery = false;
+	bool mtSkipAirAvoidQuery = false;
+
 protected:
 	/// unit found to be dangerously close to our path
 	CUnit* lastCollidee = nullptr;

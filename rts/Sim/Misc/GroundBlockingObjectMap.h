@@ -124,6 +124,7 @@ public:
 	void AddGroundBlockingObject(CSolidObject* object);
 	void AddGroundBlockingObject(CSolidObject* object, const YardMapStatus& mask);
 	void RemoveGroundBlockingObject(CSolidObject* object);
+	void ReblockSamePos(CSolidObject* object);
 
 	void OpenBlockingYard(CSolidObject* object);
 	void CloseBlockingYard(CSolidObject* object);

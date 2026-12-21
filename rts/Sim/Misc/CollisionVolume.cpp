@@ -239,12 +239,33 @@ float3 CollisionVolume::GetWorldSpacePos(const CSolidObject* o, const float3& ex
 
 float CollisionVolume::GetPointSurfaceDistance(const CUnit* u, const LocalModelPiece* lmp, const float3& pos) const {
 	RECOIL_DETAILED_TRACY_ZONE;
+	if likely(lmp == nullptr || !(u->collisionVolume).DefaultToPieceTree()) {
+		const float3 m0 = -u->rightdir;
+		const float3& m1 = u->updir;
+		const float3& m2 = u->frontdir;
+		float3 t = u->pos;
+		t += m0 * u->relMidPos.x + m1 * u->relMidPos.y + m2 * u->relMidPos.z;
+		t += m0 * axisOffsets.x + m1 * axisOffsets.y + m2 * axisOffsets.z;
+		const float3 d = pos - t;
+		return GetPointSurfaceDistanceLocal(float3(m0.dot(d), m1.dot(d), m2.dot(d)));
+	}
 	return (GetPointSurfaceDistance(u, lmp, u->GetTransformMatrix(true), pos));
 }
 
 float CollisionVolume::GetPointSurfaceDistance(const CFeature* f, const LocalModelPiece* lmp, const float3& pos) const {
 	RECOIL_DETAILED_TRACY_ZONE;
-	return (GetPointSurfaceDistance(f, lmp, f->GetTransformMatrixRef(true), pos));
+	const CMatrix44f& mat = f->GetTransformMatrixRef(true);
+	if likely(lmp == nullptr || !(f->collisionVolume).DefaultToPieceTree()) {
+		const float3 m0(mat[0], mat[1], mat[2]);
+		const float3 m1(mat[4], mat[5], mat[6]);
+		const float3 m2(mat[8], mat[9], mat[10]);
+		float3 t(mat[12], mat[13], mat[14]);
+		t += m0 * f->relMidPos.x + m1 * f->relMidPos.y + m2 * f->relMidPos.z;
+		t += m0 * axisOffsets.x + m1 * axisOffsets.y + m2 * axisOffsets.z;
+		const float3 d = pos - t;
+		return GetPointSurfaceDistanceLocal(float3(m0.dot(d), m1.dot(d), m2.dot(d)));
+	}
+	return (GetPointSurfaceDistance(f, lmp, mat, pos));
 }
 
 float CollisionVolume::GetPointSurfaceDistance(
@@ -279,7 +300,11 @@ float CollisionVolume::GetPointSurfaceDistance(
 float CollisionVolume::GetPointSurfaceDistance(const CMatrix44f& mv, const float3& p) const {
 	RECOIL_DETAILED_TRACY_ZONE;
 	// transform <p> from world- to volume-space
-	float3 pv = mv.Mul(p);
+	return GetPointSurfaceDistanceLocal(mv.Mul(p));
+}
+
+float CollisionVolume::GetPointSurfaceDistanceLocal(float3 pv) const {
+	RECOIL_DETAILED_TRACY_ZONE;
 
 	float d = 0.0f;
 

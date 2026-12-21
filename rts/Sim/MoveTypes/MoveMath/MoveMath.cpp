@@ -21,13 +21,13 @@ float CMoveMath::waterDamageCost = 0.0f;
 static constexpr int FOOTPRINT_XSTEP = 2;
 static constexpr int FOOTPRINT_ZSTEP = 2;
 
-MoveTypes::CheckCollisionQuery::CheckCollisionQuery(const CSolidObject* ref)
+MoveTypes::CheckCollisionQuery::CheckCollisionQuery(const CSolidObject* ref, bool checkExitOnly)
 	: unit(ref)
 	, moveDef(ref->moveDef)
 	, pos(ref->pos)
 	, physicalState(ref->physicalState)
 {
-	if (moveDef != nullptr)
+	if (checkExitOnly && moveDef != nullptr)
 		inExitOnlyZone = moveDef->IsInExitOnly(ref->pos);
 }
 
@@ -337,6 +337,87 @@ CMoveMath::BlockType CMoveMath::SquareIsBlocked(const MoveDef& moveDef, int xSqu
 	return r;
 }
 
+bool CMoveMath::SquareIsBlockedStructure(const MoveDef& moveDef, int xSquare, int zSquare, MoveTypes::CheckCollisionQuery* collider)
+{
+	RECOIL_DETAILED_TRACY_ZONE;
+	if (static_cast<unsigned>(xSquare) >= mapDims.mapx || static_cast<unsigned>(zSquare) >= mapDims.mapy)
+		return true;
+
+	const CGroundBlockingObjectMap::BlockingMapCell& cell = groundBlockingObjectMap.GetCellUnsafeConst(zSquare * mapDims.mapx + xSquare);
+	const size_t n = cell.size();
+	if (n == 0)
+		return false;
+
+	bool updatedElev = false;
+	for (size_t i = 0; i < n; i++) {
+		const CSolidObject* collidee = cell[i];
+		if (collidee == collider->unit)
+			continue;
+
+		if (!collidee->immobile) {
+			if (collidee->IsMoving())
+				continue;
+			if (!static_cast<const CUnit*>(collidee)->moveType->IsPushResistant())
+				continue;
+		} else {
+			if (!CrushResistant(moveDef, collidee))
+				continue;
+		}
+
+		if (collidee->IsInWater() && !updatedElev) {
+			collider->UpdateElevationForPos(int2(xSquare, zSquare));
+			updatedElev = true;
+		}
+
+		if (!IsNonBlocking(collidee, collider))
+			return true;
+	}
+
+	return false;
+}
+
+bool CMoveMath::RangeIsBlockedStructure(int xmin, int xmax, int zmin, int zmax, const MoveTypes::CheckCollisionQuery* collider)
+{
+	RECOIL_DETAILED_TRACY_ZONE;
+	xmin = std::max(xmin,                0);
+	zmin = std::max(zmin,                0);
+	xmax = std::min(xmax, mapDims.mapx - 1);
+	zmax = std::min(zmax, mapDims.mapy - 1);
+
+	const MoveDef& moveDef = *collider->moveDef;
+	const CSolidObject* colliderUnit = collider->unit;
+
+	for (int z = zmin; z <= zmax; z += FOOTPRINT_ZSTEP) {
+		const int zOffset = z * mapDims.mapx;
+
+		for (int x = xmin; x <= xmax; x += FOOTPRINT_XSTEP) {
+			const CGroundBlockingObjectMap::BlockingMapCell& cell = groundBlockingObjectMap.GetCellUnsafeConst(zOffset + x);
+			const size_t n = cell.size();
+
+			for (size_t i = 0; i < n; i++) {
+				const CSolidObject* collidee = cell[i];
+				if (collidee == colliderUnit)
+					continue;
+
+				if (!collidee->immobile) {
+					if (collidee->IsMoving())
+						continue;
+					if (!static_cast<const CUnit*>(collidee)->moveType->IsPushResistant())
+						continue;
+				} else {
+					if (!CrushResistant(moveDef, collidee))
+						continue;
+				}
+
+				if (!IsNonBlocking(collidee, collider))
+					return true;
+			}
+		}
+	}
+
+	return false;
+}
+
 CMoveMath::BlockType CMoveMath::RangeIsBlocked(int xmin, int xmax, int zmin, int zmax, const MoveTypes::CheckCollisionQuery* collider, int thread)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
@@ -393,16 +474,22 @@ CMoveMath::BlockType CMoveMath::RangeIsBlockedMt(int xmin, int xmax, int zmin, i
 }
 
 
-static std::array<spring::unordered_map<CSolidObject*, CMoveMath::BlockType>, ThreadPool::MAX_THREADS> blockMaps;
-static std::array<int, ThreadPool::MAX_THREADS> lastTempNums;
+struct alignas(64) ThreadBlockCache {
+	spring::unordered_map<CSolidObject*, CMoveMath::BlockType> blockMap;
+	CSolidObject* lastObj = nullptr;
+	CMoveMath::BlockType lastVal = CMoveMath::BLOCK_NONE;
+	int lastTempNum = -1;
+};
+
+static std::array<ThreadBlockCache, ThreadPool::MAX_THREADS> threadBlockCaches;
 
 // Called by GeneralMoveSystem::Init()
 void CMoveMath::InitRangeIsBlockedHashes() {
-	for (auto& blockMap : blockMaps) {
-		blockMap.reserve(10);
-	}
-	for (auto& lastTempNum : lastTempNums) {
-		lastTempNum = -1;
+	for (auto& cache : threadBlockCaches) {
+		cache.blockMap.reserve(10);
+		cache.lastObj = nullptr;
+		cache.lastVal = BLOCK_NONE;
+		cache.lastTempNum = -1;
 	}
 }
 
@@ -411,12 +498,13 @@ CMoveMath::BlockType CMoveMath::RangeIsBlockedHashedMt(int xmin, int xmax, int z
 	RECOIL_DETAILED_TRACY_ZONE;
 	BlockType ret = BLOCK_NONE;
 
-	spring::unordered_map<CSolidObject*, CMoveMath::BlockType>& blockMap = blockMaps[thread];
-	int& lastTempNum = lastTempNums[thread];
+	ThreadBlockCache& cache = threadBlockCaches[thread];
+	auto& blockMap = cache.blockMap;
 
-	if (lastTempNum != tempNum){
+	if (cache.lastTempNum != tempNum) {
 		blockMap.clear();
-		lastTempNum = tempNum;
+		cache.lastObj = nullptr;
+		cache.lastTempNum = tempNum;
 	}
 
 	// footprints are point-symmetric around <xSquare, zSquare>
@@ -428,13 +516,21 @@ CMoveMath::BlockType CMoveMath::RangeIsBlockedHashedMt(int xmin, int xmax, int z
 
 			for (size_t i = 0, n = cell.size(); i < n; i++) {
 				CSolidObject* collidee = cell[i];
-  
-				auto blockMapResult = blockMap.find(collidee);
-				if (blockMapResult == blockMap.end()) {
-					blockMapResult = blockMap.emplace(collidee, ObjectBlockType(collidee, collider)).first;
+				BlockType objBt;
+
+				if (collidee == cache.lastObj) {
+					objBt = cache.lastVal;
+				} else {
+					auto blockMapResult = blockMap.find(collidee);
+					if (blockMapResult == blockMap.end()) {
+						blockMapResult = blockMap.emplace(collidee, ObjectBlockType(collidee, collider)).first;
+					}
+					objBt = blockMapResult->second;
+					cache.lastObj = collidee;
+					cache.lastVal = objBt;
 				}
 
-				ret |= blockMapResult->second;
+				ret |= objBt;
 
 				if ((ret & BLOCK_STRUCTURE) == 0)
 					continue;
@@ -447,42 +543,95 @@ CMoveMath::BlockType CMoveMath::RangeIsBlockedHashedMt(int xmin, int xmax, int z
 	return ret;
 }
 
-void CMoveMath::FloodFillRangeIsBlocked(const MoveDef& moveDef, const CSolidObject* collider, const SRectangle& areaToSample, std::vector<std::uint8_t>& results, int thread)
+bool CMoveMath::FloodFillRangeIsBlocked(const MoveDef& moveDef, const CSolidObject* collider, const SRectangle& areaToSample, std::vector<std::uint8_t>& results, int thread)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
-	spring::unordered_map<CSolidObject*, CMoveMath::BlockType>& blockMap = blockMaps[thread];
-	blockMap.clear();
+	constexpr int SMALL_CACHE_CAP = 16;
+	CSolidObject* smallCacheObj[SMALL_CACHE_CAP];
+	BlockType smallCacheVal[SMALL_CACHE_CAP];
+	int smallCacheSize = 0;
+	bool usedHashMap = false;
 
-	results.clear();
-	results.reserve(areaToSample.GetArea());
+	CSolidObject* lastObj = nullptr;
+	BlockType lastVal = BLOCK_NONE;
+
+	spring::unordered_map<CSolidObject*, CMoveMath::BlockType>& blockMap = threadBlockCaches[thread].blockMap;
+
+	results.resize(areaToSample.GetArea());
+	std::uint8_t* outPtr = results.data();
 
 	MoveTypes::CheckCollisionQuery colliderInfo = (collider != nullptr)
 			? MoveTypes::CheckCollisionQuery(collider)
 			: MoveTypes::CheckCollisionQuery(&moveDef, {float(areaToSample.x1*SQUARE_SIZE), 0.f, float(areaToSample.z1*SQUARE_SIZE)});
+
+	bool anyStructureBlock = false;
 
 	for (int z = areaToSample.z1; z < areaToSample.z2; ++z) {
 		const int zOffset = z * mapDims.mapx;
 
 		for (int x = areaToSample.x1; x < areaToSample.x2; ++x) {
 			const CGroundBlockingObjectMap::BlockingMapCell& cell = groundBlockingObjectMap.GetCellUnsafeConst(zOffset + x);
+			const size_t n = cell.size();
+			if (n == 0) {
+				*outPtr++ = BLOCK_NONE;
+				continue;
+			}
+
 			BlockType ret = BLOCK_NONE;
 
-			for (size_t i = 0, n = cell.size(); i < n; i++) {
+			for (size_t i = 0; i < n; i++) {
 				CSolidObject* collidee = cell[i];
+				BlockType objBt;
 
-				auto blockMapResult = blockMap.find(collidee);
-				if (blockMapResult == blockMap.end()) {
-					blockMapResult = blockMap.emplace(collidee, ObjectBlockType(collidee, &colliderInfo)).first;
+				if (collidee == lastObj) {
+					objBt = lastVal;
+				} else {
+					bool found = false;
+					for (int c = 0; c < smallCacheSize; ++c) {
+						if (smallCacheObj[c] == collidee) {
+							objBt = smallCacheVal[c];
+							found = true;
+							break;
+						}
+					}
+
+					if (!found) {
+						if (smallCacheSize < SMALL_CACHE_CAP) {
+							objBt = ObjectBlockType(collidee, &colliderInfo);
+							smallCacheObj[smallCacheSize] = collidee;
+							smallCacheVal[smallCacheSize] = objBt;
+							++smallCacheSize;
+						} else {
+							if (!usedHashMap) {
+								blockMap.clear();
+								threadBlockCaches[thread].lastTempNum = -1;
+								threadBlockCaches[thread].lastObj = nullptr;
+								usedHashMap = true;
+							}
+							auto blockMapResult = blockMap.find(collidee);
+							if (blockMapResult == blockMap.end()) {
+								blockMapResult = blockMap.emplace(collidee, ObjectBlockType(collidee, &colliderInfo)).first;
+							}
+							objBt = blockMapResult->second;
+						}
+					}
+
+					lastObj = collidee;
+					lastVal = objBt;
 				}
 
-				ret |= blockMapResult->second;
+				ret |= objBt;
 
-				if ((ret & BLOCK_STRUCTURE) != 0)
+				if ((ret & BLOCK_STRUCTURE) != 0) {
+					anyStructureBlock = true;
 					break;
+				}
 			}
-			results.emplace_back(ret);
+			*outPtr++ = ret;
 		}
 	}
+
+	return anyStructureBlock;
 }
 
 bool CMoveMath::RangeHasExitOnly(int xmin, int xmax, int zmin, int zmax, const ObjectCollisionMapHelper& object) {

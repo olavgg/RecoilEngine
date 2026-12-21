@@ -192,6 +192,21 @@ bool CUnitScript::DoSpin(float& cur, float dest, float& speed, float accel, int 
 	return false;
 }
 
+static void WalkPieceTransformsDFS(LocalModelPiece* lmp, const Transform& pTra)
+{
+	if (lmp->GetDirty()) {
+		lmp->SetDirtyRaw(false);
+		lmp->SetWasUpdatedRaw(true);
+		lmp->UpdatePieceSpaceTransform();
+		lmp->UpdateModelSpaceTransform(pTra);
+	}
+
+	const Transform& modelTra = lmp->GetModelSpaceTransformRaw();
+
+	for (auto* p : lmp->children)
+		WalkPieceTransformsDFS(p, modelTra);
+}
+
 /**
  * @brief The multithreaded first half of the original CUnitScript::Tick function first does the heavy lifting of calculating all
 			  new piece positions according to the animations
@@ -201,22 +216,46 @@ void CUnitScript::TickAllAnims(int deltaTime)
 	ZoneScoped;
 
 	// optimize the memory access patterns of the procedure below
-	std::sort(anims.begin(), anims.end(), [](const auto& lhs, const auto& rhs) {
+	const auto animLess = [](const AnimInfo& lhs, const AnimInfo& rhs) {
 		return std::tie(lhs.piece, lhs.animType, lhs.axis) < std::tie(rhs.piece, rhs.animType, rhs.axis);
-	});
-
-	// tick-functions; these never change address
-	static constexpr std::array<TickAnimFunc, ACount> TICK_ANIM_FUNCS = { &CUnitScript::TickTurnAnim, &CUnitScript::TickSpinAnim, &CUnitScript::TickMoveAnim, &CUnitScript::TickScaleAnim };
+	};
+	const size_t animCount = anims.size();
+	if (animCount > 1) {
+		if (animCount <= 16) {
+			for (size_t i = 1; i < animCount; ++i) {
+				if (animLess(anims[i], anims[i - 1])) {
+					AnimInfo tmp = anims[i];
+					size_t j = i;
+					do {
+						anims[j] = anims[j - 1];
+						--j;
+					} while (j > 0 && animLess(tmp, anims[j - 1]));
+					anims[j] = tmp;
+				}
+			}
+		} else if (!std::is_sorted(anims.begin(), anims.end(), animLess)) {
+			std::sort(anims.begin(), anims.end(), animLess);
+		}
+	}
 
 	const int tickRate = 1000 / deltaTime;
 
 	// clear doneAnims here to preserve them for DumpState
 	doneAnims.clear();
 
+	bool anyDone = false;
 	for (auto& ai : anims) {
 		LocalModelPiece& lmp = *pieces[ai.piece];
-		const auto& currFunc = TICK_ANIM_FUNCS[ai.animType];
-		if ((ai.done |= std::invoke(currFunc, this, tickRate, lmp, ai))) {
+		bool finished = false;
+		switch (ai.animType) {
+			case ATurn:  finished = TickTurnAnim(tickRate, lmp, ai);  break;
+			case ASpin:  finished = TickSpinAnim(tickRate, lmp, ai);  break;
+			case AMove:  finished = TickMoveAnim(tickRate, lmp, ai);  break;
+			case AScale: finished = TickScaleAnim(tickRate, lmp, ai); break;
+			default: break;
+		}
+		if ((ai.done |= finished)) {
+			anyDone = true;
 			if (ai.hasWaiting)
 				doneAnims.emplace_back(ai);
 		}
@@ -225,48 +264,12 @@ void CUnitScript::TickAllAnims(int deltaTime)
 		checksum = spring::LiteHash(ai, checksum);
 	}
 
-	spring::VectorEraseIfAll(anims, [](const auto& ai) { return ai.done; });
-#if 1
-	// BFS pass
-	std::deque<std::pair<LocalModelPiece*, Transform>> q;
-	q.push_front({ rootPiece, Transform{} });
+	if (anyDone)
+		spring::VectorEraseIfAll(anims, [](const auto& ai) { return ai.done; });
 
-	while (!q.empty()) {
-		// copy
-		auto [lmp, pTra] = q.front();
-		q.pop_front();
-
-		if (lmp->GetDirty()) {
-			lmp->SetDirtyRaw(false);
-			lmp->SetWasUpdatedRaw(true);
-			lmp->UpdatePieceSpaceTransform();
-			lmp->UpdateModelSpaceTransform(pTra);
-		}
-
-		const Transform& modelTra = lmp->GetModelSpaceTransformRaw();
-
-		for (auto* child : lmp->children) {
-			q.push_back({ child, modelTra });
-		}
-	}
-#else
-	// DFS pass
-	auto WalkDFS = [](this auto&& self, LocalModelPiece* lmp, const Transform& pTra) -> void {
-		if (lmp->GetDirty()) {
-			lmp->SetDirtyRaw(false);
-			lmp->SetWasUpdatedRaw(true);
-			lmp->UpdatePieceSpaceTransform();
-			lmp->UpdateModelSpaceTransform(pTra);
-		}
-
-		const Transform& modelTra = lmp->GetModelSpaceTransformRaw();
-
-		for (auto* p : lmp->children)
-			self(p, modelTra);
-	};
-
-	WalkDFS(rootPiece, Transform{});
-#endif
+	// Zero-allocation DFS pass: updates every parent transform before its children
+	// (identical result to BFS without per-unit std::deque heap allocations).
+	WalkPieceTransformsDFS(rootPiece, Transform{});
 #ifdef _DEBUG
 	for (auto* p : pieces) {
 		// NOTE: p can actually be nullptr when the cob script mentions pieces that don't exist in the model!
@@ -389,12 +392,17 @@ void CUnitScript::AddAnim(AnimType type, int piece, int axis, float speed, float
 
 	if (type == AMove) {
 		destf = p->original->offset[axis] + dest;
+	} else if (type == ATurn) {
+		// clamp destination (angle) for turn-anims; guard float rounding to TWOPI
+		destf = ClampRad(dest);
+		if unlikely(destf >= math::TWOPI)
+			destf = 0.0f;
 	} else {
-		// clamp destination (angle) for turn-anims
-		destf = mix(dest, ClampRad(dest), type == ATurn);
+		destf = dest;
 	}
 
-	AnimContainerTypeIt animInfoIt;
+	AnimContainerTypeIt animInfoIt = anims.end();
+	AnimContainerTypeIt overrideIt = anims.end();
 	AnimInfo* ai = nullptr;
 	AnimType overrideType = ANone;
 
@@ -403,34 +411,35 @@ void CUnitScript::AddAnim(AnimType type, int piece, int axis, float speed, float
 	// the system should probably be redesigned to only have two types of
 	// anims (turns and moves), with spin as a bool
 	switch (type) {
-		case ATurn: {
-			overrideType = ASpin;
-			animInfoIt = FindAnim(overrideType, piece, axis);
-		} break;
-		case ASpin: {
-			overrideType = ATurn;
-			animInfoIt = FindAnim(overrideType, piece, axis);
-		} break;
-		case AMove: {
-			// ensure we never remove an animation of this type
-			overrideType = AMove;
-			animInfoIt = anims.end();
-		} break;
-		case AScale: {
-			// ensure we never remove an animation of this type
-			overrideType = AScale;
-			animInfoIt = anims.end();
-		} break;
-		default: {
-		} break;
+		case ATurn:  overrideType = ASpin;  break;
+		case ASpin:  overrideType = ATurn;  break;
+		case AMove:  overrideType = AMove;  break;
+		case AScale: overrideType = AScale; break;
+		default: break;
 	}
 	assert(overrideType >= 0);
 
-	if (animInfoIt != anims.end())
-		RemoveAnim(overrideType, animInfoIt);
+	// Single pass to locate both an overridden anim (if any) and an existing anim of the same type.
+	const bool checkOverride = (overrideType != type);
+	for (auto it = anims.begin(), end = anims.end(); it != end; ++it) {
+		if (it->piece != piece || it->axis != axis)
+			continue;
+		if (it->animType == type) {
+			animInfoIt = it;
+			if (!checkOverride || overrideIt != end)
+				break;
+		} else if (checkOverride && it->animType == overrideType) {
+			overrideIt = it;
+			if (animInfoIt != end)
+				break;
+		}
+	}
 
-	// now find an animation of our own type
-	animInfoIt = FindAnim(type, piece, axis);
+	if (overrideIt != anims.end()) {
+		RemoveAnim(overrideType, overrideIt);
+		// RemoveAnim may invalidate animInfoIt (swap-and-pop or AnimFinished callback)
+		animInfoIt = FindAnim(type, piece, axis);
+	}
 
 	if (animInfoIt == anims.end()) {
 		// If we were not animating before, inform the engine of this so it can schedule us
@@ -504,7 +513,7 @@ void CUnitScript::StopSpin(int piece, int axis, float decel)
 void CUnitScript::Turn(int piece, int axis, float speed, float destination)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
-	AddAnim(ATurn, piece, axis, math::fabs(speed), ClampRad(destination), 0);
+	AddAnim(ATurn, piece, axis, math::fabs(speed), destination, 0);
 }
 
 
@@ -603,11 +612,30 @@ bool CUnitScript::EmitSfx(int sfxType, int sfxPiece)
 		ShowUnitScriptError("[US::EmitSFX] invalid script piece index");
 		return false;
 	}
+	if (p->original == nullptr) {
+		ShowUnitScriptError("[US::EmitSFX] invalid model piece index");
+		return false;
+	}
+
+	// Fast early-out when strictly particle-saturated and the effect has no groundflash/default fallback,
+	// avoiding piece transform evaluation, normalization, and ground height queries.
+	if (sfxType < SFX_CEG) {
+		if (projectileHandler.GetParticleSaturation(false) > 1.0f)
+			return false;
+		if (sfxType >= SFX_WAKE && sfxType <= SFX_REVERSE_WAKE_2 && !unit->IsInWater())
+			return false;
+	} else if ((sfxType & SFX_GLOBAL) != 0) {
+		if (projectileHandler.GetParticleSaturation(false) > 1.0f && explGenHandler.CanSkipWhenSaturated(sfxType - SFX_GLOBAL))
+			return true;
+	} else if ((sfxType & SFX_CEG) != 0) {
+		if (projectileHandler.GetParticleSaturation(false) > 1.0f && explGenHandler.CanSkipWhenSaturated(unit->unitDef->GetModelExpGenID(sfxType - SFX_CEG)))
+			return true;
+	}
 
 	float3 relPos = ZeroVector;
 	float3 relDir = UpVector;
 
-	if (!GetEmitDirPos(sfxPiece, relPos, relDir)) {
+	if (!p->GetEmitDirPos(relPos, relDir)) {
 		ShowUnitScriptError("[US::EmitSFX] invalid model piece index");
 		return false;
 	}
@@ -634,24 +662,18 @@ bool CUnitScript::EmitAbsSFX(int sfxType, const float3& absPos, const float3& ab
 	if (sfxType >= SFX_WAKE && sfxType <= SFX_REVERSE_WAKE_2 && !unit->IsInWater())
 		return false;
 
-	float wakeAlphaStart = 0.3f + guRNG.NextFloat() * 0.2f;
-	float wakeAlphaDecay = 0.004f;
-	float wakeFadeupTime = 4.0f;
-
 	const UnitDef* ud = unit->unitDef;
-	const MoveDef* md = unit->moveDef;
-
-	// hovercraft need special care (?)
-	if (md != nullptr && md->speedModClass == MoveDef::Hover) {
-		wakeAlphaStart = 0.15f + guRNG.NextFloat() * 0.2f;
-		wakeAlphaDecay = 0.008f;
-		wakeFadeupTime = 8.0f;
-	}
 
 	switch (sfxType) {
 		// reverse ship wake
 		case SFX_REVERSE_WAKE:
 		case SFX_REVERSE_WAKE_2: {
+			const MoveDef* md = unit->moveDef;
+			const bool isHover = (md != nullptr && md->speedModClass == MoveDef::Hover);
+			const float wakeAlphaStart = (isHover ? 0.15f : 0.3f) + guRNG.NextFloat() * 0.2f;
+			const float wakeAlphaDecay = isHover ? 0.008f : 0.004f;
+			const float wakeFadeupTime = isHover ? 8.0f : 4.0f;
+
 			projMemPool.alloc<CWakeProjectile>(
 				unit,
 				absPos + guRNG.NextVector() * 2.0f,
@@ -665,6 +687,12 @@ bool CUnitScript::EmitAbsSFX(int sfxType, const float3& absPos, const float3& ab
 		// regular ship wake
 		case SFX_WAKE_2:
 		case SFX_WAKE: {
+			const MoveDef* md = unit->moveDef;
+			const bool isHover = (md != nullptr && md->speedModClass == MoveDef::Hover);
+			const float wakeAlphaStart = (isHover ? 0.15f : 0.3f) + guRNG.NextFloat() * 0.2f;
+			const float wakeAlphaDecay = isHover ? 0.008f : 0.004f;
+			const float wakeFadeupTime = isHover ? 8.0f : 4.0f;
+
 			projMemPool.alloc<CWakeProjectile>(
 				unit,
 				absPos + guRNG.NextVector() * 2.0f,

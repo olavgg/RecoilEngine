@@ -37,6 +37,7 @@ class BasicTimer : public spring::noncopyable
 public:
 	//BasicTimer(const spring_time time): nameHash(0), startTime(time) {}
 	BasicTimer(unsigned _nameHash) : nameHash(_nameHash), startTime(spring_gettime()) { }
+	BasicTimer(unsigned _nameHash, bool active) : nameHash(_nameHash), startTime(active ? spring_gettime() : spring_notime) { }
 
 	spring_time GetDuration() const;
 
@@ -59,8 +60,10 @@ public:
 	~ScopedTimer();
 
 private:
+	int* refCountPtr = nullptr;
 	const bool autoShowGraph;
 	const bool specialTimer;
+	const bool active;
 };
 
 
@@ -72,6 +75,7 @@ public:
 
 private:
 	const bool autoShowGraph;
+	const bool active;
 };
 
 
@@ -187,7 +191,8 @@ public:
 	void RefreshProfilesRaw();
 	void CleanupOldThreadProfiles();
 
-	void SetEnabled(bool b) { enabled = b; }
+	void SetEnabled(bool b) { enabled.store(b, std::memory_order_relaxed); }
+	bool IsEnabled() const { return enabled.load(std::memory_order_relaxed); }
 	void PrintProfilingInfo() const;
 
 	void AddTime(

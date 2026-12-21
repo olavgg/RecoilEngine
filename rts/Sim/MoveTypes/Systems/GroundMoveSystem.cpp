@@ -8,10 +8,13 @@
 #include "Sim/Features/Feature.h"
 #include "Sim/Misc/QuadField.h"
 #include "Sim/MoveTypes/Components/MoveTypesComponents.h"
+#include "Sim/Path/IPathManager.h"
 #include "Sim/Units/Unit.h"
 #include "Sim/Units/UnitHandler.h"
+#include "Sim/Units/Scripts/UnitScript.h"
 
 #include "System/EventHandler.h"
+#include "System/Sync/SyncChecker.h"
 #include "System/TimeProfiler.h"
 #include "System/Threading/ThreadPool.h"
 
@@ -30,98 +33,198 @@ void issue_events(F func)
 }
 
 void GroundMoveSystem::Update() {
-    // TODO: GroundMove could become a component (or series of components) and then the extra indirection wouldn't be
-    // needed. Though that will be a bigger change.
+	struct GmtEntry {
+		CUnit* unit;
+		CGroundMoveType* moveType;
+	};
+	static std::vector<GmtEntry> gmtEntries;
+
+	auto refreshEntries = [](auto& view) {
+		const size_t count = view.size();
+		gmtEntries.resize(count);
+		const auto* storage = view.template storage<GroundMoveType>();
+		for (size_t i = 0; i < count; ++i) {
+			const auto entity = (*storage)[i];
+			const auto unitId = view.template get<GroundMoveType>(entity);
+			CUnit* unit = unitHandler.GetUnit(unitId.value);
+			CGroundMoveType* moveType = static_cast<CGroundMoveType*>(unit->moveType);
+			assert(moveType != nullptr);
+			gmtEntries[i] = { unit, moveType };
+		}
+	};
+
+	auto view0 = Sim::registry.view<GroundMoveType>();
+	refreshEntries(view0);
+	const int numThreads = std::max(1, ThreadPool::GetNumThreads());
+	const int adaptChunk = std::clamp(static_cast<int>(gmtEntries.size()) / (numThreads * 4), 16, 128);
+
 	{
 		SCOPED_TIMER("Sim::Unit::MoveType::1::UpdateTraversalPlan");
-        auto view = Sim::registry.view<GroundMoveType>();
-        for_mt(0, view.size(), [&view](const int i){
-            auto entity = (*view.storage<GroundMoveType>())[i];
-            auto unitId = view.get<GroundMoveType>(entity);
-
-            CUnit* unit = unitHandler.GetUnit(unitId.value);
-			CGroundMoveType* moveType = static_cast<CGroundMoveType*>(unit->moveType);
-            assert(moveType != nullptr);
-
-            #ifndef NDEBUG
-			unit->SanityCheck();
-            #endif
-
-			moveType->UpdateTraversalPlan();
-		});
+		const size_t count = gmtEntries.size();
+		for_mt_chunk(0, count, [count](const int i){
+			if (static_cast<size_t>(i + 4) < count) {
+				__builtin_prefetch(gmtEntries[i + 4].moveType, 1, 1);
+				__builtin_prefetch(gmtEntries[i + 4].unit, 0, 1);
+			}
+			const auto& e = gmtEntries[i];
+			#ifndef NDEBUG
+			e.unit->SanityCheck();
+			#endif
+			e.moveType->UpdateTraversalPlan();
+		}, 1, 8);
 	}
 	{
 		SCOPED_TIMER("Sim::Unit::MoveType::2::UpdatePreCollisions");
 
-        // These two sections are ST due to the numerous synced vars being changed.
-        {
-            auto view = Sim::registry.view<ChangeHeadingEvent>();
-            view.each([](ChangeHeadingEvent& event){
-                if (event.changed) {
-                    CUnit* unit = unitHandler.GetUnit(event.unitId);
-                    CGroundMoveType* moveType = static_cast<CGroundMoveType*>(unit->moveType);
-                    moveType->ChangeHeading(event.deltaHeading);
-                    event.changed = false;
-                }
-            });
-        }
-        {
-            auto view = Sim::registry.view<ChangeMainHeadingEvent>();
-            view.each([](ChangeMainHeadingEvent& event){
-                if (event.changed) {
-                    CUnit* unit = unitHandler.GetUnit(event.unitId);
-                    CGroundMoveType* moveType = static_cast<CGroundMoveType*>(unit->moveType);
-                    moveType->SetMainHeading();
-                    event.changed = false;
-                }
-            });
-        }
-    }
+		struct PendingHeading {
+			CUnit* unit;
+			short deltaHeading;
+			short scriptDelta;
+			bool callScript;
+		};
+
+		static std::vector<PendingHeading> pendingHeadings;
+		{
+			pendingHeadings.clear();
+			auto view = Sim::registry.view<ChangeHeadingEvent>();
+			view.each([](ChangeHeadingEvent& event) {
+				if (event.changed) {
+					pendingHeadings.push_back({unitHandler.GetUnit(event.unitId), event.deltaHeading, 0, false});
+					event.changed = false;
+				}
+			});
+
+			const size_t count = pendingHeadings.size();
+			if (count < 32) {
+				for (auto& item : pendingHeadings) {
+					if (item.unit == nullptr || item.unit->UsingScriptMoveType())
+						continue;
+					static_cast<CGroundMoveType*>(item.unit->moveType)->ChangeHeading(item.deltaHeading);
+				}
+			} else {
+				{
+					CSyncChecker::ScopedMtSync syncScope(count);
+					for_mt_chunk(0, count, [](const int i) {
+						CSyncChecker::ScopedMtItem syncItem(i);
+						auto& item = pendingHeadings[i];
+						if (item.unit == nullptr || item.unit->UsingScriptMoveType())
+							return;
+						static_cast<CGroundMoveType*>(item.unit->moveType)->ChangeHeading(item.deltaHeading, &item.scriptDelta, &item.callScript);
+					}, 1, 64);
+				}
+				for (const auto& item : pendingHeadings) {
+					if (item.callScript && item.unit != nullptr && item.unit->script != nullptr)
+						item.unit->script->ChangeHeading(item.scriptDelta);
+				}
+			}
+		}
+		{
+			pendingHeadings.clear();
+			auto view = Sim::registry.view<ChangeMainHeadingEvent>();
+			view.each([](ChangeMainHeadingEvent& event) {
+				if (event.changed) {
+					pendingHeadings.push_back({unitHandler.GetUnit(event.unitId), 0, 0, false});
+					event.changed = false;
+				}
+			});
+
+			const size_t count = pendingHeadings.size();
+			if (count < 32) {
+				for (auto& item : pendingHeadings) {
+					if (item.unit == nullptr || item.unit->UsingScriptMoveType())
+						continue;
+					static_cast<CGroundMoveType*>(item.unit->moveType)->SetMainHeading();
+				}
+			} else {
+				{
+					CSyncChecker::ScopedMtSync syncScope(count);
+					for_mt_chunk(0, count, [](const int i) {
+						CSyncChecker::ScopedMtItem syncItem(i);
+						auto& item = pendingHeadings[i];
+						if (item.unit == nullptr || item.unit->UsingScriptMoveType())
+							return;
+						static_cast<CGroundMoveType*>(item.unit->moveType)->SetMainHeading(&item.scriptDelta, &item.callScript);
+					}, 1, 64);
+				}
+				for (const auto& item : pendingHeadings) {
+					if (item.callScript && item.unit != nullptr && item.unit->script != nullptr)
+						item.unit->script->ChangeHeading(item.scriptDelta);
+				}
+			}
+		}
+	}
 	{
-        auto view = Sim::registry.view<GroundMoveType>();
-        for_mt(0, view.size(), [&view](const int i){
-            auto entity = (*view.storage<GroundMoveType>())[i];
-            auto unitId = view.get<GroundMoveType>(entity);
+		SCOPED_TIMER("Sim::Unit::MoveType::2b::PosAndPreCol");
+		auto view = Sim::registry.view<GroundMoveType>();
+		refreshEntries(view);
+		const size_t count = gmtEntries.size();
 
-            CUnit* unit = unitHandler.GetUnit(unitId.value);
-			CGroundMoveType* moveType = static_cast<CGroundMoveType*>(unit->moveType);
-            assert(moveType != nullptr);
+		for_mt_chunk(0, count, [count](const int i) {
+			if (static_cast<size_t>(i + 4) < count) {
+				__builtin_prefetch(gmtEntries[i + 4].moveType, 1, 1);
+				__builtin_prefetch(gmtEntries[i + 4].unit, 1, 1);
+			}
+			gmtEntries[i].moveType->UpdateUnitPosition();
+		}, 1, adaptChunk);
 
-			moveType->UpdateUnitPosition();
-		});
+		if (count < 32 || pathManager->GetPathFinderType() != QTPFS_TYPE) {
+			for (size_t i = 0; i < count; ++i) {
+				CUnit* unit = gmtEntries[i].unit;
+				CGroundMoveType* moveType = gmtEntries[i].moveType;
+				if (unit->moveType != moveType)
+					continue;
 
-		view.each([](GroundMoveType& unitId){
-			CUnit* unit = unitHandler.GetUnit(unitId.value);
-			CGroundMoveType* moveType = static_cast<CGroundMoveType*>(unit->moveType);
-            assert(moveType != nullptr);
+				moveType->UpdatePreCollisions();
 
-			moveType->UpdatePreCollisions();
+				// this unit is not coming back, kill it now without any death
+				// sequence (s.t. deathScriptFinished becomes true immediately)
+				if (!unit->pos.IsInBounds() && (unit->speed.w > MAX_UNIT_SPEED))
+					unit->ForcedKillUnit(nullptr, false, true, -CSolidObject::DAMAGE_KILLED_OOB);
+			}
+		} else {
+			static std::vector<uint8_t> preColFlags;
+			preColFlags.resize(count);
 
-            // this unit is not coming back, kill it now without any death
-            // sequence (s.t. deathScriptFinished becomes true immediately)
-            if (!unit->pos.IsInBounds() && (unit->speed.w > MAX_UNIT_SPEED))
-                unit->ForcedKillUnit(nullptr, false, true, -CSolidObject::DAMAGE_KILLED_OOB);
-		});
+			{
+				CSyncChecker::ScopedMtSync syncScope(count);
+				for_mt_chunk(0, count, [count](const int i) {
+					if (static_cast<size_t>(i + 4) < count) {
+						__builtin_prefetch(gmtEntries[i + 4].moveType, 1, 1);
+						__builtin_prefetch(gmtEntries[i + 4].unit, 1, 1);
+					}
+					CSyncChecker::ScopedMtItem syncItem(i);
+					preColFlags[i] = gmtEntries[i].moveType->UpdatePreCollisionsMT();
+				}, 1, std::max(64, adaptChunk));
+			}
+
+			for (size_t i = 0; i < count; ++i) {
+				if (preColFlags[i] == CGroundMoveType::PRECOL_NONE)
+					continue;
+				if (gmtEntries[i].unit->moveType != gmtEntries[i].moveType)
+					continue;
+
+				gmtEntries[i].moveType->FinishUpdatePreCollisionsST(preColFlags[i]);
+			}
+		}
 	}
     {
         SCOPED_TIMER("Sim::Unit::MoveType::3::CollisionDetection");
         auto view = Sim::registry.view<GroundMoveType>();
-        //size_t count = view.storage<GroundMoveType>().size();
-        for_mt(0, view.size(), [&view](const int i){
-            auto entity = (*view.storage<GroundMoveType>())[i];
-            assert( Sim::registry.valid(entity) );
-            assert( Sim::registry.all_of<GroundMoveType>(entity) );
-            assert( !Sim::registry.all_of<GeneralMoveType>(entity) );
-
-            auto unitId = view.get<GroundMoveType>(entity);
-
-            CUnit* unit = unitHandler.GetUnit(unitId.value);
-            CGroundMoveType* moveType = static_cast<CGroundMoveType*>(unit->moveType);
-            assert(moveType != nullptr);
-
+        refreshEntries(view);
+        const size_t count = gmtEntries.size();
+        if (count >= 16)
+            CGroundMoveType::BeginCollisionDetectionPass();
+        for_mt_chunk(0, count, [count](const int i){
+            if (static_cast<size_t>(i + 4) < count) {
+                __builtin_prefetch(gmtEntries[i + 4].moveType, 1, 1);
+                __builtin_prefetch(gmtEntries[i + 4].unit, 0, 1);
+            }
+            CGroundMoveType* moveType = gmtEntries[i].moveType;
             moveType->SetMtJobId(i);
             moveType->UpdateCollisionDetections();
-        });
+        }, 1, 16);
+        if (count >= 16)
+            CGroundMoveType::EndCollisionDetectionPass();
     }
 	{
         SCOPED_TIMER("Sim::Unit::MoveType::4::ProcessCollisionEvents");
@@ -139,29 +242,53 @@ void GroundMoveSystem::Update() {
             eventHandler.UnitFeatureCollision(event.collider, event.collidee);
         });
         issue_events<FeatureMoveEvents>([](const FeatureMoveEvent& event) {
-            quadField.RemoveFeature(event.collidee);
+            const float3 oldPos = event.collidee->pos;
             event.collidee->Move(event.moveImpulse, true);
-            quadField.AddFeature(event.collidee);
+            quadField.MovedFeature(event.collidee, oldPos);
         });
 	}
 	{
-        // TODO: the vars are synced and that's what is stopping this being MT'ed.
-        // Need an alternative method to support sync values that doesn't stop MT.
-        // Same for change heading above as well.
-        SCOPED_TIMER("Sim::Unit::MoveType::5::Update");
-        auto view = Sim::registry.view<GroundMoveType>();
-        view.each([&view](GroundMoveType& unitId){
-            CUnit* unit = unitHandler.GetUnit(unitId.value);
-            CGroundMoveType* moveType = static_cast<CGroundMoveType*>(unit->moveType);
-            assert(moveType != nullptr);
-            if (moveType->Update()) 
-                eventHandler.UnitMoved(unit);
+		SCOPED_TIMER("Sim::Unit::MoveType::5::Update");
+		auto view = Sim::registry.view<GroundMoveType>();
+		refreshEntries(view);
+		const size_t count = gmtEntries.size();
 
-            #ifndef NDEBUG
-            unit->SanityCheck();
-            #endif
-        });
-    }
+		if (count < 32) {
+			for (size_t i = 0; i < count; ++i) {
+				if (gmtEntries[i].moveType->Update())
+					eventHandler.UnitMoved(gmtEntries[i].unit);
+
+				#ifndef NDEBUG
+				gmtEntries[i].unit->SanityCheck();
+				#endif
+			}
+		} else {
+			static std::vector<uint8_t> unitMoved;
+			unitMoved.resize(count);
+
+			{
+				CSyncChecker::ScopedMtSync syncScope(count);
+				for_mt_chunk(0, count, [count](const int i) {
+					if (static_cast<size_t>(i + 4) < count) {
+						__builtin_prefetch(gmtEntries[i + 4].moveType, 1, 1);
+						__builtin_prefetch(gmtEntries[i + 4].unit, 1, 1);
+					}
+					CSyncChecker::ScopedMtItem syncItem(i);
+					unitMoved[i] = gmtEntries[i].moveType->Update() ? 1 : 0;
+
+					#ifndef NDEBUG
+					gmtEntries[i].unit->SanityCheck();
+					#endif
+				}, 1, std::max(64, adaptChunk));
+			}
+
+			for (size_t i = 0; i < count; ++i) {
+				if (unitMoved[i]) {
+					eventHandler.UnitMoved(gmtEntries[i].unit);
+				}
+			}
+		}
+	}
 }
 
 void GroundMoveSystem::Shutdown() {}

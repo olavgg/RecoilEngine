@@ -41,6 +41,31 @@ public:
 	bool AreAllFlagsSet(int x, int z, uint8_t flags) const { return (GetMapState(x, z) & flags) == flags; }
 	bool AreAnyFlagsSet(int x, int z, uint8_t flags) const { return (GetMapState(x, z) & flags) != 0; }
 
+	bool HasAnyFlagsInRect(int x1, int z1, int x2, int z2, uint8_t flags) const {
+		const int tx1 = std::clamp(x1, 0, mapDims.mapxm1) / TILE_SIZE;
+		const int tz1 = std::clamp(z1, 0, mapDims.mapym1) / TILE_SIZE;
+		const int tx2 = std::clamp(x2, 0, mapDims.mapxm1) / TILE_SIZE;
+		const int tz2 = std::clamp(z2, 0, mapDims.mapym1) / TILE_SIZE;
+		const uint64_t mask = static_cast<uint64_t>(flags) * 0x0101010101010101ULL;
+
+		for (int tz = tz1; tz <= tz2; ++tz) {
+			const int rowOff = tz * tileStride;
+			for (int tx = tx1; tx <= tx2; ++tx) {
+				const uint8_t* sq = stateMap[rowOff + tx].squares;
+				uint64_t acc = 0;
+				for (int k = 0; k < TILE_AREA; k += 8) {
+					uint64_t word;
+					std::memcpy(&word, sq + k, sizeof(word));
+					acc |= word;
+				}
+				if ((acc & mask) != 0)
+					return true;
+			}
+		}
+
+		return false;
+	}
+
 	void SetFlags  (int x, int z, uint8_t flags) { GetMapState(x, z) |=  flags; }
 	void ClearFlags(int x, int z, uint8_t flags) { GetMapState(x, z) &= ~flags; }
 

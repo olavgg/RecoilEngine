@@ -22,6 +22,7 @@ class CGameHelper;
 
 class CUnit;
 class CWeapon;
+struct WeaponTargetCand;
 class CSolidObject;
 class CFeature;
 class CMobileCAI;
@@ -217,6 +218,7 @@ public:
 	);
 
 	static size_t GenerateWeaponTargets(const CWeapon* weapon, const CUnit* avoidUnit, std::vector<std::pair<float, CUnit*>>& targets);
+	static size_t GenerateWeaponTargetsMT(int threadNum, const CWeapon* weapon, const CUnit* avoidUnit, std::vector<WeaponTargetCand>& targets);
 
 	void Init();
 	void Kill();
@@ -252,12 +254,13 @@ public:
 
 private:
 	struct WaitingDamage {
-		WaitingDamage(const DamageArray& _damage, const float3& _impulse, int _attackerID, int _targetID, int _weaponID, int _projectileID)
+		WaitingDamage(float _baseDamage, int _paralyzeDamageTime, const float3& _impulse, int _attackerID, int _targetID, int _weaponID, int _projectileID)
 		: attackerID(_attackerID)
 		, targetID(_targetID)
 		, weaponID(_weaponID)
 		, projectileID(_projectileID)
-		, damage(_damage)
+		, paralyzeDamageTime(_paralyzeDamageTime)
+		, baseDamage(_baseDamage)
 		, impulse(_impulse)
 		{}
 
@@ -265,8 +268,9 @@ private:
 		int targetID;
 		int weaponID;
 		int projectileID;
+		int paralyzeDamageTime;
 
-		DamageArray damage;
+		float baseDamage;
 		float3 impulse;
 	};
 	

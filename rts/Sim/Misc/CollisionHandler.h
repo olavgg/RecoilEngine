@@ -6,8 +6,10 @@
 #include "System/creg/creg_cond.h"
 #include "System/float3.h"
 #include "System/Matrix44f.h"
+#include "System/Threading/ThreadPool.h"
 
 #include <algorithm>
+#include <array>
 
 class CSolidObject;
 struct LocalModelPiece;
@@ -168,8 +170,11 @@ class CCollisionHandler {
 		static bool IntersectBox(const CollisionVolume* v, const float3& pi0, const float3& pi1, CollisionQuery* cq);
 
 	private:
-		static unsigned int numDiscTests; // number of discrete hit-tests executed
-		static unsigned int numContTests; // number of continuous hit-tests executed (inc. unsynced)
+		struct alignas(64) PaddedCounter {
+			unsigned int value = 0;
+		};
+		static std::array<PaddedCounter, ThreadPool::MAX_THREADS> numDiscTests; // number of discrete hit-tests executed
+		static std::array<PaddedCounter, ThreadPool::MAX_THREADS> numContTests; // number of continuous hit-tests executed (inc. unsynced)
 };
 
 #endif // COLLISION_HANDLER_H

@@ -16,6 +16,12 @@ class CUnit;
 class CWeaponProjectile;
 struct WeaponDef;
 
+struct WeaponTargetCand {
+	float priority;
+	uint32_t orderIdx;
+	CUnit* unit;
+};
+
 struct WeaponVectorsState {
 	float3 relAimFromPos;
 	float3 relWeaponMuzzlePos;
@@ -35,8 +41,51 @@ public:
 
 	void SetWeaponNum(int num) { weaponNum = num; }
 	void DependentDied(CObject* o) override;
+	enum class SlowUpdatePreResult : uint8_t {
+		Done = 0,
+		NeedsMTAutoTarget = 1,
+		NeedsSlavedSync = 2,
+	};
+
 	virtual void SlowUpdate();
+	/// Runs the sequential part of SlowUpdate; returns NeedsMTAutoTarget if FindAutoTargetMT can run in parallel,
+	/// or NeedsSlavedSync if a slaved weapon did not run its own auto-targeting and should copy slavedTo's target.
+	virtual SlowUpdatePreResult SlowUpdatePreAutoTarget();
+	CUnit* FindAutoTargetMT(int threadNum, std::vector<WeaponTargetCand>& targetCands) const;
+	void ApplyAutoTargetResult(CUnit* targetUnit);
 	virtual void Update();
+	virtual bool SupportsMTUpdate() const { return true; }
+
+	struct MTUpdatePrecompute {
+		size_t unitIdx = 0;
+		CWeapon* weapon = nullptr;
+		SWeaponTarget targetSnap;
+		float3 targetPos;
+		float3 wantedDir;
+		float3 targetUnitPos;
+		float3 targetUnitSpeed;
+		float3 ownerPosSnap;
+		float3 aimFromPosSnap;
+		float3 muzzlePosSnap;
+		float3 lastRequestedDirSnap;
+		int reloadStatusSnap = 0;
+		int nextSalvoSnap = 0;
+		int lastAimedFrameSnap = 0;
+		float rangeSnap = 0.0f;
+		bool angleGoodSnap = false;
+		bool targetUnitDeadSnap = false;
+		bool valid = false;
+		bool wantedDirCacheMiss = false;
+		bool newAngleGood = false;
+		bool needAimScript = false;
+		bool canFire = false;
+		bool testedTryTarget = false;
+		bool tryTargetOk = false;
+	};
+
+	bool CanPrecomputeUpdateMT() const;
+	void PrecomputeUpdateMT(MTUpdatePrecompute& out) const;
+	bool TryCommitPrecomputedUpdate(const MTUpdatePrecompute& pre);
 
 public:
 	bool Attack(const SWeaponTarget& newTarget);
@@ -110,6 +159,8 @@ public:
 protected:
 	virtual void FireImpl(const bool scriptCall) {}
 	virtual void UpdateWantedDir();
+	virtual float3 ComputeWantedDirMT(const float3& targetPos, bool& outCacheMiss) const;
+	virtual void CommitWantedDirCache(const float3& targetVec, const float3& launchDir) {}
 	virtual float GetPredictedImpactTime(const float3& p) const; //< how long time we predict it take for a projectile to reach target
 
 	ProjectileParams GetProjectileParams();
@@ -128,6 +179,7 @@ private:
 
 	void UpdateAim();
 	void UpdateFire();
+	void UpdateFireAfterTryTarget();
 	bool UpdateStockpile();
 	void UpdateSalvo();
 
@@ -135,9 +187,14 @@ private:
 	bool AllowWeaponAutoTarget() const;
 	bool CobBlockShot() const;
 	bool CheckAimingAngle() const;
+	bool CheckAimingAngleForPos(const float3& targetPos) const;
 	bool CanCallAimingScript(bool validAngle) const;
+	bool CanCallAimingScriptForDir(const float3& dir, bool validAngle) const;
+	bool CanFireWithState(bool curAngleGood, const float3& curWantedDir, const float3& curLastRequestedDir) const;
 	bool CallAimingScript(bool waitForAim);
 	void HoldIfTargetInvalid();
+	void SlowUpdateCommon();
+	bool AutoTargetAllowed();
 
 	bool TryTarget(const float3& tgtPos, const SWeaponTarget& trg, bool preFire = false) const;
 public:

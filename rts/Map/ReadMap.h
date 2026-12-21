@@ -102,6 +102,7 @@ public:
 	 * such as normals, centerheightmap and slopemap
 	 */
 	void UpdateHeightMapSynced(const SRectangle& hgtMapRect);
+	static uint64_t GetSyncedHeightMapEpoch() { return syncedHeightMapEpoch; }
 	void UpdateLOS(const SRectangle& hgtMapRect);
 	void BecomeSpectator();
 	void UpdateDraw(bool firstCall);
@@ -271,6 +272,7 @@ protected:
 	std::array<float*, numHeightMipMaps> mipPointerHeightMaps;
 
 	static std::vector<float3> faceNormalsSynced;     //< size: 2*mapx      *  mapy     , contains 2 normals per quad -> triangle strip [SYNCED]
+	static uint64_t syncedHeightMapEpoch;             //< monotonically incremented on synced heightmap mutations for cache invalidation
 	static std::vector<float3> faceNormalsUnsynced;   //< size: 2*mapx      *  mapy     , contains 2 normals per quad -> triangle strip [UNSYNCED]
 	static std::vector<float3> centerNormalsSynced;   //< size:   mapx      *  mapy     , contains 1 interpolated normal per quad, same as (facenormal0+facenormal1).Normalize()) [SYNCED]
 	static std::vector<float3> centerNormalsUnsynced;

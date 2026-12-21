@@ -117,7 +117,12 @@ void CBasicMapDamage::Explosion(const float3& pos, float strength, float radius,
 	float2 minMax = { std::numeric_limits<float>::max(), std::numeric_limits<float>::lowest() };
 
 	// figure out how much height to add to each square
+	int lastHx = -1;
+	int lastHz = -1;
+	float cachedAvgInvHardness = 0.0f;
+
 	for (int y = e.y1; y <= e.y2; ++y) {
+		const int hz = y >> 1;
 		for (int x = e.x1; x <= e.x2; ++x) {
 			const CSolidObject* so = groundBlockingObjectMap.GroundBlockedUnsafe(y * mapDims.mapx + x);
 
@@ -132,26 +137,26 @@ void CBasicMapDamage::Explosion(const float3& pos, float strength, float radius,
 			const float relDist = std::min(1.0f, expDist * invRadius);
 
 			const unsigned int tableIdx = relDist * CRATER_TABLE_SIZE;
-			// const unsigned int ttypeIdx = typeMap[(y >> 1) * mapDims.hmapx + (x >> 1)];
+			const int hx = x >> 1;
 
-
-			// prevent formation of spikes from isolated "soft spots"
-			// (one or two random squares with extremely low hardness
-			// surrounded by high-strength terrain)
-			float sumRawHardness = 0.0f;
-			float avgInvHardness = 0.0f;
-
-			for (int j = -1; j <= 1; j++) {
-				for (int i = -1; i <= 1; i++) {
-					const int tmz = std::clamp((y >> 1) + j, 0, mapDims.hmapy - 1);
-					const int tmx = std::clamp((x >> 1) + i, 0, mapDims.hmapx - 1);
-					const int tti = typeMap[tmz * mapDims.hmapx + tmx];
-
-					sumRawHardness += (rawHardness[tti] * weightTable[(j + 1) * 3 + (i + 1)]);
+			// Reuse exact 3x3 smoothed hardness across adjacent squares sharing the same half-res typeMap cell
+			if (hx != lastHx || hz != lastHz) {
+				float sumRawHardness = 0.0f;
+				for (int j = -1; j <= 1; j++) {
+					const int tmz = std::clamp(hz + j, 0, mapDims.hmapy - 1);
+					const int rowBase = tmz * mapDims.hmapx;
+					const int wBase = (j + 1) * 3;
+					for (int i = -1; i <= 1; i++) {
+						const int tmx = std::clamp(hx + i, 0, mapDims.hmapx - 1);
+						const int tti = typeMap[rowBase + tmx];
+						sumRawHardness += (rawHardness[tti] * weightTable[wBase + (i + 1)]);
+					}
 				}
+				cachedAvgInvHardness = 1.0f / sumRawHardness;
+				lastHx = hx;
+				lastHz = hz;
 			}
-
-			avgInvHardness = 1.0f / sumRawHardness;
+			const float avgInvHardness = cachedAvgInvHardness;
 
 
 			// FIXME: compensate for flattened ground under dead buildings
@@ -257,6 +262,12 @@ void CBasicMapDamage::Update()
 {
 	SCOPED_TIMER("Sim::BasicMapDamage");
 
+	// Collect finished crater rectangles and coalesce overlapping/adjacent clusters before calling RecalcArea
+	// so massive chain explosions (nukes / game-over unit self-destructs) don't run 100x redundant map/LOS/QTPFS updates!
+	struct DirtyRect { int x1, x2, y1, y2; };
+	static std::vector<DirtyRect> finishedRects;
+	finishedRects.clear();
+
 	for (unsigned int i = explUpdateQueueIdx, n = explosionUpdateQueue.size(); i < n; i++) {
 		Explo& e = explosionUpdateQueue[i];
 
@@ -265,10 +276,19 @@ void CBasicMapDamage::Update()
 
 
 		unsigned int expSquarePoolIdx = e.idx;
+		const unsigned int poolMask = static_cast<unsigned int>(explosionSquaresPool.size() - 1);
+		const bool isPow2 = ((explosionSquaresPool.size() & poolMask) == 0);
 
 		for (int y = e.y1; y <= e.y2; ++y) {
-			for (int x = e.x1; x <= e.x2; ++x) {
-				readMap->AddHeight(y * mapDims.mapxp1 + x, explosionSquaresPool[ (expSquarePoolIdx++) % explosionSquaresPool.size() ]);
+			const int rowBase = y * mapDims.mapxp1;
+			if (isPow2) {
+				for (int x = e.x1; x <= e.x2; ++x) {
+					readMap->AddHeight(rowBase + x, explosionSquaresPool[(expSquarePoolIdx++) & poolMask]);
+				}
+			} else {
+				for (int x = e.x1; x <= e.x2; ++x) {
+					readMap->AddHeight(rowBase + x, explosionSquaresPool[(expSquarePoolIdx++) % explosionSquaresPool.size()]);
+				}
 			}
 		}
 
@@ -292,7 +312,42 @@ void CBasicMapDamage::Update()
 		if (e.ttl != 0)
 			continue;
 
-		RecalcArea(e.x1 - 1, e.x2 + 1, e.y1 - 1, e.y2 + 1);
+		DirtyRect nr{ e.x1 - 1, e.x2 + 1, e.y1 - 1, e.y2 + 1 };
+		bool merged = false;
+		for (DirtyRect& r : finishedRects) {
+			if (nr.x1 <= r.x2 + 4 && r.x1 <= nr.x2 + 4 && nr.y1 <= r.y2 + 4 && r.y1 <= nr.y2 + 4) {
+				r.x1 = std::min(r.x1, nr.x1);
+				r.x2 = std::max(r.x2, nr.x2);
+				r.y1 = std::min(r.y1, nr.y1);
+				r.y2 = std::max(r.y2, nr.y2);
+				merged = true;
+				break;
+			}
+		}
+		if (!merged)
+			finishedRects.push_back(nr);
+	}
+
+	// Second pass merges any newly connected clusters transitively
+	for (size_t i = 0; i < finishedRects.size(); ++i) {
+		for (size_t j = i + 1; j < finishedRects.size(); ) {
+			DirtyRect& a = finishedRects[i];
+			const DirtyRect& b = finishedRects[j];
+			if (b.x1 <= a.x2 + 4 && a.x1 <= b.x2 + 4 && b.y1 <= a.y2 + 4 && a.y1 <= b.y2 + 4) {
+				a.x1 = std::min(a.x1, b.x1);
+				a.x2 = std::max(a.x2, b.x2);
+				a.y1 = std::min(a.y1, b.y1);
+				a.y2 = std::max(a.y2, b.y2);
+				finishedRects[j] = finishedRects.back();
+				finishedRects.pop_back();
+			} else {
+				++j;
+			}
+		}
+	}
+
+	for (const DirtyRect& r : finishedRects) {
+		RecalcArea(r.x1, r.x2, r.y1, r.y2);
 	}
 
 

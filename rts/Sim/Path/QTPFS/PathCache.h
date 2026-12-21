@@ -31,11 +31,23 @@ namespace QTPFS {
 			bool clearPath;
 		};
 
+		struct LayerPathEntry {
+			QTPFS::entity entity;
+			IPath* path;
+			float minX;
+			float minZ;
+			float maxX;
+			float maxZ;
+		};
+
+		void BuildLayerPathIndex(size_t numLayers);
 		bool MarkDeadPaths(const SRectangle& r, const NodeLayer& nodeLayer);
 
 		void Init(int pathTypes) {
 			dirtyPaths.clear();
 			dirtyPaths.resize(pathTypes);
+			layerPaths.clear();
+			layerPaths.resize(pathTypes);
 		}
 
 		void SetLayerPathCount(int pathType, int paths) {
@@ -43,6 +55,7 @@ namespace QTPFS {
 		}
 
 		std::vector< std::vector<DirtyPathDetail> > dirtyPaths;
+		std::vector< std::vector<LayerPathEntry> > layerPaths;
 	};
 }
 

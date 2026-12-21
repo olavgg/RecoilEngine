@@ -30,6 +30,7 @@ namespace QTPFS {
 
 	struct INode {
 			friend SearchNode;
+			friend struct NodeLayer;
 	public:
 		struct NeighbourPoints {
 			int nodeId;
@@ -41,7 +42,16 @@ namespace QTPFS {
 		void SetNodeNumber(unsigned int n) { nodeNumber = n; }
 		unsigned int GetNodeNumber() const { return nodeNumber; }
 
-		unsigned int GetNeighborRelation(const INode* ngb) const;
+		unsigned int GetNeighborRelation(const INode* ngb) const {
+			unsigned int rel = 0;
+
+			rel |= ((_xmin == ngb->_xmax) * REL_NGB_EDGE_L);
+			rel |= ((_xmax == ngb->_xmin) * REL_NGB_EDGE_R);
+			rel |= ((_zmin == ngb->_zmax) * REL_NGB_EDGE_T);
+			rel |= ((_zmax == ngb->_zmin) * REL_NGB_EDGE_B);
+
+			return rel;
+		}
 		unsigned int GetRectangleRelation(const SRectangle& r) const;
 		float GetDistance(const INode* n, unsigned int type) const;
 		float2 GetNeighborEdgeTransitionPoint(const INode* ngb, const float3& pos, float alpha) const;
@@ -216,6 +226,15 @@ namespace QTPFS {
 			: index(nodeId)
 			{}
 
+		SearchNode(int nodeId, SearchNode* prev, float g, float h, const float2& netPoint)
+			: index(nodeId)
+			, fCost(g + h)
+			, gCost(g)
+			, hCost(h)
+			, prevNode(prev)
+			, selectedNetpoint(netPoint)
+			{}
+
 		SearchNode(const SearchNode& other) { operator=(other); }
 
 		SearchNode& operator=(const SearchNode& other) {
@@ -243,7 +262,7 @@ namespace QTPFS {
 			nodeNumber = other.nodeNumber;
 		}
 
-		float GetHeapPriority() const { return GetPathCost(NODE_PATH_COST_F); }
+		float GetHeapPriority() const { return fCost; }
 		// unsigned int GetSearchState() const { return searchState; }
 
 		bool operator <  (const SearchNode* n) const { return (fCost <  n->fCost); }
@@ -254,7 +273,12 @@ namespace QTPFS {
 
 		void SetPathCosts(float g, float h) { fCost = g + h; gCost = g; hCost = h; }
 		const float* GetPathCosts() const { return &fCost; }
-		float GetPathCost(unsigned int type) const;
+		float GetPathCost(unsigned int type) const {
+			assert(&gCost == &fCost + 1);
+			assert(&hCost == &gCost + 1);
+			assert(type <= NODE_PATH_COST_H);
+			return *(&fCost + type);
+		}
 
 		void SetPrevNode(SearchNode* n) { prevNode = n; }
 		SearchNode* GetPrevNode() const { return prevNode; }

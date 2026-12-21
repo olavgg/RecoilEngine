@@ -21,7 +21,9 @@ public:
 	bool HaveFreeLineOfFire(const float3& srcPos, const float3& tgtPos, const SWeaponTarget& trg) const override final { return true; }
 
 	void Update() override final;
+	bool SupportsMTUpdate() const override final { return false; }
 	void SlowUpdate() override final;
+	SlowUpdatePreResult SlowUpdatePreAutoTarget() override final { SlowUpdate(); return SlowUpdatePreResult::Done; }
 
 
 	void SetEnabled(bool b) { isEnabled = b; }

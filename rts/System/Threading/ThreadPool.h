@@ -118,10 +118,13 @@ namespace ThreadPool {
 
 	void PushTaskGroup(ITaskGroup* taskGroup);
 	void PushTaskGroup(std::shared_ptr<ITaskGroup>&& taskGroup);
+	void PushTaskGroupToAllWorkers(ITaskGroup* taskGroup);
 	void WaitForFinished(std::shared_ptr<ITaskGroup>&& taskGroup);
 
 	template<typename T>
 	inline void PushTaskGroup(std::shared_ptr<T>& taskGroup) { PushTaskGroup(std::move(std::static_pointer_cast<ITaskGroup>(taskGroup))); } //FIXME std::move? doesn't it delete the original arg?
+	template<typename T>
+	inline void PushTaskGroupToAllWorkers(std::shared_ptr<T>& taskGroup) { PushTaskGroupToAllWorkers(static_cast<ITaskGroup*>(taskGroup.get())); }
 	template<typename T>
 	inline void WaitForFinished(std::shared_ptr<T>& taskGroup) { WaitForFinished(std::move(std::static_pointer_cast<ITaskGroup>(taskGroup))); }
 
@@ -169,40 +172,39 @@ public:
 	virtual bool IsHighPriority() const { return true; }
 	virtual bool ShouldReschedule() const { return false; }
 
-	uint64_t ExecuteLoop(int tid, bool wffCall) {
-		const spring_time t0 = spring_now();
+	uint64_t ExecuteLoop(int tid, bool wffCall, bool measureTime = false) {
+		const spring_time t0 = measureTime ? spring_now() : spring_notime;
 
 		while (ExecuteStep(tid));
 
-		const spring_time t1 = spring_now();
-		const spring_time dt = t1 - t0;
+		const uint64_t dtNs = measureTime ? static_cast<uint64_t>((spring_now() - t0).toNanoSecsi()) : 0u;
 
 		if (IsSliceTask()) {
 			// inTaskQueue would be set to false prematurely by the
 			// first slice to finish, let it be handled by WFF which
 			// blocks until all threads are
 			if (!wffCall)
-				return (dt.toNanoSecsi());
+				return dtNs;
 
-			inTaskQueue.store(false);
+			inTaskQueue.store(false, std::memory_order_release);
 		} else {
 			// do not set this to false from WFF, defeats the purpose
 			if (!wffCall) {
 				assert(inTaskQueue.load());
-				inTaskQueue.store(wffCall);
+				inTaskQueue.store(wffCall, std::memory_order_release);
 			}
 		}
 
 		if (SelfDelete()) {
 			// store *after* the check in both branches, avoids UAF
 			// async-tasks can never have a parent waiting for them
-			execLoopDone.store(true);
+			execLoopDone.store(true, std::memory_order_release);
 			delete this;
 		} else {
-			execLoopDone.store(ExecLoopDone() || !wffCall);
+			execLoopDone.store(ExecLoopDone() || !wffCall, std::memory_order_release);
 		}
 
-		return (dt.toNanoSecsi());
+		return dtNs;
 	}
 
 	bool IsFinished() const { assert(remainingTasks.load() >= 0); return (remainingTasks.load(std::memory_order_relaxed) == 0); }
@@ -224,6 +226,7 @@ public:
 	}
 
 	uint32_t GetId() const { return id; }
+	bool HasTimeStamp() const { return (ts.load(std::memory_order_relaxed) != 0); }
 	uint64_t GetDeltaTime(const spring_time t0) const {
 		const uint64_t t1 = ts.load();
 		return (std::max(t1, uint64_t(t0.toNanoSecsi())) - t1);
@@ -242,8 +245,8 @@ public:
 	}
 
 public:
-	std::atomic_int remainingTasks;
-	std::atomic_int wantedThread; // if 0 (default), task will be executed by an arbitrary thread
+	alignas(64) std::atomic_int remainingTasks;
+	alignas(64) std::atomic_int wantedThread; // if 0 (default), task will be executed by an arbitrary thread
 	std::atomic_int taskPoolMask; // whether this task is managed (owned) and in use by a TaskPool
 
 	std::atomic_bool inTaskQueue; // whether this task is still in a thread's queue
@@ -715,7 +718,9 @@ class ForBackgroundTaskGroup : public ForTaskGroup<F>
 public:
 	ForBackgroundTaskGroup(bool pooled) : ForTaskGroup<F>(pooled) {}
 	bool IsHighPriority() const override { return false; }
-	bool ShouldReschedule() const override { return !this->IsFinished(); }
+	bool ShouldReschedule() const override {
+		return (static_cast<int64_t>(this->from) + static_cast<int64_t>(this->step) * this->ctr.load(std::memory_order_relaxed)) < this->to;
+	}
 
 	bool ExecuteStep(int tid) override
 	{
@@ -788,15 +793,8 @@ static inline void for_mt(int start, int end, int step, F&& f)
 
 		assert(taskGroup->IsInJobQueue());
 
-		#if 0
-		ThreadPool::PushTaskGroup(taskGroup);
-		#else
-		// store the group in all worker queues s.t. each executes a slice
-		for (size_t i = 1; i < ThreadPool::GetNumThreads(); ++i) {
-			taskGroup->wantedThread.store(i);
-			ThreadPool::PushTaskGroup(taskGroup);
-		}
-		#endif
+		// store the group in all worker queues s.t. each executes a slice, waking sleeping workers once
+		ThreadPool::PushTaskGroupToAllWorkers(taskGroup);
 
 		// make calling thread also run ExecuteLoop
 		ThreadPool::WaitForFinished(taskGroup);
@@ -834,11 +832,8 @@ static inline auto for_mt_background(int start, int end, int step, F&& f)
 
 		assert(taskGroup->IsInJobQueue());
 
-		// store the group in all worker queues s.t. each executes a slice
-		for (size_t i = 1; i < ThreadPool::GetNumThreads(); ++i) {
-			taskGroup->wantedThread.store(i);
-			ThreadPool::PushTaskGroup(taskGroup);
-		}
+		// store the group in all worker queues s.t. each executes a slice, waking sleeping workers once
+		ThreadPool::PushTaskGroupToAllWorkers(taskGroup);
 
 		// This will not wait for the task group to finish.
 		return taskGroup;

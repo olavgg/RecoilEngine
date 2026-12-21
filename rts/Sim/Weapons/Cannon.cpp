@@ -152,6 +152,15 @@ void CCannon::SlowUpdate()
 	CWeapon::SlowUpdate();
 }
 
+CWeapon::SlowUpdatePreResult CCannon::SlowUpdatePreAutoTarget()
+{
+	RECOIL_DETAILED_TRACY_ZONE;
+	if (weaponDef->highTrajectory == 2 && owner->useHighTrajectory != highTrajectory)
+		highTrajectory = owner->useHighTrajectory;
+
+	return CWeapon::SlowUpdatePreAutoTarget();
+}
+
 
 float3 CCannon::GetWantedDir(const float3& targetVec)
 {
@@ -172,6 +181,22 @@ float3 CCannon::GetWantedDir(const float3& targetVec)
 	lastTargetVec = targetVec;
 	lastLaunchDir = launchDir;
 	return launchDir;
+}
+
+float3 CCannon::ComputeWantedDirMT(const float3& targetPos, bool& outCacheMiss) const
+{
+	const float3 targetVec = targetPos - aimFromPos;
+	const float3 tgtDif = targetVec - lastTargetVec;
+
+	if (math::fabs(tgtDif.x) < (SQUARE_SIZE / 4.0f) &&
+		math::fabs(tgtDif.y) < (SQUARE_SIZE / 4.0f) &&
+		math::fabs(tgtDif.z) < (SQUARE_SIZE / 4.0f)) {
+		outCacheMiss = false;
+		return lastLaunchDir;
+	}
+
+	outCacheMiss = true;
+	return CalcWantedDir(targetVec);
 }
 
 float3 CCannon::CalcWantedDir(const float3& targetVec) const

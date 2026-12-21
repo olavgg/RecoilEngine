@@ -66,9 +66,13 @@ public:
 	 */
 	void Start(int functionId, int sigMask, const std::array<int, 1 + MAX_COB_ARGS>& args, bool schedule);
 	void Stop();
+	void ResetForReuse();
+	void ReinitInPlace(CCobInstance* _cobInst, int threadID);
 
 	void SetID(int threadID) { id = threadID; }
+	void SetPoolSlot(uint32_t slot) { poolSlot = slot; }
 	void SetState(State s) { state = s; }
+	void SetRegisteredInOwner(bool v) { registeredInOwner = v; }
 
 	/**
 	 * Sets a callback that will be called when the thread dies.
@@ -101,6 +105,7 @@ public:
 	const std::string& GetName();
 
 	int GetID() const { return id; }
+	uint32_t GetPoolSlot() const { return poolSlot; }
 	int GetStackVal(int pos) const { return dataStack[pos]; }
 	int GetWakeTime() const { return wakeTime; }
 	int GetRetCode() const { return retCode; }
@@ -172,6 +177,8 @@ protected:
 	State state = Init;
 
 	CCobInstance::ThreadCallbackType cbType = CCobInstance::CBNone;
+	bool registeredInOwner = false;
+	uint32_t poolSlot = UINT32_MAX;
 
 	// Hold references to the stacks from destructed threads working as a
 	// memory pool to speed up thread creation.

@@ -10,6 +10,7 @@
 #include "Sim/Units/Unit.h"
 #include "Sim/Units/UnitDef.h"
 #include "System/SpringMath.h"
+#include "System/Threading/ThreadPool.h"
 
 #include "Rendering/GlobalRendering.h"
 #include "Sim/Misc/GeometricObjects.h"
@@ -33,6 +34,16 @@ void CMissileLauncher::UpdateWantedDir()
 		wantedDir.y += weaponDef->trajectoryHeight;
 		wantedDir.Normalize();
 	}
+}
+
+float3 CMissileLauncher::ComputeWantedDirMT(const float3& targetPos, bool& outCacheMiss) const
+{
+	float3 dir = CWeapon::ComputeWantedDirMT(targetPos, outCacheMiss);
+	if (weaponDef->trajectoryHeight > 0.0f) {
+		dir.y += weaponDef->trajectoryHeight;
+		dir.Normalize();
+	}
+	return dir;
 }
 
 void CMissileLauncher::FireImpl(const bool scriptCall)
@@ -161,8 +172,8 @@ bool CMissileLauncher::HaveFreeLineOfFire(const float3& srcPos, const float3& tg
 		mheight[i] = mheight[i-1] + (hstep * 0.5f) * (dydt + dydt_est);
 	}
 
-	// debug draw
-	if (globalRendering->drawDebugTraceRay) {
+	// debug draw (skip inside multithreaded weapon precompute; geometricObjects is not thread-safe)
+	if (globalRendering->drawDebugTraceRay && !ThreadPool::IsInMultiThreadedSection()) {
 		for (uint32_t i = 1; i < 9; i++) {
 			geometricObjects->SetColor(geometricObjects->AddLine(srcPos + targetVec * mdist[i - 1] + UpVector * mheight[i - 1], srcPos + targetVec * mdist[i] + UpVector * mheight[i], 3, 0, GAME_SPEED), 1.0f, 0.0f, 0.0f, 1.0f);
 		}

@@ -5095,6 +5095,7 @@ int LuaSyncedCtrl::SetFeatureMoveCtrl(lua_State* L)
 	if (feature == nullptr)
 		return 0;
 
+	feature->isSettled = false;
 	CFeature::MoveCtrl& moveCtrl = feature->moveCtrl;
 
 	if ((moveCtrl.enabled = luaL_optboolean(L, 2, moveCtrl.enabled))) {
@@ -5137,7 +5138,12 @@ int LuaSyncedCtrl::SetFeatureMoveCtrl(lua_State* L)
  */
 int LuaSyncedCtrl::SetFeaturePhysics(lua_State* L)
 {
-	return (SetSolidObjectPhysicalState(L, ParseFeature(L, __func__, 1)));
+	CFeature* feature = ParseFeature(L, __func__, 1);
+	if (feature != nullptr) {
+		feature->isSettled = false;
+		featureHandler.MarkPrevTransformDirty(feature);
+	}
+	return (SetSolidObjectPhysicalState(L, feature));
 }
 
 
@@ -5175,6 +5181,7 @@ int LuaSyncedCtrl::SetFeaturePosition(lua_State* L)
 	pos.z = luaL_checkfloat(L, 4);
 
 	feature->ForcedMove(pos);
+	featureHandler.MarkPrevTransformDirty(feature);
 	return 0;
 }
 
@@ -5190,7 +5197,12 @@ int LuaSyncedCtrl::SetFeaturePosition(lua_State* L)
  */
 int LuaSyncedCtrl::SetFeatureRotation(lua_State* L)
 {
-	return (SetSolidObjectRotation(L, ParseFeature(L, __func__, 1)));
+	CFeature* feature = ParseFeature(L, __func__, 1);
+	if (feature != nullptr) {
+		feature->isSettled = false;
+		featureHandler.MarkPrevTransformDirty(feature);
+	}
+	return (SetSolidObjectRotation(L, feature));
 }
 
 
@@ -5226,7 +5238,10 @@ int LuaSyncedCtrl::SetFeatureRotation(lua_State* L)
   */
 int LuaSyncedCtrl::SetFeatureDirection(lua_State* L)
 {
-	return SetSolidObjectDirection(L, ParseFeature(L, __func__, 1), __func__);
+	CFeature* feature = ParseFeature(L, __func__, 1);
+	if (feature != nullptr)
+		featureHandler.MarkPrevTransformDirty(feature);
+	return SetSolidObjectDirection(L, feature, __func__);
 }
 
 /***
@@ -5244,7 +5259,12 @@ int LuaSyncedCtrl::SetFeatureDirection(lua_State* L)
  */
 int LuaSyncedCtrl::SetFeatureHeadingAndUpDir(lua_State* L)
 {
-	return SetSolidObjectHeadingAndUpDir(L, ParseFeature(L, __func__, 1));
+	CFeature* feature = ParseFeature(L, __func__, 1);
+	if (feature != nullptr) {
+		feature->isSettled = false;
+		featureHandler.MarkPrevTransformDirty(feature);
+	}
+	return SetSolidObjectHeadingAndUpDir(L, feature);
 }
 
 /*** Set the velocity of a Feature
@@ -5276,7 +5296,10 @@ int LuaSyncedCtrl::SetFeatureVelocity(lua_State* L)
  */
 int LuaSyncedCtrl::SetFeatureBlocking(lua_State* L)
 {
-	return (SetSolidObjectBlocking(L, ParseFeature(L, __func__, 1)));
+	CFeature* feature = ParseFeature(L, __func__, 1);
+	if (feature != nullptr)
+		feature->isSettled = false;
+	return (SetSolidObjectBlocking(L, feature));
 }
 
 

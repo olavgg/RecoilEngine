@@ -437,6 +437,13 @@ public:
 
 	bool isReclaimable = false;
 
+	// Runtime cache to skip redundant GetTransformMatrix + CQuaternion::MakeFrom on static objects
+	float3 cachedPrevTraPos;
+	float3 cachedPrevTraRight;
+	float3 cachedPrevTraUp;
+	float3 cachedPrevTraFront;
+	bool cachedPrevTraValid = false;
+
 	/**
 	 * @brief mod controlled parameters
 	 * This is a set of parameters that is initialized

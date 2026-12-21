@@ -414,6 +414,16 @@ int CEventHandler::AllowWeaponTargetCheck(unsigned int attackerID, unsigned int 
 }
 
 
+bool CEventHandler::HasAllowWeaponTargetWatcher(unsigned int attackerWeaponDefID) const
+{
+	for (const CEventClient* ec : listAllowWeaponTarget) {
+		if (ec->HasAllowWeaponTargetWatcher(attackerWeaponDefID))
+			return true;
+	}
+	return false;
+}
+
+
 bool CEventHandler::AllowWeaponTarget(
 	unsigned int attackerID,
 	unsigned int targetID,

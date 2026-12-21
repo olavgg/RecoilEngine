@@ -575,13 +575,21 @@ void ILosType::Update()
 	}
 
 	// raycast terrain
-	if (algoType == LOS_ALGO_RAYCAST)  {
-		for_mt(0, losRecalc.size(), [&](const int idx) {
-			auto li = losRecalc[idx];
-			assert(li->refCount > 0);
-			li->squares.clear();
-			losMaps[li->allyteam].PrepareRaycast(li);
-		});
+	if (algoType == LOS_ALGO_RAYCAST && !losRecalc.empty())  {
+		if (losRecalc.size() < 4u) {
+			for (SLosInstance* li : losRecalc) {
+				assert(li->refCount > 0);
+				li->squares.clear();
+				losMaps[li->allyteam].PrepareRaycast(li);
+			}
+		} else {
+			for_mt_chunk(0, losRecalc.size(), [&](const int idx) {
+				auto li = losRecalc[idx];
+				assert(li->refCount > 0);
+				li->squares.clear();
+				losMaps[li->allyteam].PrepareRaycast(li);
+			}, 1, 8);
+		}
 	}
 
 	// add sight

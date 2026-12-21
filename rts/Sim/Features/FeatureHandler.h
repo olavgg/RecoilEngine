@@ -48,6 +48,7 @@ public:
 
 	void Init();
 	void Kill();
+	void PostLoad();
 
 	CFeature* LoadFeature(const FeatureLoadParams& params);
 	CFeature* CreateWreckage(const FeatureLoadParams& params);
@@ -56,7 +57,7 @@ public:
 	void UpdatePreFrame();
 	void Update();
 
-	bool UpdateFeature(CFeature* feature);
+	bool UpdateFeature(CFeature* feature, bool canEmitSmoke = true);
 	bool TryFreeFeatureID(int id);
 	bool AddFeature(CFeature* feature);
 	void DeleteFeature(CFeature* feature);
@@ -64,9 +65,11 @@ public:
 	void LoadFeaturesFromMap();
 
 	void SetFeatureUpdateable(CFeature* feature);
+	void MarkPrevTransformDirty(const CFeature* feature);
 	void TerrainChanged(int x1, int y1, int x2, int y2);
 
 	const spring::unordered_set<int>& GetActiveFeatureIDs() const { return activeFeatureIDs; }
+	void FlushPieceTreeTransforms() const;
 
 private:
 	bool CanAddFeature(int id) const {

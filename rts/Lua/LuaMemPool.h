@@ -24,7 +24,8 @@ public:
 		if (!LuaMemPool::enabled)
 			return;
 
-		luaMemPoolImpl = nullptr;
+		sharedMemPoolImpl = nullptr;
+		localMemPoolImpl = nullptr;
 	}
 
 	LuaMemPool(const LuaMemPool& p) = delete;
@@ -59,10 +60,14 @@ public:
 public:
 	static bool enabled;
 private:
-	static constexpr uint32_t NUM_BUCKETS = 32;
+	static constexpr uint32_t NUM_BUCKETS_SHARED = 64;
+	static constexpr uint32_t NUM_BUCKETS_LOCAL  = 32;
 	static constexpr uint32_t BUCKET_STEP = 16;
-	using LuaMemPoolImpl = PassThroughPool<NUM_BUCKETS, 4 * (1024 * 1024)>;
-	std::unique_ptr<LuaMemPoolImpl> luaMemPoolImpl;
+	using SharedLuaMemPoolImpl = PassThroughPool<NUM_BUCKETS_SHARED, 8 * (1024 * 1024)>;
+	using LocalLuaMemPoolImpl  = PassThroughPool<NUM_BUCKETS_LOCAL,  2 * (1024 * 1024)>;
+	std::unique_ptr<SharedLuaMemPoolImpl> sharedMemPoolImpl;
+	std::unique_ptr<LocalLuaMemPoolImpl>  localMemPoolImpl;
+	bool isSharedPool = false;
 
 	enum {
 		STAT_NAI = 0, // number of internal allocs

@@ -62,6 +62,7 @@ public:
 
 	IExplosionGenerator* LoadGenerator(const char* tag, const char* pre = "");
 	IExplosionGenerator* GetGenerator(unsigned int expGenID);
+	bool CanSkipWhenSaturated(unsigned int expGenID) const;
 
 	bool PredictExplosionVisible(const WeaponDef* weaponDef, const CExplosionParams& params, int allyTeamID);
 
@@ -118,9 +119,11 @@ public:
 
 	unsigned int GetGeneratorID() const { return generatorID; }
 	void SetGeneratorID(unsigned int id) { generatorID = id; }
+	bool CanSkipWhenSaturated() const { return skipWhenSaturated; }
 
 protected:
 	unsigned int generatorID;
+	bool skipWhenSaturated = false;
 };
 
 
@@ -156,6 +159,7 @@ protected:
 		/// number of projectiles spawned of this type
 		unsigned int count = 0;
 		unsigned int flags = 0;
+		bool usesBuffer = false;
 
 		/// parsed explosion script code
 		std::vector<char> code;
@@ -230,7 +234,7 @@ public:
 
 private:
 	void ParseExplosionCode(ProjectileSpawnInfo* psi, const std::string& script, SExpGenSpawnableMemberInfo& memberInfo, std::string& code);
-	void ExecuteExplosionCode(const char* code, float damage, char* instance, int spawnIndex, const float3& dir);
+	void ExecuteExplosionCode(const char* code, float damage, char* instance, int spawnIndex, const float3& dir, bool usesBuffer);
 
 protected:
 	ExpGenParams expGenParams;

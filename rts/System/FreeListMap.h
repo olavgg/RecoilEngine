@@ -142,8 +142,12 @@ namespace spring {
 		template<typename ShuffleFunc>
 		TKey Add(const TVal& val, ShuffleFunc&& shuffleFunc) {
 			TKey key = GetKey(shuffleFunc);
+			const size_t kIdx = static_cast<size_t>(key);
 
-			kpMap[key] = vault.size();
+			if unlikely(kIdx >= kpVec.size())
+				kpVec.resize(kIdx + 1, INVALID_POS);
+
+			kpVec[kIdx] = vault.size();
 			pkVec.emplace_back(key);
 			vault.emplace_back(val);
 
@@ -152,8 +156,12 @@ namespace spring {
 
 		TKey Add(const TVal& val) {
 			TKey key = GetKey();
+			const size_t kIdx = static_cast<size_t>(key);
 
-			kpMap[key] = vault.size();
+			if unlikely(kIdx >= kpVec.size())
+				kpVec.resize(kIdx + 1, INVALID_POS);
+
+			kpVec[kIdx] = vault.size();
 			pkVec.emplace_back(key);
 			vault.emplace_back(val);
 
@@ -161,19 +169,19 @@ namespace spring {
 		}
 
 		void Del(const TKey& key) {
-			const auto kpIt = kpMap.find(key);
-			assert(kpIt != kpMap.end());
+			const size_t kIdx = static_cast<size_t>(key);
+			assert(kIdx < kpVec.size() && kpVec[kIdx] != INVALID_POS);
 
-			const size_t posToDel = kpIt->second;
+			const size_t posToDel = kpVec[kIdx];
 			const size_t lastPos  = vault.size() - 1;
 
-			kpMap.erase(kpIt);
+			kpVec[kIdx] = INVALID_POS;
 
 			if (posToDel != lastPos) {
 				const TKey& lastKey = pkVec.back();
 				vault[posToDel] = std::move(vault.back());
 				pkVec[posToDel] = lastKey;
-				kpMap[lastKey] = posToDel;
+				kpVec[static_cast<size_t>(lastKey)] = posToDel;
 			}
 
 			vault.pop_back();
@@ -183,21 +191,25 @@ namespace spring {
 		}
 
 		size_t Find(const TKey& key) const {
-			const auto it = kpMap.find(key);
-			if (it == kpMap.cend())
-				return size_t(-1);
+			if unlikely(key < 0)
+				return INVALID_POS;
 
-			return it->second;
+			const size_t kIdx = static_cast<size_t>(key);
+			if unlikely(kIdx >= kpVec.size())
+				return INVALID_POS;
+
+			return kpVec[kIdx];
 		}
 
 		bool empty() const { return vault.empty(); }
 		void reserve(std::size_t sz) {
-			vault.reserve(sz); 
+			vault.reserve(sz);
 			pkVec.reserve(sz);
+			kpVec.reserve(sz);
 		}
 		void clear() {
 			vault.clear();
-			kpMap.clear();
+			kpVec.clear();
 			pkVec.clear();
 			freeKeys.clear();
 		}
@@ -205,6 +217,7 @@ namespace spring {
 		void shrink_to_fit() {
 			vault.shrink_to_fit();
 			pkVec.shrink_to_fit();
+			kpVec.shrink_to_fit();
 			freeKeys.shrink_to_fit();
 		}
 
@@ -224,10 +237,12 @@ namespace spring {
 		const std::vector<TVal>& GetData() const { return vault; }
 		      std::vector<TVal>& GetData()       { return vault; }
 	private:
+		static constexpr size_t INVALID_POS = size_t(-1);
+
 		template<typename ShuffleFunc>
 		TKey GetKey(ShuffleFunc&& shuffleFunc) {
 			if (freeKeys.empty())
-				return kpMap.size();
+				return static_cast<TKey>(vault.size());
 
 			size_t idx = shuffleFunc(freeKeys.size());
 			const TKey key = freeKeys[idx];
@@ -240,7 +255,7 @@ namespace spring {
 
 		TKey GetKey() {
 			if (freeKeys.empty())
-				return kpMap.size() + freeKeys.size();
+				return static_cast<TKey>(vault.size());
 
 			const TKey key = freeKeys.back();
 			freeKeys.pop_back();
@@ -251,7 +266,7 @@ namespace spring {
 		std::vector<TVal> vault;
 		std::vector<TKey> freeKeys;
 		std::vector<TKey> pkVec; // pos --> key
-		spring::unordered_map<TKey, size_t> kpMap; // key --> pos
+		std::vector<size_t> kpVec; // key --> pos
 	};
 }
 
@@ -267,6 +282,6 @@ CR_BIND_TEMPLATE_2TYPED(spring::FreeListMapCompact, TVal, Tkey, )
 CR_REG_METADATA_TEMPLATE_2TYPED(spring::FreeListMapCompact, TVal, TKey, (
 	CR_MEMBER(vault),
 	CR_MEMBER(freeKeys),
-	CR_MEMBER(kpMap),
+	CR_MEMBER(kpVec),
 	CR_MEMBER(pkVec)
 ))

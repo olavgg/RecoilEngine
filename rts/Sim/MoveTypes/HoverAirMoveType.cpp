@@ -1080,7 +1080,7 @@ bool CHoverAirMoveType::HandleCollisions(bool checkCollisions)
 
 		// check for collisions if not being built or not taking off
 		// includes an extra condition for transports, which are exempt while loading
-		if (!forceHeading && checkCollisions) {
+		if (!forceHeading && checkCollisions && !mtSkipCollisionQuery) {
 			QuadFieldQuery qfQuery;
 			quadField.GetUnitsExact(qfQuery, pos, owner->radius + 6);
 

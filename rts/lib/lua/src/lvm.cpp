@@ -408,6 +408,46 @@ void luaV_execute (lua_State *L, int nexeccalls) {
   StkId base;
   TValue *k;
   const Instruction *pc;
+#if defined(__GNUC__) || defined(__clang__)
+  static_assert(NUM_OPCODES == 38, "Update dispatch_table if Lua opcodes change");
+  static const void *const dispatch_table[NUM_OPCODES] = {
+    &&L_OP_MOVE, &&L_OP_LOADK, &&L_OP_LOADBOOL, &&L_OP_LOADNIL, &&L_OP_GETUPVAL,
+    &&L_OP_GETGLOBAL, &&L_OP_GETTABLE, &&L_OP_SETGLOBAL, &&L_OP_SETUPVAL, &&L_OP_SETTABLE,
+    &&L_OP_NEWTABLE, &&L_OP_SELF, &&L_OP_ADD, &&L_OP_SUB, &&L_OP_MUL,
+    &&L_OP_DIV, &&L_OP_MOD, &&L_OP_POW, &&L_OP_UNM, &&L_OP_NOT,
+    &&L_OP_LEN, &&L_OP_CONCAT, &&L_OP_JMP, &&L_OP_EQ, &&L_OP_LT,
+    &&L_OP_LE, &&L_OP_TEST, &&L_OP_TESTSET, &&L_OP_CALL, &&L_OP_TAILCALL,
+    &&L_OP_RETURN, &&L_OP_FORLOOP, &&L_OP_FORPREP, &&L_OP_TFORLOOP, &&L_OP_SETLIST,
+    &&L_OP_CLOSE, &&L_OP_CLOSURE, &&L_OP_VARARG
+  };
+  Instruction i;
+  StkId ra;
+  #define VM_FETCH() do { \
+    i = *pc++; \
+    if (__builtin_expect((L->hookmask & (LUA_MASKLINE | LUA_MASKCOUNT)) != 0, 0) && \
+        (--L->hookcount == 0 || (L->hookmask & LUA_MASKLINE))) { \
+      traceexec(L, pc); \
+      if (L->status == LUA_YIELD) { \
+        L->savedpc = pc - 1; \
+        return; \
+      } \
+      base = L->base; \
+    } \
+    ra = RA(i); \
+    lua_assert(base == L->base && L->base == L->ci->base); \
+    lua_assert(base <= L->top && L->top <= L->stack + L->stacksize); \
+    lua_assert(L->top == L->ci->top || luaG_checkopenop(i)); \
+    goto *dispatch_table[GET_OPCODE(i)]; \
+  } while (0)
+  #define VM_CASE(op) L_##op:
+  #define VM_NEXT() VM_FETCH()
+  #define VM_RUNTIME_CHECK(L, c) { if (!(c)) VM_NEXT(); }
+#else
+  #define VM_CASE(op) case op:
+  #define VM_NEXT() continue
+  #define VM_RUNTIME_CHECK(L, c) runtime_check(L, c)
+#endif
+
  reentry:  /* entry point */
   lua_assert(isLua(L->ci));
   pc = L->savedpc;
@@ -415,6 +455,10 @@ void luaV_execute (lua_State *L, int nexeccalls) {
   base = L->base;
   k = cl->p->k;
   /* main loop of interpreter */
+#if defined(__GNUC__) || defined(__clang__)
+  VM_FETCH();
+  {
+#else
   for (;;) {
     const Instruction i = *pc++;
     StkId ra;
@@ -433,98 +477,181 @@ void luaV_execute (lua_State *L, int nexeccalls) {
     lua_assert(base <= L->top && L->top <= L->stack + L->stacksize);
     lua_assert(L->top == L->ci->top || luaG_checkopenop(i));
     switch (GET_OPCODE(i)) {
-      case OP_MOVE: {
+#endif
+      VM_CASE(OP_MOVE) {
         setobjs2s(L, ra, RB(i));
-        continue;
+        VM_NEXT();
       }
-      case OP_LOADK: {
+      VM_CASE(OP_LOADK) {
         setobj2s(L, ra, KBx(i));
-        continue;
+        VM_NEXT();
       }
-      case OP_LOADBOOL: {
+      VM_CASE(OP_LOADBOOL) {
         setbvalue(ra, GETARG_B(i));
         if (GETARG_C(i)) pc++;  /* skip next instruction (if C) */
-        continue;
+        VM_NEXT();
       }
-      case OP_LOADNIL: {
+      VM_CASE(OP_LOADNIL) {
         TValue *rb = RB(i);
         do {
           setnilvalue(rb--);
         } while (rb >= ra);
-        continue;
+        VM_NEXT();
       }
-      case OP_GETUPVAL: {
+      VM_CASE(OP_GETUPVAL) {
         int b = GETARG_B(i);
         setobj2s(L, ra, cl->upvals[b]->v);
-        continue;
+        VM_NEXT();
       }
-      case OP_GETGLOBAL: {
-        TValue g;
+      VM_CASE(OP_GETGLOBAL) {
         TValue *rb = KBx(i);
-        sethvalue(L, &g, cl->env);
         lua_assert(ttisstring(rb));
-        Protect(luaV_gettable(L, &g, rb, ra));
-        continue;
+        {
+          Table *env = cl->env;
+          const TValue *res = luaH_getstr(env, rawtsvalue(rb));
+          if (!ttisnil(res) || env->metatable == NULL) {
+            setobj2s(L, ra, res);
+            VM_NEXT();
+          }
+        }
+        {
+          TValue g;
+          sethvalue(L, &g, cl->env);
+          Protect(luaV_gettable(L, &g, rb, ra));
+        }
+        VM_NEXT();
       }
-      case OP_GETTABLE: {
-        Protect(luaV_gettable(L, RB(i), RKC(i), ra));
-        continue;
+      VM_CASE(OP_GETTABLE) {
+        const TValue *rb = RB(i);
+        TValue *rc = RKC(i);
+        if (ttistable(rb)) {
+          Table *h = hvalue(rb);
+          if (ttisnumber(rc)) {
+            int idx;
+            lua_Number n = nvalue(rc);
+            lua_number2int(idx, n);
+            if (lua_cast(unsigned int, idx - 1) < lua_cast(unsigned int, h->sizearray) && luai_numeq(cast_num(idx), n)) {
+              const TValue *res = &h->array[idx - 1];
+              if (!ttisnil(res) || h->metatable == NULL) {
+                setobj2s(L, ra, res);
+                VM_NEXT();
+              }
+            }
+          } else if (ttisstring(rc)) {
+            const TValue *res = luaH_getstr(h, rawtsvalue(rc));
+            if (!ttisnil(res) || h->metatable == NULL) {
+              setobj2s(L, ra, res);
+              VM_NEXT();
+            }
+          }
+        }
+        Protect(luaV_gettable(L, rb, rc, ra));
+        VM_NEXT();
       }
-      case OP_SETGLOBAL: {
-        TValue g;
-        sethvalue(L, &g, cl->env);
-        lua_assert(ttisstring(KBx(i)));
-        Protect(luaV_settable(L, &g, KBx(i), ra));
-        continue;
+      VM_CASE(OP_SETGLOBAL) {
+        TValue *rb = KBx(i);
+        lua_assert(ttisstring(rb));
+        {
+          Table *env = cl->env;
+          const TValue *slot = luaH_getstr(env, rawtsvalue(rb));
+          if (!ttisnil(slot)) {
+            setobj2t(L, lua_cast(TValue *, slot), ra);
+            env->flags = 0;
+            luaC_barriert(L, env, ra);
+            VM_NEXT();
+          }
+        }
+        {
+          TValue g;
+          sethvalue(L, &g, cl->env);
+          Protect(luaV_settable(L, &g, rb, ra));
+        }
+        VM_NEXT();
       }
-      case OP_SETUPVAL: {
+      VM_CASE(OP_SETUPVAL) {
         UpVal *uv = cl->upvals[GETARG_B(i)];
         setobj(L, uv->v, ra);
         luaC_barrier(L, uv, ra);
-        continue;
+        VM_NEXT();
       }
-      case OP_SETTABLE: {
-        Protect(luaV_settable(L, ra, RKB(i), RKC(i)));
-        continue;
+      VM_CASE(OP_SETTABLE) {
+        TValue *rb = RKB(i);
+        TValue *rc = RKC(i);
+        if (ttistable(ra)) {
+          Table *h = hvalue(ra);
+          if (ttisnumber(rb)) {
+            int idx;
+            lua_Number n = nvalue(rb);
+            lua_number2int(idx, n);
+            if (lua_cast(unsigned int, idx - 1) < lua_cast(unsigned int, h->sizearray) && luai_numeq(cast_num(idx), n)) {
+              TValue *slot = &h->array[idx - 1];
+              if (!ttisnil(slot) || h->metatable == NULL) {
+                setobj2t(L, slot, rc);
+                h->flags = 0;
+                luaC_barriert(L, h, rc);
+                VM_NEXT();
+              }
+            }
+          } else if (ttisstring(rb)) {
+            const TValue *slot = luaH_getstr(h, rawtsvalue(rb));
+            if (!ttisnil(slot)) {
+              setobj2t(L, lua_cast(TValue *, slot), rc);
+              h->flags = 0;
+              luaC_barriert(L, h, rc);
+              VM_NEXT();
+            }
+          }
+        }
+        Protect(luaV_settable(L, ra, rb, rc));
+        VM_NEXT();
       }
-      case OP_NEWTABLE: {
+      VM_CASE(OP_NEWTABLE) {
         int b = GETARG_B(i);
         int c = GETARG_C(i);
         sethvalue(L, ra, luaH_new(L, luaO_fb2int(b), luaO_fb2int(c)));
         Protect(luaC_checkGC(L));
-        continue;
+        VM_NEXT();
       }
-      case OP_SELF: {
+      VM_CASE(OP_SELF) {
         StkId rb = RB(i);
+        TValue *rc = RKC(i);
         setobjs2s(L, ra+1, rb);
-        Protect(luaV_gettable(L, rb, RKC(i), ra));
-        continue;
+        if (ttistable(rb) && ttisstring(rc)) {
+          Table *h = hvalue(rb);
+          const TValue *res = luaH_getstr(h, rawtsvalue(rc));
+          if (!ttisnil(res) || h->metatable == NULL) {
+            setobj2s(L, ra, res);
+            VM_NEXT();
+          }
+        }
+        Protect(luaV_gettable(L, rb, rc, ra));
+        VM_NEXT();
       }
-      case OP_ADD: {
+      VM_CASE(OP_ADD) {
         arith_op(luai_numadd, TM_ADD);
-        continue;
+        VM_NEXT();
       }
-      case OP_SUB: {
+      VM_CASE(OP_SUB) {
         arith_op(luai_numsub, TM_SUB);
-        continue;
+        VM_NEXT();
       }
-      case OP_MUL: {
+      VM_CASE(OP_MUL) {
         arith_op(luai_nummul, TM_MUL);
-        continue;
+        VM_NEXT();
       }
-      case OP_DIV: {
+      VM_CASE(OP_DIV) {
         arith_op(luai_numdiv, TM_DIV);
-        continue;
+        VM_NEXT();
       }
-      case OP_MOD: {
+      VM_CASE(OP_MOD) {
         arith_op(luai_nummod, TM_MOD);
-        continue;
+        VM_NEXT();
       }
-      case OP_POW: {
+      VM_CASE(OP_POW) {
         arith_op(luai_numpow, TM_POW);
-        continue;
+        VM_NEXT();
       }
-      case OP_UNM: {
+      VM_CASE(OP_UNM) {
         TValue *rb = RB(i);
         if (ttisnumber(rb)) {
           lua_Number nb = nvalue(rb);
@@ -533,14 +660,14 @@ void luaV_execute (lua_State *L, int nexeccalls) {
         else {
           Protect(Arith(L, ra, rb, rb, TM_UNM));
         }
-        continue;
+        VM_NEXT();
       }
-      case OP_NOT: {
+      VM_CASE(OP_NOT) {
         int res = l_isfalse(RB(i));  /* next assignment may change this value */
         setbvalue(ra, res);
-        continue;
+        VM_NEXT();
       }
-      case OP_LEN: {
+      VM_CASE(OP_LEN) {
         const TValue *rb = RB(i);
         switch (ttype(rb)) {
           case LUA_TTABLE: {
@@ -558,61 +685,80 @@ void luaV_execute (lua_State *L, int nexeccalls) {
             )
           }
         }
-        continue;
+        VM_NEXT();
       }
-      case OP_CONCAT: {
+      VM_CASE(OP_CONCAT) {
         int b = GETARG_B(i);
         int c = GETARG_C(i);
         Protect(luaV_concat(L, c-b+1, c); luaC_checkGC(L));
         setobjs2s(L, RA(i), base+b);
-        continue;
+        VM_NEXT();
       }
-      case OP_JMP: {
+      VM_CASE(OP_JMP) {
         dojump(L, pc, GETARG_sBx(i));
-        continue;
+        VM_NEXT();
       }
-      case OP_EQ: {
+      VM_CASE(OP_EQ) {
         TValue *rb = RKB(i);
         TValue *rc = RKC(i);
-        Protect(
-          if (equalobj(L, rb, rc) == GETARG_A(i))
+        if (ttisnumber(rb) && ttisnumber(rc)) {
+          if (luai_numeq(nvalue(rb), nvalue(rc)) == GETARG_A(i))
             dojump(L, pc, GETARG_sBx(*pc));
-        )
+        } else {
+          Protect(
+            if (equalobj(L, rb, rc) == GETARG_A(i))
+              dojump(L, pc, GETARG_sBx(*pc));
+          )
+        }
         pc++;
-        continue;
+        VM_NEXT();
       }
-      case OP_LT: {
-        Protect(
-          if (luaV_lessthan(L, RKB(i), RKC(i)) == GETARG_A(i))
+      VM_CASE(OP_LT) {
+        TValue *rb = RKB(i);
+        TValue *rc = RKC(i);
+        if (ttisnumber(rb) && ttisnumber(rc)) {
+          if (luai_numlt(nvalue(rb), nvalue(rc)) == GETARG_A(i))
             dojump(L, pc, GETARG_sBx(*pc));
-        )
+        } else {
+          Protect(
+            if (luaV_lessthan(L, rb, rc) == GETARG_A(i))
+              dojump(L, pc, GETARG_sBx(*pc));
+          )
+        }
         pc++;
-        continue;
+        VM_NEXT();
       }
-      case OP_LE: {
-        Protect(
-          if (lessequal(L, RKB(i), RKC(i)) == GETARG_A(i))
+      VM_CASE(OP_LE) {
+        TValue *rb = RKB(i);
+        TValue *rc = RKC(i);
+        if (ttisnumber(rb) && ttisnumber(rc)) {
+          if (luai_numle(nvalue(rb), nvalue(rc)) == GETARG_A(i))
             dojump(L, pc, GETARG_sBx(*pc));
-        )
+        } else {
+          Protect(
+            if (lessequal(L, rb, rc) == GETARG_A(i))
+              dojump(L, pc, GETARG_sBx(*pc));
+          )
+        }
         pc++;
-        continue;
+        VM_NEXT();
       }
-      case OP_TEST: {
+      VM_CASE(OP_TEST) {
         if (l_isfalse(ra) != GETARG_C(i))
           dojump(L, pc, GETARG_sBx(*pc));
         pc++;
-        continue;
+        VM_NEXT();
       }
-      case OP_TESTSET: {
+      VM_CASE(OP_TESTSET) {
         TValue *rb = RB(i);
         if (l_isfalse(rb) != GETARG_C(i)) {
           setobjs2s(L, ra, rb);
           dojump(L, pc, GETARG_sBx(*pc));
         }
         pc++;
-        continue;
+        VM_NEXT();
       }
-      case OP_CALL: {
+      VM_CASE(OP_CALL) {
         int b = GETARG_B(i);
         int nresults = GETARG_C(i) - 1;
         if (b != 0) L->top = ra+b;  /* else previous instruction set top */
@@ -626,14 +772,14 @@ void luaV_execute (lua_State *L, int nexeccalls) {
             /* it was a C function (`precall' called it); adjust results */
             if (nresults >= 0) L->top = L->ci->top;
             base = L->base;
-            continue;
+            VM_NEXT();
           }
           default: {
             return;  /* yield */
           }
         }
       }
-      case OP_TAILCALL: {
+      VM_CASE(OP_TAILCALL) {
         int b = GETARG_B(i);
         if (b != 0) L->top = ra+b;  /* else previous instruction set top */
         L->savedpc = pc;
@@ -658,14 +804,14 @@ void luaV_execute (lua_State *L, int nexeccalls) {
           }
           case PCRC: {  /* it was a C function (`precall' called it) */
             base = L->base;
-            continue;
+            VM_NEXT();
           }
           default: {
             return;  /* yield */
           }
         }
       }
-      case OP_RETURN: {
+      VM_CASE(OP_RETURN) {
         int b = GETARG_B(i);
         if (b != 0) L->top = ra+b-1;
         if (L->openupval) luaF_close(L, base);
@@ -680,7 +826,7 @@ void luaV_execute (lua_State *L, int nexeccalls) {
           goto reentry;
         }
       }
-      case OP_FORLOOP: {
+      VM_CASE(OP_FORLOOP) {
         lua_Number step = nvalue(ra+2);
         lua_Number idx = luai_numadd(nvalue(ra), step); /* increment index */
         lua_Number limit = nvalue(ra+1);
@@ -690,9 +836,9 @@ void luaV_execute (lua_State *L, int nexeccalls) {
           setnvalue(ra, idx);  /* update internal index... */
           setnvalue(ra+3, idx);  /* ...and external index */
         }
-        continue;
+        VM_NEXT();
       }
-      case OP_FORPREP: {
+      VM_CASE(OP_FORPREP) {
         const TValue *init = ra;
         const TValue *plimit = ra+1;
         const TValue *pstep = ra+2;
@@ -705,9 +851,9 @@ void luaV_execute (lua_State *L, int nexeccalls) {
           luaG_runerror(L, LUA_QL("for") " step must be a number");
         setnvalue(ra, luai_numsub(nvalue(ra), nvalue(pstep)));
         dojump(L, pc, GETARG_sBx(i));
-        continue;
+        VM_NEXT();
       }
-      case OP_TFORLOOP: {
+      VM_CASE(OP_TFORLOOP) {
         StkId cb = ra + 3;  /* call base */
         setobjs2s(L, cb+2, ra+2);
         setobjs2s(L, cb+1, ra+1);
@@ -721,9 +867,9 @@ void luaV_execute (lua_State *L, int nexeccalls) {
           dojump(L, pc, GETARG_sBx(*pc));  /* jump back */
         }
         pc++;
-        continue;
+        VM_NEXT();
       }
-      case OP_SETLIST: {
+      VM_CASE(OP_SETLIST) {
         int n = GETARG_B(i);
         int c = GETARG_C(i);
         int last;
@@ -733,7 +879,7 @@ void luaV_execute (lua_State *L, int nexeccalls) {
           L->top = L->ci->top;
         }
         if (c == 0) c = cast_int(*pc++);
-        runtime_check(L, ttistable(ra));
+        VM_RUNTIME_CHECK(L, ttistable(ra));
         h = hvalue(ra);
         last = ((c-1)*LFIELDS_PER_FLUSH) + n;
         if (last > h->sizearray)  /* needs more space? */
@@ -743,13 +889,13 @@ void luaV_execute (lua_State *L, int nexeccalls) {
           setobj2t(L, luaH_setnum(L, h, last--), val);
           luaC_barriert(L, h, val);
         }
-        continue;
+        VM_NEXT();
       }
-      case OP_CLOSE: {
+      VM_CASE(OP_CLOSE) {
         luaF_close(L, ra);
-        continue;
+        VM_NEXT();
       }
-      case OP_CLOSURE: {
+      VM_CASE(OP_CLOSURE) {
         Proto *p;
         Closure *ncl;
         int nup, j;
@@ -767,9 +913,9 @@ void luaV_execute (lua_State *L, int nexeccalls) {
         }
         setclvalue(L, ra, ncl);
         Protect(luaC_checkGC(L));
-        continue;
+        VM_NEXT();
       }
-      case OP_VARARG: {
+      VM_CASE(OP_VARARG) {
         int b = GETARG_B(i) - 1;
         int j;
         CallInfo *ci = L->ci;
@@ -788,9 +934,17 @@ void luaV_execute (lua_State *L, int nexeccalls) {
             setnilvalue(ra + j);
           }
         }
-        continue;
+        VM_NEXT();
       }
+#if defined(__GNUC__) || defined(__clang__)
+  }
+  #undef VM_FETCH
+#else
     }
   }
+#endif
+  #undef VM_CASE
+  #undef VM_NEXT
+  #undef VM_RUNTIME_CHECK
 }
 

@@ -1520,10 +1520,14 @@ LuaUtils::ScopedStackChecker::~ScopedStackChecker() {
 /// and returns its index if valid and zero otherwise
 int LuaUtils::PushDebugTraceback(lua_State* L)
 {
-	lua_getglobal(L, DEBUG_TABLE);
+	static const LuaHashString debugStr(DEBUG_TABLE);
+	static const LuaHashString tracebackStr(DEBUG_FUNC);
+
+	debugStr.GetGlobal(L);
 
 	if (lua_istable(L, -1)) {
-		lua_getfield(L, -1, DEBUG_FUNC);
+		tracebackStr.Push(L);
+		lua_rawget(L, -2);
 		lua_remove(L, -2); // remove DEBUG_TABLE from stack
 
 		if (!lua_isfunction(L, -1)) {
@@ -1531,8 +1535,7 @@ int LuaUtils::PushDebugTraceback(lua_State* L)
 		}
 	} else {
 		lua_pop(L, 1);
-		static const LuaHashString traceback("traceback");
-		if (!traceback.GetRegistryFunc(L)) {
+		if (!tracebackStr.GetRegistryFunc(L)) {
 			lua_pushnil(L); // leave a stub on stack
 			return 0;
 		}

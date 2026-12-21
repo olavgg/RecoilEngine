@@ -100,6 +100,7 @@ void CCobInstance::PostLoad()
 
 		t->cobInst = this;
 		t->cobFile = cobFile;
+		t->SetRegisteredInOwner(true);
 	}
 
 	InitCommon();

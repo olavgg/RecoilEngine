@@ -273,9 +273,6 @@ void QTPFS::PathSearch::InitializeThread(SearchThreadData* threadData, IPath* pa
 		auto& data = directionalSearchData[i];
 		data.openNodes = &searchThreadData->openNodes[i];
 		data.minSearchNode = data.srcSearchNode;
-
-		while (!data.openNodes->empty())
-			data.openNodes->pop();
 	}
 
 	// Set search boundaries for path repairs. If a repair cannot be made within the boundaries then the path is better
@@ -625,19 +622,22 @@ void QTPFS::PathSearch::UpdateHcostMult() {
 void QTPFS::PathSearch::RemoveOutdatedOpenNodesFromQueue(int searchDir) {
 	RECOIL_DETAILED_TRACY_ZONE;
 	// Remove any out-of-date node entries in the queue.
-	DirectionalSearchData& searchData = directionalSearchData[searchDir];
+	auto& openNodes = *directionalSearchData[searchDir].openNodes;
+	auto& searchedNodes = searchThreadData->allSearchedNodes[searchDir];
 
-	while (!(*searchData.openNodes).empty()) {
-		SearchQueueNode curOpenNode = (*searchData.openNodes).top();
-		assert(searchThreadData->allSearchedNodes[searchDir].isSet(curOpenNode.nodeIndex));
-		curSearchNode = &searchThreadData->allSearchedNodes[searchDir][curOpenNode.nodeIndex];
-		
+	while (!openNodes.empty()) {
+		const SearchQueueNode& curOpenNode = openNodes.top();
+		assert(searchedNodes.isSet(curOpenNode.nodeIndex));
+		SearchNode* sn = &searchedNodes[curOpenNode.nodeIndex];
+
 		// Check if this node entity is valid
-		if (curOpenNode.heapPriority <= curSearchNode->GetHeapPriority())
+		if (curOpenNode.heapPriority <= sn->fCost) {
+			curSearchNode = sn;
 			break;
+		}
 
 		// remove the entry
-		(*searchData.openNodes).pop();
+		openNodes.pop();
 	}
 }
 
@@ -928,7 +928,7 @@ bool QTPFS::PathSearch::ExecutePathSearch() {
 	while (continueSearching) {
 		if (!(*fwd.openNodes).empty()) {
 			fwdNodesSearched++;
-			IterateNodes(SearchThreadData::SEARCH_FORWARD);
+			SearchNode* bwdNodePtr = IterateNodes(SearchThreadData::SEARCH_FORWARD);
 
 			// Search area limits are only used when the reverse search has determined that the
 			// goal is not reachable. UPDATE: not anymore, they are now always in effect due to
@@ -946,8 +946,8 @@ bool QTPFS::PathSearch::ExecutePathSearch() {
 			searchIter.Clear();
 			#endif
 
-			if (bwdSearchNodes.isSet(curSearchNode->GetIndex())) {
-				SearchNode& bwdNode = bwdSearchNodes[curSearchNode->GetIndex()];
+			if (bwdNodePtr != nullptr) {
+				SearchNode& bwdNode = *bwdNodePtr;
 				fwdPathConnected = IsNodeActive(bwdNode);
 				if (fwdPathConnected){
 					fwdStepIndex = curSearchNode->GetStepIndex();
@@ -1079,7 +1079,7 @@ bool QTPFS::PathSearch::ExecutePathSearch() {
 
 		if (!(*bwd.openNodes).empty()) {
 			bwdNodesSearched++;
-			IterateNodes(SearchThreadData::SEARCH_BACKWARD);
+			SearchNode* fwdNodePtr = IterateNodes(SearchThreadData::SEARCH_BACKWARD);
 
 			// if (curSearchNode->GetIndex() == 20076 && (searchID == 7340095 || searchID == 10485810) /*&& pathOwner != nullptr && pathOwner->id == 30809 */ && gs->frameNum == 10213)
 			// 	LOG("Whoops!");
@@ -1095,8 +1095,8 @@ bool QTPFS::PathSearch::ExecutePathSearch() {
 			searchIter.Clear();
 			#endif
 
-			if (fwdSearchNodes.isSet(curSearchNode->GetIndex())) {
-				SearchNode& fwdNode = fwdSearchNodes[curSearchNode->GetIndex()];
+			if (fwdNodePtr != nullptr) {
+				SearchNode& fwdNode = *fwdNodePtr;
 				
 				searchEarlyDrop = nodeIsEarlyDrop(fwdNode);
 				if (!searchEarlyDrop) {
@@ -1411,216 +1411,144 @@ void QTPFS::PathSearch::UpdateNode(SearchNode* nextNode, SearchNode* prevNode, u
 	#endif
 }
 
-void QTPFS::PathSearch::IterateNodes(unsigned int searchDir) {
+QTPFS::SearchNode* QTPFS::PathSearch::IterateNodes(unsigned int searchDir) {
 	ZoneScoped;
 	DirectionalSearchData& searchData = directionalSearchData[searchDir];
+	auto& openNodes = *searchData.openNodes;
 
-	SearchQueueNode curOpenNode = (*searchData.openNodes).top();
-	(*searchData.openNodes).pop();
+	const SearchQueueNode curOpenNode = openNodes.top();
+	openNodes.pop();
 
-	// if (searchID == 7340095 || searchID == 10485810)
-	// 	LOG("%s: [%d] curNode=%d", __func__, searchDir, curOpenNode.nodeIndex);
-
-	curSearchNode = &searchThreadData->allSearchedNodes[searchDir][curOpenNode.nodeIndex];
+	const int curNodeIdx = curOpenNode.nodeIndex;
+	curSearchNode = &searchThreadData->allSearchedNodes[searchDir][curNodeIdx];
 
 	#ifdef QTPFS_TRACE_PATH_SEARCHES
 	{
-	auto* curNode = nodeLayer->GetPoolNode(curOpenNode.nodeIndex);
+	auto* curNode = nodeLayer->GetPoolNode(curNodeIdx);
 	searchIter.SetPoppedNodeIdx(curNode->zmin() * mapDims.mapx + curNode->xmin());
 	}
 	#endif
 
-	// if ((searchID == 0x30001d) && pathOwner != nullptr && pathOwner->id == 25278 && searchDir == SearchThreadData::SEARCH_BACKWARD){
-	// 	auto* curNode = nodeLayer->GetPoolNode(curOpenNode.nodeIndex);
-	// 	auto* tgtNode = nodeLayer->GetPoolNode(searchData.tgtSearchNode->GetIndex());
-	// 	LOG("%s: (searchDir: %d) continuing search from %d (0x%x) to %d (0x%x)", __func__
-	// 			, searchDir
-	// 			, curSearchNode->GetIndex(), curNode->GetNodeNumber()
-	// 			, searchData.tgtSearchNode->GetIndex(), tgtNode->GetNodeNumber()
-	// 			);
-	// }
-
+	const INode* curNode = nodeLayer->GetPoolNode(curNodeIdx);
 	if (curSearchNode->xmax == 0) {
-		auto* curNode = nodeLayer->GetPoolNode(curOpenNode.nodeIndex);
-		InitSearchNodeData(curSearchNode, curNode);
+		InitSearchNodeData(curSearchNode, const_cast<INode*>(curNode));
 	}
 
-	// Path repairs are restricted to the area in which they can search.
-	if (doPathRepair) {
-		// LOG("%s:curSearchNode [%f,%f][%f,%f]", __func__
-		// 		, float(curSearchNode->xmin*SQUARE_SIZE), float(curSearchNode->xmax*SQUARE_SIZE)
-		// 		, float(curSearchNode->zmin*SQUARE_SIZE), float(curSearchNode->zmax*SQUARE_SIZE));
+	auto& otherNodes = searchThreadData->allSearchedNodes[1 - searchDir];
+	SearchNode* const otherNode = otherNodes.Find(curNodeIdx);
 
-		if (curSearchNode->xmin*SQUARE_SIZE > searchLimitMaxs.x) { return; }
-		if (curSearchNode->xmax*SQUARE_SIZE < searchLimitMins.x) { return; }
-		if (curSearchNode->zmin*SQUARE_SIZE > searchLimitMaxs.z) { return; }
-		if (curSearchNode->zmax*SQUARE_SIZE < searchLimitMins.z) { return; }
+	// Path repairs are restricted to the area in which they can search.
+	if unlikely(doPathRepair) {
+		if (curSearchNode->xmin*SQUARE_SIZE > searchLimitMaxs.x) { return otherNode; }
+		if (curSearchNode->xmax*SQUARE_SIZE < searchLimitMins.x) { return otherNode; }
+		if (curSearchNode->zmin*SQUARE_SIZE > searchLimitMaxs.z) { return otherNode; }
+		if (curSearchNode->zmax*SQUARE_SIZE < searchLimitMins.z) { return otherNode; }
 	}
 
 	// Check if we've linked up with the other search
-	auto& otherNodes = searchThreadData->allSearchedNodes[1 - searchDir];
-	if (otherNodes.isSet(curSearchNode->GetIndex())){
-		// Check whether it has been processed yet
-		if (IsNodeActive(otherNodes[curSearchNode->GetIndex()])) {
-			// if ((searchID == 0x30001b) && pathOwner != nullptr && pathOwner->id == 25278 && searchDir == SearchThreadData::SEARCH_BACKWARD){
-			// LOG("%s: NodeActive [%d] %d [%x] g=%d (%d,%d)-(%d,%d)", __func__, searchDir
-			// 		, searchData.minSearchNode->index, searchData.minSearchNode->nodeNumber
-			// 		, int(!searchData.minSearchNode->isNodeBad())
-			// 		, searchData.minSearchNode->xmin, searchData.minSearchNode->zmin, searchData.minSearchNode->xmax,searchData.minSearchNode->zmax
-			// 		);
-			// }
-			return;
-		}
+	if (otherNode != nullptr && IsNodeActive(*otherNode)) {
+		return otherNode;
 	}
 
 	#ifdef QTPFS_SUPPORT_PARTIAL_SEARCHES
-
 	// remember the node with lowest h-cost in case the search fails to reach tgtNode
-	if (curSearchNode->GetPathCost(NODE_PATH_COST_H) < searchData.minSearchNode->GetPathCost(NODE_PATH_COST_H))
+	if (curSearchNode->hCost < searchData.minSearchNode->hCost)
 		searchData.minSearchNode = curSearchNode;
-
-	// if ((searchID == 0x30001b) && pathOwner != nullptr && pathOwner->id == 25278 && searchDir == SearchThreadData::SEARCH_BACKWARD){
-	// 	LOG("%s: MinNode2  [%d] %d [%x] g=%d (%d,%d)-(%d,%d) cost=%f <= adjust %f> ", __func__, searchDir
-	// 		, searchData.minSearchNode->index, searchData.minSearchNode->nodeNumber
-	// 		, int(!searchData.minSearchNode->isNodeBad())
-	// 		, searchData.minSearchNode->xmin, searchData.minSearchNode->zmin, searchData.minSearchNode->xmax,searchData.minSearchNode->zmax
-	// 		, curSearchNode->GetPathCost(NODE_PATH_COST_H), adjustedGoalDistance
-	// 	);
-	// }
-
 	#endif
 
 	// Early drop out for forward searches that have reached close enough to the goal. The main search loop
 	// will check and handle this.
 	if (searchDir == SearchThreadData::SEARCH_FORWARD) {
-		if (curSearchNode->GetPathCost(NODE_PATH_COST_H) <= adjustedGoalDistance)
-			return;
+		if (curSearchNode->hCost <= adjustedGoalDistance)
+			return otherNode;
 	}
 
-	assert(curSearchNode->GetIndex() == curOpenNode.nodeIndex);
-	auto* curNode = nodeLayer->GetPoolNode(curOpenNode.nodeIndex);
-
-	// if ((searchID == 0x30001b) && pathOwner != nullptr && pathOwner->id == 25278 && searchDir == SearchThreadData::SEARCH_BACKWARD){
-	// 	LOG("%s: MinNode2. [%d] %d [%x] g=%d (%d,%d)-(%d,%d)", __func__, searchDir
-	// 		, searchData.minSearchNode->index, searchData.minSearchNode->nodeNumber
-	// 		, int(!searchData.minSearchNode->isNodeBad())
-	// 		, searchData.minSearchNode->xmin, searchData.minSearchNode->zmin, searchData.minSearchNode->xmax,searchData.minSearchNode->zmax
-	// 		);
-	// }
+	assert(curSearchNode->GetIndex() == curNodeIdx);
 
 	IterateNodeNeighbors(curNode, searchDir);
+	return otherNode;
 }
 
 void QTPFS::PathSearch::IterateNodeNeighbors(const INode* curNode, unsigned int searchDir) {
 	RECOIL_DETAILED_TRACY_ZONE;
 	DirectionalSearchData& searchData = directionalSearchData[searchDir];
+	auto& searchedNodes = searchThreadData->allSearchedNodes[searchDir];
+	auto& openNodes = *searchData.openNodes;
 
-	const float2& curPoint2 = curSearchNode->GetNeighborEdgeTransitionPoint();
+	SearchNode* const curSN = curSearchNode;
+	const float2& curPoint2 = curSN->selectedNetpoint;
+	const float curGCost = curSN->gCost;
+	const int prevNodeIdx = (curSN->prevNode != nullptr) ? static_cast<int>(curSN->prevNode->index) : -1;
+	const SearchNode* const tgtSN = searchData.tgtSearchNode;
+	const float3& tgtPoint = searchData.tgtPoint;
+	const float hMult = hCostMult;
+	const bool doRepairBwd = doPathRepair && (searchDir == SearchThreadData::SEARCH_BACKWARD);
 
-	// TODO: get rid of the need for this!!
 	// Allow units to escape if starting in a closed node - a cost of infinity would prevent them escaping.
 	const float curNodeSanitizedCost = curNode->AllSquaresImpassable() ? QTPFS_CLOSED_NODE_COST : curNode->GetMoveCost();
 
 	const auto& nxtNodes = curNode->GetNeighbours();
-	for (unsigned int i = 0; i < nxtNodes.size(); i++) {
-		// NOTE:
-		//   this uses the actual distance that edges of the final path will cover,
-		//   from <curPoint> (initialized to sourcePoint) to a position on the edge
-		//   shared between <curNode> and <nxtNode>
-		//   (each individual path-segment is weighted by the average move-cost of
-		//   the node it crosses, which is the reciprocal of the average speed-mod)
-		// NOTE:
-		//   short paths that should have 3 points (2 nodes) can contain 4 (3 nodes);
-		//   this happens when a path takes a "detour" through a corner neighbor of
-		//   srcNode if the shared corner vertex is closer to the goal position than
-		//   any transition-point on the edge between srcNode and tgtNode
-		// NOTE:
-		//   H needs to be of the same order as G, otherwise the search reduces to
-		//   Dijkstra (if G dominates H) or becomes inadmissable (if H dominates G)
-		//   in the first case we would explore many more nodes than necessary (CPU
-		//   nightmare), while in the second we would get low-quality paths (player
-		//   nightmare)
-		int nxtNodesId = nxtNodes[i].nodeId;
-		
-		// if ((searchID == 0x30001b) && pathOwner != nullptr && pathOwner->id == 25278 && searchDir == SearchThreadData::SEARCH_BACKWARD){
-		// 	QTPFS::INode *nxtNode = nodeLayer->GetPoolNode(nxtNodesId);
-		// 	LOG("%s: target node search from %d (%x) to %d (%x)", __func__
-		// 		, curNode->GetIndex(), curNode->GetNodeNumber()
-		// 		, nxtNode->GetIndex(), nxtNode->GetNodeNumber()
-		// 		);
-		// }
-
-		nextSearchNode = &searchThreadData->allSearchedNodes[searchDir].InsertINodeIfNotPresent(nxtNodesId);
+	const unsigned int numNxt = nxtNodes.size();
+	for (unsigned int i = 0; i < numNxt; ++i) {
+		const int nxtNodesId = nxtNodes[i].nodeId;
 
 		// Don't process the node we just came from. We can't improve on the route by doubling back on ourselves.
-		if (curSearchNode->GetPrevNode() == nextSearchNode)
+		if (nxtNodesId == prevNodeIdx)
 			continue;
 
-		// Forbid the reverse search from trampling on it's preloaded nodes for path repair, because even though the
-		// search resticted is to an AABB, the remaining existing path can flow in and out of this region. If we
-		// connect the reverse in this particular scenario, it will create an infinite loop.
-		if ( doPathRepair && (searchDir == SearchThreadData::SEARCH_BACKWARD) && (nextSearchNode->GetStepIndex() > 0) ) {
-			continue;
-		}
-
-		const bool isTarget = (nextSearchNode == searchData.tgtSearchNode);
-		QTPFS::INode *nxtNode = nullptr;
-		if (isTarget) {
-			nxtNode = nodeLayer->GetPoolNode(nxtNodesId);
-			assert(curNode->GetNeighborRelation(nxtNode) != 0);
-			assert(nxtNode->GetNeighborRelation(curNode) != 0);
-		}
-
-		// if only one transition-point is allowed per edge,
-		// this will always be the edge's center --> no need
-		// to be fancy (note that this is not always the best
-		// option, it causes local and global sub-optimalities
-		// which SmoothPath can only partially address)
 		const float2& netPoint = nxtNodes[i].netpoints[0];
+		SearchNode* existing = searchedNodes.Find(nxtNodesId);
 
-		const float gDist = curPoint2.Distance(netPoint);
-		const float hDist = searchData.tgtPoint.distance2D(netPoint);
-		float gCost =
-			curSearchNode->GetPathCost(NODE_PATH_COST_G) +
-			curNodeSanitizedCost * gDist;
-		const float hCost = hDist * hCostMult * float(!isTarget);
+		if (existing != nullptr) {
+			// Forbid the reverse search from trampling on its preloaded nodes for path repair.
+			if unlikely(doRepairBwd && (existing->stepIndex > 0))
+				continue;
 
-		if (isTarget) {
-			gCost += nxtNode->GetMoveCost() * hDist;
+			// Since curNodeSanitizedCost >= 0 and gDist >= 0, gCost >= curGCost is guaranteed.
+			// Skip both gDist and hDist sqrts for closed or already-cheaper neighbors.
+			const float oldGCost = existing->gCost;
+			if (curGCost >= oldGCost)
+				continue;
+
+			const float gDist = curPoint2.Distance(netPoint);
+			float gCost = curGCost + curNodeSanitizedCost * gDist;
+
+			if likely(existing != tgtSN) {
+				if (gCost >= oldGCost)
+					continue;
+
+				const float hCost = tgtPoint.distance2D(netPoint) * hMult;
+				LocalUpdateNode(existing, curSN, gCost, hCost, netPoint);
+				openNodes.emplace(nxtNodesId, existing->fCost);
+			} else {
+				const INode* nxtNode = nodeLayer->GetPoolNode(nxtNodesId);
+				assert(curNode->GetNeighborRelation(nxtNode) != 0);
+				assert(nxtNode->GetNeighborRelation(curNode) != 0);
+
+				const float hDist = tgtPoint.distance2D(netPoint);
+				gCost += nxtNode->GetMoveCost() * hDist;
+
+				if (gCost >= oldGCost)
+					continue;
+
+				LocalUpdateNode(existing, curSN, gCost, 0.0f, netPoint);
+				openNodes.emplace(nxtNodesId, existing->fCost);
+			}
+		} else {
+			// Brand-new unvisited node: guaranteed not tgtSN (inserted in InitializeThread) and stepIndex == 0.
+			const float gDist = curPoint2.Distance(netPoint);
+			const float gCost = curGCost + curNodeSanitizedCost * gDist;
+
+			if unlikely(gCost >= QTPFS_POSITIVE_INFINITY)
+				continue;
+
+			const float hCost = tgtPoint.distance2D(netPoint) * hMult;
+			SearchNode& newNode = searchedNodes.EmplaceNewNode(nxtNodesId, curSN, gCost, hCost, netPoint);
+			#ifndef NDEBUG
+			LocalUpdateNode(&newNode, curSN, gCost, hCost, netPoint);
+			#endif
+			openNodes.emplace(nxtNodesId, newNode.fCost);
 		}
-
-		// if ((searchID == 0x30001b) && pathOwner != nullptr && pathOwner->id == 25278 && searchDir == SearchThreadData::SEARCH_BACKWARD){
-		// 	auto* curNode = nodeLayer->GetPoolNode(nxtNodesId);
-
-		// 	LOG("%s: [%d] nxtNode=%d (0x%x) gd=%f, hd=%f, gc=%f, hc=%f, fc=%f (%f, %f) - (%f,%f)"
-		// 			, __func__, searchDir, nxtNodesId, curNode->GetNodeNumber()
-		// 			, gDist, hDist, gCost, hCost
-		// 			, gCost + hCost, netPoint.x, netPoint.y, searchData.tgtPoint.x, searchData.tgtPoint.z);
-		// }
-		// #endif
-
-		if (gCost >= nextSearchNode->GetPathCost(NODE_PATH_COST_G))
-			continue;
-
-		// LOG("%s: [%d] nxtNode=%d updating gc from %f -> %f", __func__, searchDir, nxtNodesId
-		// 		, nextSearchNode->GetPathCost(NODE_PATH_COST_G), gCosts[netPointIdx]);
-
-		// 	if ((searchID == 7340095 || searchID == 10485810) /*&& pathOwner != nullptr && pathOwner->id == 30809 */ /*&& searchDir == SearchThreadData::SEARCH_BACKWARD*/){
-
-		// if ((searchID == 0x30001b) && pathOwner != nullptr && pathOwner->id == 25278 && searchDir == SearchThreadData::SEARCH_BACKWARD){
-		// 	auto* curNode = nodeLayer->GetPoolNode(nextSearchNode->GetIndex());
-
-		// 	LOG("%s: [%d] adding node (0x%x) gcost %f < %f [old p:%f]", __func__, searchDir
-		// 		, curNode->GetNodeNumber()
-		// 		, gCost
-		// 		, nextSearchNode->GetPathCost(NODE_PATH_COST_G)
-		// 		, nextSearchNode->GetHeapPriority()
-		// 		);
-		// 	}
-
-		// UpdateNode(nextSearchNode, curSearchNode, netPointIdx);
-		LocalUpdateNode(nextSearchNode, curSearchNode, gCost, hCost, netPoint);
-		(*searchData.openNodes).emplace(nextSearchNode->GetIndex(), nextSearchNode->GetHeapPriority());
 	}
 }
 
@@ -1727,19 +1655,10 @@ bool isPresent(const L& list, const QTPFS::SearchNode& node) {
 
 void QTPFS::PathSearch::TracePath(IPath* path) {
 	RECOIL_DETAILED_TRACY_ZONE;
-	struct TracePoint{
-		float3 point;
-		uint32_t nodeId;
-		uint32_t nodeNumber;
-		int xmin;
-		int zmin;
-		int xmax;
-		int zmax;
-		bool isBad = false;
-		float dist = 0.f;
-		uint32_t index = 0;
-	};
-	std::deque<TracePoint> points;
+	auto& bwdPoints = searchThreadData->traceBwdPoints;
+	auto& fwdPoints = searchThreadData->traceFwdPoints;
+	bwdPoints.clear();
+	fwdPoints.clear();
 	int nodesWithoutPoints = 0;
 
 	auto& fwd = directionalSearchData[SearchThreadData::SEARCH_FORWARD];
@@ -1759,9 +1678,6 @@ void QTPFS::PathSearch::TracePath(IPath* path) {
 			float3 prvPoint = bwd.tgtPoint;
 
 			while (tmpNode != nullptr) {
-				// reverse path didn't connect so record each point as bad for early drop out
-				// for other partial searches.
-
 				const float2& tmpPoint2 = tmpNode->GetNeighborEdgeTransitionPoint();
 				const float3  tmpPoint  = {tmpPoint2.x, 0.0f, tmpPoint2.y};
 
@@ -1784,11 +1700,10 @@ void QTPFS::PathSearch::TracePath(IPath* path) {
 					assert(nn0->GetNeighborRelation(nn1) != 0);
 				}
 
-				assert( !isPresent(points, *tmpNode) );
-
+				assert( !isPresent(bwdPoints, *tmpNode) );
 				#endif
 
-				auto& newPoint = points.emplace_back(prvPoint
+				bwdPoints.emplace_back(prvPoint
 						, tmpNode->GetIndex() | ONLY_NODE_ID_MASK
 						, tmpNode->nodeNumber
 						, tmpNode->xmin, tmpNode->zmin
@@ -1802,28 +1717,11 @@ void QTPFS::PathSearch::TracePath(IPath* path) {
 
 				#ifndef NDEBUG
 				if (prvNode != nullptr) {
-					assert(tmpNode->GetIndex() != prvNode->GetIndex());
-
-					INode* nn0 = nodeLayer->GetPoolNode(prvNode->GetIndex());
-					INode* nn1 = nodeLayer->GetPoolNode(tmpNode->GetIndex());
-
-					assert(nn1->GetNeighborRelation(nn0) != 0);
-					assert(nn0->GetNeighborRelation(nn1) != 0);
-
 					AssertPointIsOnNodeEdge(prvPoint, tmpNode);
 					AssertPointIsOnNodeEdge(prvPoint, prvNode);
 				}
 				prvNode = tmpNode;
 				#endif
-
-				// if ((searchID == 7340095 || searchID == 10485810) /*&& pathOwner != nullptr && pathOwner->id == 30809 */){
-				// 	LOG("%s: revBadNodeRecord %d [%x] g=%d (%d,%d)-(%d,%d) [%f,%f]", __func__
-				// 		, tmpNode->index, tmpNode->nodeNumber
-				// 		, int(!newPoint.isBad)
-				// 		, tmpNode->xmin, tmpNode->zmin, tmpNode->xmax, tmpNode->zmax
-				// 		, tmpNode->selectedNetpoint.x, tmpNode->selectedNetpoint.y
-				// 		);
-				// }
 
 				assert(tmpNode->xmax != 0 && tmpNode->zmax != 0);
 
@@ -1836,10 +1734,6 @@ void QTPFS::PathSearch::TracePath(IPath* path) {
 			const SearchNode* nextNode = nullptr;
 
 			float3 prvPoint = bwd.tgtPoint;
-
-			// if ((searchID == 7340095 || searchID == 10485810) /*&& pathOwner != nullptr && pathOwner->id == 30809 */){
-			// 	LOG("%s: bwd.tgtPoint is (%f, %f, %f)", __func__, bwd.tgtPoint.x, bwd.tgtPoint.y, bwd.tgtPoint.z);
-			// }
 
 			while (tmpNode != nullptr) {
 				nextNode = tmpNode->GetPrevNode();
@@ -1854,10 +1748,6 @@ void QTPFS::PathSearch::TracePath(IPath* path) {
 
 				assert(!math::isinf(prvPoint.x) && !math::isinf(prvPoint.z));
 				assert(!math::isnan(prvPoint.x) && !math::isnan(prvPoint.z));
-				// NOTE:
-				//   waypoints should NEVER have identical coordinates
-				//   one exception: tgtPoint can legitimately coincide
-				//   with first transition-point, which we must ignore
 				assert(tmpNode != nextNode);
 				#ifndef NDEBUG
 				if (nextNode != nullptr) {
@@ -1876,39 +1766,22 @@ void QTPFS::PathSearch::TracePath(IPath* path) {
 				}
 				assert(prvPoint != ZeroVector);
 				assert(tmpPoint != prvPoint || tmpNode == bwd.srcSearchNode || tmpNode == bwd.tgtSearchNode);
-
-				assert( !isPresent(points, *tmpNode) );
-
+				assert( !isPresent(bwdPoints, *tmpNode) );
 				#endif
 
-				points.emplace_back(prvPoint
-						, tmpNode->GetIndex() //| (ONLY_NODE_ID_MASK * int(tmpPoint == prvPoint))
+				bwdPoints.emplace_back(prvPoint
+						, tmpNode->GetIndex()
 						, tmpNode->nodeNumber
 						, tmpNode->xmin, tmpNode->zmin
 						, tmpNode->xmax, tmpNode->zmax);
-				//nodesWithoutPoints += int(tmpPoint == prvPoint);
 				boundaryMins.x = std::min(boundaryMins.x, float(tmpNode->xmin*SQUARE_SIZE));
 				boundaryMins.z = std::min(boundaryMins.z, float(tmpNode->zmin*SQUARE_SIZE));
 				boundaryMaxs.x = std::max(boundaryMaxs.x, float(tmpNode->xmax*SQUARE_SIZE));
 				boundaryMaxs.z = std::max(boundaryMaxs.z, float(tmpNode->zmax*SQUARE_SIZE));
-				// LOG("%s: [%d] nxtNode=%d point (%f, %f, %f) [onlyNode=%d]", __func__, SearchThreadData::SEARCH_BACKWARD
-				// 		, tmpNode->GetIndex(), prvPoint.x, prvPoint.y, prvPoint.z, int(tmpPoint == prvPoint));
 
 				#ifndef QTPFS_SMOOTH_PATHS
-				// make sure the back-pointers can never become dangling
-				// (if smoothing IS enabled, we delay this until we reach
-				// SmoothPath() because we still need them there)
 				tmpNode->SetPrevNode(nullptr);
 				#endif
-
-				// if ((searchID == 7340095 || searchID == 10485810) /*&& pathOwner != nullptr && pathOwner->id == 30809 */){
-				// 	LOG("%s: revGoodRecord %d [%x] g=%d (%d,%d)-(%d,%d) [%f,%f]", __func__
-				// 		, tmpNode->index, tmpNode->nodeNumber
-				// 		, int(!tmpNode->isNodeBad())
-				// 		, tmpNode->xmin, tmpNode->zmin, tmpNode->xmax, tmpNode->zmax
-				// 		, tmpNode->selectedNetpoint.x, tmpNode->selectedNetpoint.y
-				// 		);
-				// }
 
 				prvPoint = tmpPoint;
 				tmpNode = nextNode;
@@ -1916,11 +1789,11 @@ void QTPFS::PathSearch::TracePath(IPath* path) {
 		}
 
 		const SearchNode* tmpNode = fwd.tgtSearchNode;
-		
+
 		#ifndef NDEBUG
-		if (points.size() > 0) {
+		if (!bwdPoints.empty()) {
 			const auto tmpPoint = bwd.tgtPoint;
-			TracePoint* nextNode = &points[0];
+			const TracePoint* nextNode = &bwdPoints[0];
 			assert(tmpNode->GetIndex() != nextNode->nodeId);
 
 			if (haveFullPath) {
@@ -1944,15 +1817,6 @@ void QTPFS::PathSearch::TracePath(IPath* path) {
 			const float2& tmpPoint2 = tmpNode->GetNeighborEdgeTransitionPoint();
 			const float3  tmpPoint  = {tmpPoint2.x, 0.0f, tmpPoint2.y};
 
-			// if ((searchID == 7340095 || searchID == 10485810) /*&& pathOwner != nullptr && pathOwner->id == 30809 */){
-			// 	LOG("%s: goodRecord %d [%x] g=%d (%d,%d)-(%d,%d) [%f,%f]", __func__
-			// 		, tmpNode->index, tmpNode->nodeNumber
-			// 		, int(!tmpNode->isNodeBad())
-			// 		, tmpNode->xmin, tmpNode->zmin, tmpNode->xmax, tmpNode->zmax
-			// 		, tmpNode->selectedNetpoint.x, tmpNode->selectedNetpoint.y
-			// 		);
-			// }
-
 			assert(tmpPoint.x >= 0.f);
 			assert(tmpPoint.z >= 0.f);
 			assert(tmpPoint.x / SQUARE_SIZE < mapDims.mapx);
@@ -1960,10 +1824,6 @@ void QTPFS::PathSearch::TracePath(IPath* path) {
 
 			assert(!math::isinf(tmpPoint.x) && !math::isinf(tmpPoint.z));
 			assert(!math::isnan(tmpPoint.x) && !math::isnan(tmpPoint.z));
-			// NOTE:
-			//   waypoints should NEVER have identical coordinates
-			//   one exception: tgtPoint can legitimately coincide
-			//   with first transition-point, which we must ignore
 			assert(tmpNode != nextNode);
 			#ifndef NDEBUG
 			if (nextNode != nullptr) {
@@ -1983,30 +1843,20 @@ void QTPFS::PathSearch::TracePath(IPath* path) {
 
 			assert(tmpPoint != ZeroVector);
 			assert(tmpPoint != prvPoint || tmpNode == fwd.tgtSearchNode || tmpNode == fwd.srcSearchNode);
-			
-			assert( !isPresent(points, *tmpNode) );
-
+			assert( !isPresent(fwdPoints, *tmpNode) && !isPresent(bwdPoints, *tmpNode) );
 			#endif
 
-
-			points.emplace_front(tmpPoint
-					, tmpNode->GetIndex() //| (ONLY_NODE_ID_MASK * int(tmpPoint == prvPoint))
+			fwdPoints.emplace_back(tmpPoint
+					, tmpNode->GetIndex()
 					, tmpNode->nodeNumber
 					, tmpNode->xmin, tmpNode->zmin
 					, tmpNode->xmax, tmpNode->zmax);
-			//nodesWithoutPoints += int(tmpPoint == prvPoint);
 			boundaryMins.x = std::min(boundaryMins.x, float(tmpNode->xmin*SQUARE_SIZE));
 			boundaryMins.z = std::min(boundaryMins.z, float(tmpNode->zmin*SQUARE_SIZE));
 			boundaryMaxs.x = std::max(boundaryMaxs.x, float(tmpNode->xmax*SQUARE_SIZE));
 			boundaryMaxs.z = std::max(boundaryMaxs.z, float(tmpNode->zmax*SQUARE_SIZE));
-			// LOG("%s: [%d] nxtNode=%d point (%f, %f, %f) [onlyNode=%d]", __func__, SearchThreadData::SEARCH_FORWARD
-			// 		, tmpNode->GetIndex(), tmpPoint.x, tmpPoint.y, tmpPoint.z, int(tmpPoint == prvPoint));
-
 
 			#ifndef QTPFS_SMOOTH_PATHS
-			// make sure the back-pointers can never become dangling
-			// (if smoothing IS enabled, we delay this until we reach
-			// SmoothPath() because we still need them there)
 			tmpNode->SetPrevNode(nullptr);
 			#endif
 
@@ -2017,15 +1867,13 @@ void QTPFS::PathSearch::TracePath(IPath* path) {
 
 		// ensure the starting quad is shared with other path searches.
 		if (tmpNode != nullptr) {
-			assert( !isPresent(points, *tmpNode) );
+			assert( !isPresent(fwdPoints, *tmpNode) && !isPresent(bwdPoints, *tmpNode) );
 
-			points.emplace_front(float3()
+			fwdPoints.emplace_back(float3()
 					, tmpNode->GetIndex() | ONLY_NODE_ID_MASK
 					, tmpNode->nodeNumber
 					, tmpNode->xmin, tmpNode->zmin
 					, tmpNode->xmax, tmpNode->zmax);
-			// LOG("%s: [%d] tgtNode=%d point ", __func__, SearchThreadData::SEARCH_FORWARD
-			// 		, tmpNode->GetIndex());
 			nodesWithoutPoints++;
 			boundaryMins.x = std::min(boundaryMins.x, float(tmpNode->xmin*SQUARE_SIZE));
 			boundaryMins.z = std::min(boundaryMins.z, float(tmpNode->zmin*SQUARE_SIZE));
@@ -2043,22 +1891,15 @@ void QTPFS::PathSearch::TracePath(IPath* path) {
 				assert(nn0->GetNeighborRelation(nn1) != 0);
 			}
 			#endif
-
-			// if ((searchID == 7340095 || searchID == 10485810) /*&& pathOwner != nullptr && pathOwner->id == 30809 */){
-			// 	LOG("%s: last goodRecord %d [%x] g=%d (%d,%d)-(%d,%d) [%f,%f]", __func__
-			// 		, tmpNode->index, tmpNode->nodeNumber
-			// 		, int(!tmpNode->isNodeBad())
-			// 		, tmpNode->xmin, tmpNode->zmin, tmpNode->xmax, tmpNode->zmax
-			// 		, tmpNode->selectedNetpoint.x, tmpNode->selectedNetpoint.y
-			// 		);
-			// }
 		}
 	}
 
+	const size_t totalPoints = fwdPoints.size() + bwdPoints.size();
+
 	// if source equals target, we need only two points
-	if (!points.empty()) {
-		path->AllocPoints(points.size() + (-nodesWithoutPoints) + 2);
-		path->AllocNodes(points.size());
+	if (totalPoints > 0) {
+		path->AllocPoints(totalPoints + (-nodesWithoutPoints) + 2);
+		path->AllocNodes(totalPoints);
 
 		path->SetBoundingBox(boundaryMins, boundaryMaxs);
 	} else {
@@ -2079,12 +1920,12 @@ void QTPFS::PathSearch::TracePath(IPath* path) {
 	float pathDist = 0.f;
 	float3 lastPoint(fwd.srcPoint);
 
-	for (TracePoint& curPoint : points) {
+	auto emitTracePoint = [&](TracePoint& curPoint) {
 		int nodePointIndex = -1;
 		float3& point   = curPoint.point;
 		uint32_t nodeId = curPoint.nodeId;
 
-		if ( (nodeId & ONLY_NODE_ID_MASK) == 0 ){
+		if ((nodeId & ONLY_NODE_ID_MASK) == 0) {
 			assert(point != ZeroVector);
 			assert(point.y == 0.f);
 			pathDist += point.distance2D(lastPoint);
@@ -2095,11 +1936,6 @@ void QTPFS::PathSearch::TracePath(IPath* path) {
 			path->SetPoint(pointIndex++, point);
 
 			lastPoint = point;
-		// { bool printMoveInfo = (selectedUnitsHandler.selectedUnits.size() == 1)
-		// 					&& (selectedUnitsHandler.selectedUnits.find(path->GetOwner()->id) != selectedUnitsHandler.selectedUnits.end());
-		// 	if (printMoveInfo) {
-		// 		LOG("%s: setting point %d (%f, %f, %f)", __func__, nodePointIndex, point.x, point.y, point.z);
-		// 	}}
 		}
 
 		assert( !isPresent(path->GetNodeList(), curPoint) );
@@ -2131,24 +1967,14 @@ void QTPFS::PathSearch::TracePath(IPath* path) {
 		}
 		#endif
 
-		// if ((searchID == 7340095 || searchID == 10485810) /*&& pathOwner != nullptr && pathOwner->id == 30809 */){
-		// 	auto* curNode = &path->GetNode(nodeIndex);
-		// 	LOG("%s: traceNode %d [%x] g=%d (%d,%d)-(%d,%d) [%f,%f] [b? %d]", __func__
-		// 		, curNode->nodeId, curNode->nodeNumber
-		// 		, int(!curNode->badNode)
-		// 		, curNode->xmin, curNode->zmin, curNode->xmax, curNode->zmax
-		// 		, curNode->netPoint.x, curNode->netPoint.y
-		// 		, int(curPoint.isBad)
-		// 		);
-		// }
-
 		nodeIndex++;
-		// LOG("%s: tgtNode=%d point (%f, %f, %f)", __func__
-		// 		, nodeId, point.x, point.y, point.z);
-	}
+	};
 
-	//assert(path->NumPoints() - path->GetNodeList().size() == 1 + (-nodesWithoutPoints));
-	
+	for (auto it = fwdPoints.rbegin(); it != fwdPoints.rend(); ++it)
+		emitTracePoint(*it);
+	for (auto& curPoint : bwdPoints)
+		emitTracePoint(curPoint);
+
 	uint32_t repathIndex = 0;
 	// Unowned paths do not allow repaths - they always perform a full path search.
 	if (!haveFullPath && pathOwner != nullptr) {
@@ -2162,30 +1988,29 @@ void QTPFS::PathSearch::TracePath(IPath* path) {
 			float maxDist = pathDist - (minRepathLength/4);
 			float minDist = (minRepathLength/4);
 
-			for (auto it = points.rbegin(); it != points.rend(); ++it) {
-				TracePoint& curPoint = *it;
-
-				if ( (curPoint.nodeId & ONLY_NODE_ID_MASK) != 0 )
-					continue;
+			auto checkRepathPoint = [&](const TracePoint& curPoint) -> bool {
+				if ((curPoint.nodeId & ONLY_NODE_ID_MASK) != 0)
+					return true;
 				if (curPoint.dist > maxDist) // too close to end
-					continue;
+					return true;
 				if (curPoint.dist < minDist) // too close to beginning
-					break;
+					return false;
 				if (repathIndex != 0 && curPoint.dist < halfWay) // try to get point close to the middle.
-					break;
+					return false;
 				// prevent a repath being triggered immediately when the first two points are taken immediately.
 				if (curPoint.index <= 2)
-					break;
+					return false;
 
 				repathIndex = curPoint.index;
-			}
-		}
+				return true;
+			};
 
-		// if ((searchID == 7340095 || searchID == 10485810) /*&& pathOwner != nullptr && pathOwner->id == 30809 */){
-		// 	LOG("%s: repathIndex=%d pathIsBigEnoughForRepath=%d min=%f pathDist=%f path=%d last=%d", __func__
-		// 			, repathIndex, int(pathIsBigEnoughForRepath), minRepathLength, pathDist
-		// 			, path->GetID(), int(points.size()-1));
-		// }
+			bool keepScanning = true;
+			for (auto it = bwdPoints.rbegin(); it != bwdPoints.rend() && keepScanning; ++it)
+				keepScanning = checkRepathPoint(*it);
+			for (auto it = fwdPoints.begin(); it != fwdPoints.end() && keepScanning; ++it)
+				keepScanning = checkRepathPoint(*it);
+		}
 	}
 
 	// set the first (0) and last (N - 1) waypoint
@@ -2193,17 +2018,6 @@ void QTPFS::PathSearch::TracePath(IPath* path) {
 	path->SetTargetPoint(fwd.tgtPoint);
 	path->SetGoalPosition(goalPos);
 	path->SetRepathTriggerIndex(repathIndex);
-
-		// 	if ((searchID == 7340095 || searchID == 10485810) /*&& pathOwner != nullptr && pathOwner->id == 30809 */){
-		// 	LOG("%s: repathIndex=%d path=%d last=%d", __func__
-		// 			, path->GetRepathTriggerIndex()
-		// 			, path->GetID(), int(points.size()-1));
-		// 	LOG("%s: fwd.srcPoint(%f,%f,%f) fwd.tgtPoint(%f,%f,%f) goalPos(%f,%f,%f)", __func__
-		// 			, fwd.srcPoint.x, fwd.srcPoint.y, fwd.srcPoint.z
-		// 			, fwd.tgtPoint.x, fwd.tgtPoint.y, fwd.tgtPoint.z
-		// 			, goalPos.x, goalPos.y, goalPos.z
-		// 			);
-		// }
 
 	assert(fwd.srcPoint != ZeroVector);
 	assert(fwd.tgtPoint != ZeroVector);
@@ -2281,8 +2095,6 @@ bool QTPFS::PathSearch::SmoothPathIter(IPath* path) {
 		assert(nn1->GetNeighborRelation(nn0) != 0);
 		assert(nn0->GetNeighborRelation(nn1) != 0);
 		assert(ni < path->NumPoints());
-
-		const unsigned int ngbRel = nn0->GetNeighborRelation(nn1);
 
 		const float3 p0 = path->GetPoint(ni    );
 		const float3 p1 = path->GetPoint(ni - 1);
@@ -2469,25 +2281,16 @@ int QTPFS::PathSearch::SmoothPathPoints(const INode* nn0, const INode* nn1, cons
 	RECOIL_DETAILED_TRACY_ZONE;
 	float3 pi = ZeroVector;
 
-	const unsigned int ngbRel = nn0->GetNeighborRelation(nn1);
-
-	// check if we can reduce the angle between segments
-	// p0-p1 and p1-p2 (ideally to zero degrees, making
-	// p0-p2 a straight line) without causing either of
-	// the segments to cross into other nodes
-	//
-	// p1 always lies on the node to the right and/or to
-	// the bottom of the shared edge between p0 and p2,
-	// and we move it along the edge-dimension (x or z)
-	// between [xmin, xmax] or [zmin, zmax]
 	const float3 p1p0 = (p1 - p0).SafeNormalize();
 	const float3 p2p1 = (p2 - p1).SafeNormalize();
-	const float3 p2p0 = (p2 - p0).SafeNormalize();
 	const float   dot = p1p0.dot(p2p1);
 
 	// if segments are already nearly parallel, skip
 	if (dot >= 0.995f)
 		return 0;
+
+	const unsigned int ngbRel = nn0->GetNeighborRelation(nn1);
+	const float3 p2p0 = (p2 - p0).SafeNormalize();
 
 	// figure out if p1 is on a horizontal or a vertical edge
 	// (if both of these are true, it is in fact in a corner)

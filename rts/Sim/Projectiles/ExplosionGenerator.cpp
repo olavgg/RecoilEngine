@@ -25,6 +25,7 @@
 #include "Rendering/Env/Particles/Classes/WakeProjectile.h"
 #include "Rendering/Env/Particles/Classes/WreckProjectile.h"
 
+#include "Sim/Misc/GlobalSynced.h"
 #include "Sim/Misc/LosHandler.h"
 #include "Sim/Projectiles/ProjectileHandler.h"
 #include "Sim/Projectiles/ProjectileMemPool.h"
@@ -360,6 +361,16 @@ IExplosionGenerator* CExplosionGeneratorHandler::GetGenerator(unsigned int expGe
 	return explosionGenerators[expGenID];
 }
 
+bool CExplosionGeneratorHandler::CanSkipWhenSaturated(unsigned int expGenID) const
+{
+	if (expGenID == EXPGEN_ID_INVALID)
+		return true;
+	if (expGenID >= explosionGenerators.size())
+		return explosionGenerators[EXPGEN_ID_FALLBACK]->CanSkipWhenSaturated();
+
+	return explosionGenerators[expGenID]->CanSkipWhenSaturated();
+}
+
 bool CExplosionGeneratorHandler::GenExplosion(
 	unsigned int expGenID,
 	const float3& pos,
@@ -376,6 +387,24 @@ bool CExplosionGeneratorHandler::GenExplosion(
 
 	if (expGen == nullptr)
 		return false;
+
+	// Unsynced mass-explosion storm guard: shed small off-screen or saturated-pool CEGs during
+	// chain-detonation storms while preserving visible on-screen impacts and large blasts.
+	if (!withMutex && radius < 200.0f) {
+		static int lastBurstFrame = -1;
+		static int burstCount = 0;
+		const int curFrame = gs->frameNum;
+		if (curFrame != lastBurstFrame) {
+			lastBurstFrame = curFrame;
+			burstCount = 0;
+		}
+		if (burstCount >= 96) {
+			const bool offScreen = (camera != nullptr && !camera->InView(pos, std::max(radius, 128.0f)));
+			if (offScreen || (burstCount >= 192 && projectileHandler.GetParticleSaturation(false) >= 0.85f))
+				return true; // keep synced Spring.SpawnCEG return value deterministic
+		}
+		++burstCount;
+	}
 
 	return expGen->Explosion(
 		pos,
@@ -661,14 +690,15 @@ bool CStdExplosionGenerator::Explosion(
 
 
 
-void CCustomExplosionGenerator::ExecuteExplosionCode(const char* code, float damage, char* instance, int spawnIndex, const float3& dir)
+void CCustomExplosionGenerator::ExecuteExplosionCode(const char* code, float damage, char* instance, int spawnIndex, const float3& dir, bool usesBuffer)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
 	float val = 0.0f;
 	float buffer[16];
 	void* ptr = nullptr;
 
-	std::memset(&buffer[0], 0, sizeof(buffer));
+	if (usesBuffer)
+		std::memset(&buffer[0], 0, sizeof(buffer));
 
 	for (;;) {
 		switch (*(code++)) {
@@ -1021,6 +1051,25 @@ bool CCustomExplosionGenerator::Load(CExplosionGeneratorHandler* handler, const 
 		psi.code.resize(code.size());
 		copy(code.begin(), code.end(), psi.code.begin());
 
+		psi.usesBuffer = false;
+		for (const char* p = psi.code.data();;) {
+			const char op = *p++;
+			if (op == OP_END)
+				break;
+			if (op == OP_MULTIPLY || op == OP_ADDBUFF || op == OP_POWBUFF) {
+				psi.usesBuffer = true;
+				break;
+			}
+			switch (op) {
+				case OP_STOREI:
+				case OP_STOREF:   p += 3; break;
+				case OP_LOADP:    p += sizeof(void*); break;
+				case OP_STOREP:
+				case OP_DIR:      p += 2; break;
+				default:          p += 4; break;
+			}
+		}
+
 		expGenParams.projectiles.push_back(psi);
 	}
 
@@ -1039,15 +1088,18 @@ bool CCustomExplosionGenerator::Load(CExplosionGeneratorHandler* handler, const 
 	}
 
 	expGenParams.useDefaultExplosions = expTable.GetBool("useDefaultExplosions", false);
+	skipWhenSaturated = (expGenParams.groundFlash.ttl <= 0 || expGenParams.groundFlash.flashSize <= 1.0f) && !expGenParams.useDefaultExplosions;
 	return true;
 }
 
 bool CCustomExplosionGenerator::Reload(CExplosionGeneratorHandler* handler, const char* tag) {
 	RECOIL_DETAILED_TRACY_ZONE;
 	const ExpGenParams oldParams = expGenParams;
+	const bool oldSkipWhenSaturated = skipWhenSaturated;
 
 	if (!Load(handler, tag)) {
 		expGenParams = oldParams;
+		skipWhenSaturated = oldSkipWhenSaturated;
 		return false;
 	}
 
@@ -1065,12 +1117,13 @@ bool CCustomExplosionGenerator::Explosion(
 	bool withMutex
 ) {
 	RECOIL_DETAILED_TRACY_ZONE;
+
 	unsigned int flags = GetFlagsFromHeight(pos.y, CGround::GetHeightReal(pos.x, pos.z));
 
 	auto* hitWeapon = hitObject.GetTyped<CWeapon>();
 
 	const bool   unitCollision = hitObject.HasStored<CUnit>();
-	const bool shieldCollision = (dynamic_cast<CPlasmaRepulser*>(hitWeapon) != nullptr);
+	const bool shieldCollision = (hitWeapon != nullptr && dynamic_cast<CPlasmaRepulser*>(hitWeapon) != nullptr);
 	const bool groundExplosion = ((flags & CEG_SPWF_GROUND) != 0);
 
 	flags |= (CEG_SPWF_UNIT    * (    unitCollision));
@@ -1090,6 +1143,9 @@ bool CCustomExplosionGenerator::Explosion(
 		assert(Threading::IsMainThread() || Threading::IsGameLoadThread());
 	}
 
+	if (skipWhenSaturated && projectileHandler.GetParticleSaturation(false) > 1.0f)
+		return true;
+
 	for (int a = 0; a < spawnInfo.size(); a++) {
 		const ProjectileSpawnInfo& psi = spawnInfo[a];
 
@@ -1103,7 +1159,7 @@ bool CCustomExplosionGenerator::Explosion(
 
 		for (unsigned int c = 0; c < psi.count; c++) {
 			CExpGenSpawnable* projectile = CExpGenSpawnable::CreateSpawnable(psi.spawnableID);
-			ExecuteExplosionCode(&psi.code[0], damage, (char*) projectile, c, dir);
+			ExecuteExplosionCode(&psi.code[0], damage, (char*) projectile, c, dir, psi.usesBuffer);
 			projectile->Init(owner, pos);
 		}
 	}

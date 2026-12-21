@@ -39,6 +39,7 @@
 #include "Sim/Weapons/Weapon.h"
 #include "System/EventHandler.h"
 #include "System/SpringMath.h"
+#include "System/TimeProfiler.h"
 #include "System/Sound/ISoundChannels.h"
 
 #include "System/Misc/TracyDefs.h"
@@ -78,7 +79,7 @@ void CGameHelper::Update()
 		if (attackee == nullptr)
 			continue;
 
-		attackee->DoDamage(wd.damage, wd.impulse, attacker, wd.weaponID, wd.projectileID);
+		attackee->DoDamageScalar(wd.baseDamage, wd.paralyzeDamageTime, wd.impulse, attacker, wd.weaponID, wd.projectileID);
 	}
 
 	waitingDamages[wdIdx].clear();
@@ -126,9 +127,6 @@ void CGameHelper::DoExplosionDamage(
 	const LocalModelPiece* lhp = unit->GetLastHitPiece(gs->frameNum);
 	const CollisionVolume* vol = unit->GetCollisionVolume(lhp);
 
-	const float3& lhpPos = (lhp != nullptr && vol == lhp->GetCollisionVolume())? lhp->GetAbsolutePos(): ZeroVector;
-	const float3& volPos = vol->GetWorldSpacePos(unit, lhpPos);
-
 	// linear damage falloff with distance
 	const float expDist = (expRadius != 0.0f) ? vol->GetPointSurfaceDistance(unit, lhp, expPos) : 0.0f;
 	const float expRim = expDist * expEdgeEffect;
@@ -136,6 +134,9 @@ void CGameHelper::DoExplosionDamage(
 	// return early if (distance > radius)
 	if (expDist > expRadius)
 		return;
+
+	const float3& lhpPos = (lhp != nullptr && vol == lhp->GetCollisionVolume())? lhp->GetAbsolutePos(): ZeroVector;
+	const float3& volPos = vol->GetWorldSpacePos(unit, lhpPos);
 
 	// expEdgeEffect should be in [0, 1], so expRadius >= expDist >= expDist*expEdgeEffect
 	assert(expRadius >= expRim);
@@ -158,17 +159,18 @@ void CGameHelper::DoExplosionDamage(
 	// on unit->radius, so the DoDamage() iteration will
 	// include units that should not be touched)
 
-	const float3 impulseDir = (volPos - expPos).SafeNormalize();
-	const float3 expImpulse = impulseDir * modImpulseScale;
+	const float3 expImpulse = (modImpulseScale != 0.0f)
+		? ((volPos - expPos).SafeNormalize() * modImpulseScale)
+		: ZeroVector;
 
-	DamageArray expDamages = damages * expDistanceMod;
+	const float baseDamage = damages.Get(unit->armorType) * expDistanceMod;
 
 	if (expDist < (expSpeed * DIRECT_EXPLOSION_DAMAGE_SPEED_SCALE)) {
 		// damage directly
-		unit->DoDamage(expDamages, expImpulse, owner, weaponDefID, projectileID);
+		unit->DoDamageScalar(baseDamage, damages.paralyzeDamageTime, expImpulse, owner, weaponDefID, projectileID);
 	} else {
 		// damage later
-		waitingDamages[(gs->frameNum + int(expDist / expSpeed) - (DIRECT_EXPLOSION_DAMAGE_SPEED_SCALE - 1)) & (waitingDamages.size() - 1)].emplace_back(std::move(expDamages), expImpulse, ((owner != nullptr)? owner->id: -1), unit->id, weaponDefID, projectileID);
+		waitingDamages[(gs->frameNum + int(expDist / expSpeed) - (DIRECT_EXPLOSION_DAMAGE_SPEED_SCALE - 1)) & (waitingDamages.size() - 1)].emplace_back(baseDamage, damages.paralyzeDamageTime, expImpulse, ((owner != nullptr)? owner->id: -1), unit->id, weaponDefID, projectileID);
 	}
 }
 
@@ -188,14 +190,14 @@ void CGameHelper::DoExplosionDamage(
 	const LocalModelPiece* lhp = feature->GetLastHitPiece(gs->frameNum);
 	const CollisionVolume* vol = feature->GetCollisionVolume(lhp);
 
-	const float3& lhpPos = (lhp != nullptr && vol == lhp->GetCollisionVolume())? lhp->GetAbsolutePos(): ZeroVector;
-	const float3& volPos = vol->GetWorldSpacePos(feature, lhpPos);
-
 	const float expDist = (expRadius != 0.0f) ? vol->GetPointSurfaceDistance(feature, nullptr, expPos) : 0.0f;
 	const float expRim = expDist * expEdgeEffect;
 
 	if (expDist > expRadius)
 		return;
+
+	const float3& lhpPos = (lhp != nullptr && vol == lhp->GetCollisionVolume())? lhp->GetAbsolutePos(): ZeroVector;
+	const float3& volPos = vol->GetWorldSpacePos(feature, lhpPos);
 
 	assert(expRadius >= expRim);
 
@@ -205,10 +207,11 @@ void CGameHelper::DoExplosionDamage(
 	;
 	const float modImpulseScale = CalcImpulseScale(damages, expDistanceMod);
 
-	const float3 impulseDir = (volPos - expPos).SafeNormalize();
-	const float3 expImpulse = impulseDir * modImpulseScale;
+	const float3 expImpulse = (modImpulseScale != 0.0f)
+		? ((volPos - expPos).SafeNormalize() * modImpulseScale)
+		: ZeroVector;
 
-	feature->DoDamage(damages * expDistanceMod, expImpulse, owner, weaponDefID, projectileID);
+	feature->DoDamageScalar(damages.GetDefault() * expDistanceMod, damages.paralyzeDamageTime, expImpulse, owner, weaponDefID, projectileID);
 }
 
 
@@ -222,6 +225,22 @@ void CGameHelper::DamageObjectsInExplosionRadius(
 	static std::vector<CUnit*> unitCache;
 	static std::vector<CFeature*> featureCache;
 
+	struct ExplUnitEval {
+		float3 origPos;
+		float3 expImpulse;
+		float expDist;
+		float baseDamage;
+		uint8_t mode; // 0 = skip (out of range / ignored), 1 = apply precomputed, 2 = serial fallback
+	};
+	struct ExplFeatEval {
+		float3 origPos;
+		float3 expImpulse;
+		float baseDamage;
+		uint8_t mode; // 0 = skip, 1 = apply precomputed, 2 = serial fallback
+	};
+	static std::vector<ExplUnitEval> unitEvalCache;
+	static std::vector<ExplFeatEval> featEvalCache;
+
 	const unsigned int oldNumUnits = unitCache.size();
 	const unsigned int oldNumFeatures = featureCache.size();
 
@@ -229,6 +248,8 @@ void CGameHelper::DamageObjectsInExplosionRadius(
 
 	const unsigned int newNumUnits = unitCache.size();
 	const unsigned int newNumFeatures = featureCache.size();
+	const unsigned int countUnits = newNumUnits - oldNumUnits;
+	const unsigned int countFeatures = newNumFeatures - oldNumFeatures;
 
 	// damage all units within the explosion radius
 	// NOTE:
@@ -236,19 +257,142 @@ void CGameHelper::DamageObjectsInExplosionRadius(
 	//   which would overwrite our object cache if we did
 	//   not keep track of end-markers --> certain objects
 	//   would not be damaged AT ALL (!)
-	for (unsigned int n = oldNumUnits; n < newNumUnits; n++)
-		DoExplosionDamage(unitCache[n], params.owner, params.pos, expRad, params.explosionSpeed, params.edgeEffectiveness, params.ignoreOwner, params.damages, weaponDefID, params.projectileID);
+	if (countUnits >= 24 && !ThreadPool::IsInMultiThreadedSection()) {
+		const size_t oldEval = unitEvalCache.size();
+		unitEvalCache.resize(oldEval + countUnits);
+		const int curFrame = gs->frameNum;
+		const float3 expPos = params.pos;
+		const float expEdgeEffect = params.edgeEffectiveness;
+		const bool ignoreOwner = params.ignoreOwner;
+		const CUnit* owner = params.owner;
+		const DamageArray& damages = params.damages;
+
+		for_mt_chunk(0, static_cast<int>(countUnits), [&](const int idx) {
+			CUnit* unit = unitCache[oldNumUnits + static_cast<unsigned int>(idx)];
+			ExplUnitEval& out = unitEvalCache[oldEval + static_cast<size_t>(idx)];
+			if (ignoreOwner && (unit == owner)) {
+				out.mode = 0;
+				return;
+			}
+			const LocalModelPiece* lhp = unit->GetLastHitPiece(curFrame);
+			const CollisionVolume* vol = unit->GetCollisionVolume(lhp);
+			if (lhp != nullptr && (unit->collisionVolume).DefaultToPieceTree()) [[unlikely]] {
+				out.mode = 2;
+				return;
+			}
+			const float expDist = (expRad != 0.0f) ? vol->GetPointSurfaceDistance(unit, lhp, expPos) : 0.0f;
+			if (expDist > expRad) {
+				out.mode = 0;
+				return;
+			}
+			const float expRim = expDist * expEdgeEffect;
+			const float expDistanceMod = (expEdgeEffect == 1.0f || expDist < 1.0f)
+				? 1.0f
+				: (expRad + 0.001f - expDist) / (expRad + 0.001f - expRim);
+			const float modImpulseScale = CalcImpulseScale(damages, expDistanceMod);
+			out.origPos = unit->pos;
+			out.expDist = expDist;
+			out.baseDamage = damages.Get(unit->armorType) * expDistanceMod;
+			if (modImpulseScale != 0.0f) {
+				const float3 volPos = vol->GetWorldSpacePos(unit, ZeroVector);
+				out.expImpulse = (volPos - expPos).SafeNormalize() * modImpulseScale;
+			} else {
+				out.expImpulse = ZeroVector;
+			}
+			out.mode = 1;
+		}, 1, 8);
+
+		const float directDistLimit = params.explosionSpeed * DIRECT_EXPLOSION_DAMAGE_SPEED_SCALE;
+		// Snapshot to a local copy before calling Lua-triggering damage so nested SpawnExplosion
+		// calls cannot overwrite or reallocate unitEvalCache out from under this loop.
+		std::vector<ExplUnitEval> localUnitEvals(unitEvalCache.begin() + oldEval, unitEvalCache.end());
+		unitEvalCache.resize(oldEval);
+		for (unsigned int i = 0; i < countUnits; ++i) {
+			const ExplUnitEval ev = localUnitEvals[i];
+			if (ev.mode == 0)
+				continue;
+			CUnit* unit = unitCache[oldNumUnits + i];
+			if (ev.mode == 2 || unit->pos != ev.origPos) [[unlikely]] {
+				DoExplosionDamage(unit, params.owner, params.pos, expRad, params.explosionSpeed, params.edgeEffectiveness, params.ignoreOwner, params.damages, weaponDefID, params.projectileID);
+				continue;
+			}
+			if (ev.expDist < directDistLimit) {
+				unit->DoDamageScalar(ev.baseDamage, params.damages.paralyzeDamageTime, ev.expImpulse, params.owner, weaponDefID, params.projectileID);
+			} else {
+				waitingDamages[(gs->frameNum + int(ev.expDist / params.explosionSpeed) - (DIRECT_EXPLOSION_DAMAGE_SPEED_SCALE - 1)) & (waitingDamages.size() - 1)].emplace_back(
+					ev.baseDamage, params.damages.paralyzeDamageTime, ev.expImpulse, ((params.owner != nullptr)? params.owner->id: -1), unit->id, weaponDefID, params.projectileID
+				);
+			}
+		}
+	} else {
+		for (unsigned int n = oldNumUnits; n < newNumUnits; n++)
+			DoExplosionDamage(unitCache[n], params.owner, params.pos, expRad, params.explosionSpeed, params.edgeEffectiveness, params.ignoreOwner, params.damages, weaponDefID, params.projectileID);
+	}
 
 	unitCache.resize(oldNumUnits);
 
 	// damage all features within the explosion radius
-	for (unsigned int n = oldNumFeatures; n < newNumFeatures; n++)
-		DoExplosionDamage(featureCache[n], params.owner, params.pos, expRad, params.edgeEffectiveness, params.damages, weaponDefID, params.projectileID);
+	if (countFeatures >= 24 && !ThreadPool::IsInMultiThreadedSection()) {
+		const size_t oldEval = featEvalCache.size();
+		featEvalCache.resize(oldEval + countFeatures);
+		const int curFrame = gs->frameNum;
+		const float3 expPos = params.pos;
+		const float expEdgeEffect = params.edgeEffectiveness;
+		const DamageArray& damages = params.damages;
+
+		for_mt_chunk(0, static_cast<int>(countFeatures), [&](const int idx) {
+			CFeature* feature = featureCache[oldNumFeatures + static_cast<unsigned int>(idx)];
+			ExplFeatEval& out = featEvalCache[oldEval + static_cast<size_t>(idx)];
+			const LocalModelPiece* lhp = feature->GetLastHitPiece(curFrame);
+			const CollisionVolume* vol = feature->GetCollisionVolume(lhp);
+			if (lhp != nullptr && (feature->collisionVolume).DefaultToPieceTree()) [[unlikely]] {
+				out.mode = 2;
+				return;
+			}
+			const float expDist = (expRad != 0.0f) ? vol->GetPointSurfaceDistance(feature, nullptr, expPos) : 0.0f;
+			if (expDist > expRad) {
+				out.mode = 0;
+				return;
+			}
+			const float expRim = expDist * expEdgeEffect;
+			const float expDistanceMod = (expEdgeEffect == 1.0f || expDist < 1.0f)
+				? 1.0f
+				: (expRad + 0.001f - expDist) / (expRad + 0.001f - expRim);
+			const float modImpulseScale = CalcImpulseScale(damages, expDistanceMod);
+			out.origPos = feature->pos;
+			out.baseDamage = damages.GetDefault() * expDistanceMod;
+			if (modImpulseScale != 0.0f) {
+				const float3 volPos = vol->GetWorldSpacePos(feature, ZeroVector);
+				out.expImpulse = (volPos - expPos).SafeNormalize() * modImpulseScale;
+			} else {
+				out.expImpulse = ZeroVector;
+			}
+			out.mode = 1;
+		}, 1, 8);
+
+		std::vector<ExplFeatEval> localFeatEvals(featEvalCache.begin() + oldEval, featEvalCache.end());
+		featEvalCache.resize(oldEval);
+		for (unsigned int i = 0; i < countFeatures; ++i) {
+			const ExplFeatEval ev = localFeatEvals[i];
+			if (ev.mode == 0)
+				continue;
+			CFeature* feature = featureCache[oldNumFeatures + i];
+			if (ev.mode == 2 || feature->pos != ev.origPos) [[unlikely]] {
+				DoExplosionDamage(feature, params.owner, params.pos, expRad, params.edgeEffectiveness, params.damages, weaponDefID, params.projectileID);
+				continue;
+			}
+			feature->DoDamageScalar(ev.baseDamage, params.damages.paralyzeDamageTime, ev.expImpulse, params.owner, weaponDefID, params.projectileID);
+		}
+	} else {
+		for (unsigned int n = oldNumFeatures; n < newNumFeatures; n++)
+			DoExplosionDamage(featureCache[n], params.owner, params.pos, expRad, params.edgeEffectiveness, params.damages, weaponDefID, params.projectileID);
+	}
 
 	featureCache.resize(oldNumFeatures);
 }
 
 void CGameHelper::Explosion(const CExplosionParams& params) {
+	SCOPED_TIMER("Sim::Projectiles::Col::Explosion");
 	RECOIL_DETAILED_TRACY_ZONE;
 	const DamageArray& damages = params.damages;
 
@@ -301,7 +445,10 @@ void CGameHelper::Explosion(const CExplosionParams& params) {
 			);
 		}
 	} else {
-		DamageObjectsInExplosionRadius(params, damageAOE, weaponDefID);
+		{
+			SCOPED_TIMER("Sim::Projectiles::Col::ExplDmg");
+			DamageObjectsInExplosionRadius(params, damageAOE, weaponDefID);
+		}
 
 		// deform the map if the explosion was above-ground
 		// (but had large enough radius to touch the ground)
@@ -319,6 +466,7 @@ void CGameHelper::Explosion(const CExplosionParams& params) {
 	}
 
 	if (!noGfx) {
+		SCOPED_TIMER("Sim::Projectiles::Col::ExplCEG");
 		explGenHandler.GenExplosion(
 			explosionID,
 			params.pos,
@@ -655,7 +803,8 @@ namespace {
 
 
 
-size_t CGameHelper::GenerateWeaponTargets(const CWeapon* weapon, const CUnit* avoidUnit, std::vector<std::pair<float, CUnit*>>& targets)
+template<bool useMT, typename TargetVec>
+static size_t GenerateWeaponTargetsImpl(int threadNum, const CWeapon* weapon, const CUnit* avoidUnit, TargetVec& targets)
 {
 	const CUnit*  weaponOwner = weapon->owner;
 	const CUnit* lastAttacker = ((weaponOwner->lastAttackFrame + 200) <= gs->frameNum) ? weaponOwner->lastAttacker : nullptr;
@@ -693,13 +842,15 @@ size_t CGameHelper::GenerateWeaponTargets(const CWeapon* weapon, const CUnit* av
 	if (!quadField.MayHaveEnemyUnits(ownerPos, scanRadius, weaponOwner->allyteam))
 		return 0;
 
-	// copy on purpose since the below calls lua
+	// copy on purpose since the below may call lua in non-MT mode
 	QuadFieldQuery qfQuery;
+	if constexpr (useMT)
+		qfQuery.threadOwner = threadNum;
 	quadField.GetQuads(qfQuery, ownerPos, scanRadius);
 
 	targets.reserve(32);
 
-	const int tempNum = gs->GetTempNum();
+	const int tempNum = useMT ? gs->GetMtTempNum(threadNum) : gs->GetTempNum();
 
 	for (int t = 0; t < teamHandler.ActiveAllyTeams(); ++t) {
 		if (teamHandler.Ally(weaponOwner->allyteam, t))
@@ -709,13 +860,15 @@ size_t CGameHelper::GenerateWeaponTargets(const CWeapon* weapon, const CUnit* av
 			const std::vector<CUnit*>& allyTeamUnits = quadField.GetQuad(qi).teamUnits[t];
 
 			for (CUnit* targetUnit: allyTeamUnits) {
-				if (targetUnit->tempNum == tempNum)
-					continue;
-
-				targetUnit->tempNum = tempNum;
-
-				if (!weapon->TestTarget(testPos, SWeaponTarget(targetUnit)))
-					continue;
+				if constexpr (useMT) {
+					if (targetUnit->mtTempNum[threadNum] == tempNum)
+						continue;
+					targetUnit->mtTempNum[threadNum] = tempNum;
+				} else {
+					if (targetUnit->tempNum == tempNum)
+						continue;
+					targetUnit->tempNum = tempNum;
+				}
 
 				const unsigned short targetLOSState = targetUnit->losStatus[weaponOwner->allyteam];
 
@@ -735,6 +888,9 @@ size_t CGameHelper::GenerateWeaponTargets(const CWeapon* weapon, const CUnit* av
 				const float sqDist2D = ownerPos.SqDistance2D(targetPos);
 
 				if (sqDist2D > Square(modRange))
+					continue;
+
+				if (!weapon->TestTarget(testPos, SWeaponTarget(targetUnit)))
 					continue;
 
 				const float3 worldTargetDir = (targetPos - ownerPos).SafeNormalize();
@@ -760,9 +916,10 @@ size_t CGameHelper::GenerateWeaponTargets(const CWeapon* weapon, const CUnit* av
 					if (paralyzer && targetUnit->paralyzeDamage > (modInfo.paralyzeOnMaxHealth? targetUnit->maxHealth: targetUnit->health))
 						targetPriority *= tgtPriorityMults[5];
 
-					if (weapon->hasTargetWeight)
-						targetPriority *= weapon->TargetWeight(targetUnit);
-
+					if constexpr (!useMT) {
+						if (weapon->hasTargetWeight)
+							targetPriority *= weapon->TargetWeight(targetUnit);
+					}
 				} else {
 					targetPriority *= (secDamage + 10000.0f);
 				}
@@ -774,21 +931,40 @@ size_t CGameHelper::GenerateWeaponTargets(const CWeapon* weapon, const CUnit* av
 					targetPriority *= tgtPriorityMults[(targetUnit == lastAttacker) * 4];
 				}
 
-				const bool allowTarget = eventHandler.AllowWeaponTarget(weaponOwner->id, targetUnit->id, weapon->weaponNum, weaponDef->id, &targetPriority);
+				if constexpr (!useMT) {
+					const bool allowTarget = eventHandler.AllowWeaponTarget(weaponOwner->id, targetUnit->id, weapon->weaponNum, weaponDef->id, &targetPriority);
 
-				// Lua call may have changed tempNum, so needs to be set again
-				targetUnit->tempNum = tempNum;
+					// Lua call may have changed tempNum, so needs to be set again
+					targetUnit->tempNum = tempNum;
 
-				if (!allowTarget)
-					continue;
+					if (!allowTarget)
+						continue;
+				}
 
-				targets.emplace_back(targetPriority, targetUnit);
+				if constexpr (useMT) {
+					targets.push_back({targetPriority, static_cast<uint32_t>(targets.size()), targetUnit});
+				} else {
+					targets.emplace_back(targetPriority, targetUnit);
+				}
 			}
 		}
 	}
 
-	std::stable_sort(targets.begin(), targets.end(), [](const std::pair<float, CUnit*>& a, const std::pair<float, CUnit*>& b) { return (a.first < b.first); });
+	if constexpr (!useMT) {
+		std::stable_sort(targets.begin(), targets.end(), [](const std::pair<float, CUnit*>& a, const std::pair<float, CUnit*>& b) { return (a.first < b.first); });
+	}
 	return (targets.size());
+}
+
+size_t CGameHelper::GenerateWeaponTargets(const CWeapon* weapon, const CUnit* avoidUnit, std::vector<std::pair<float, CUnit*>>& targets)
+{
+	return GenerateWeaponTargetsImpl<false>(0, weapon, avoidUnit, targets);
+}
+
+size_t CGameHelper::GenerateWeaponTargetsMT(int threadNum, const CWeapon* weapon, const CUnit* avoidUnit, std::vector<WeaponTargetCand>& targets)
+{
+	assert(!weapon->hasTargetWeight);
+	return GenerateWeaponTargetsImpl<true>(threadNum, weapon, avoidUnit, targets);
 }
 
 

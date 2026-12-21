@@ -1,6 +1,8 @@
 #ifndef COB_OPCODES_H
 #define COB_OPCODES_H
 
+#include <cstdint>
+
 // Command documentation from http://visualta.tauniverse.com/Downloads/cob-commands.txt
 // And some information from basm0.8 source (basm ops.txt)
 
@@ -100,6 +102,148 @@ static constexpr int LUA6 = 116;
 static constexpr int LUA7 = 117;
 static constexpr int LUA8 = 118;
 static constexpr int LUA9 = 119;
+
+// Dense 0..64 opcode indices pre-mapped at COB load time so the VM can use a
+// direct-threaded jump table instead of a binary-search tree over sparse 32-bit opcodes.
+enum CobCompactOp : uint8_t {
+	COB_OP_MOVE = 0,
+	COB_OP_TURN,
+	COB_OP_SPIN,
+	COB_OP_STOP_SPIN,
+	COB_OP_SHOW,
+	COB_OP_HIDE,
+	COB_OP_CACHE,
+	COB_OP_DONT_CACHE,
+	COB_OP_MOVE_NOW,
+	COB_OP_TURN_NOW,
+	COB_OP_SHADE,
+	COB_OP_DONT_SHADE,
+	COB_OP_EMIT_SFX,
+	COB_OP_SCALE,
+	COB_OP_SCALE_NOW,
+	COB_OP_WAIT_TURN,
+	COB_OP_WAIT_MOVE,
+	COB_OP_WAIT_SCALE,
+	COB_OP_SLEEP,
+	COB_OP_PUSH_CONSTANT,
+	COB_OP_PUSH_LOCAL_VAR,
+	COB_OP_PUSH_STATIC,
+	COB_OP_CREATE_LOCAL_VAR,
+	COB_OP_POP_LOCAL_VAR,
+	COB_OP_POP_STATIC,
+	COB_OP_POP_STACK,
+	COB_OP_ADD,
+	COB_OP_SUB,
+	COB_OP_MUL,
+	COB_OP_DIV,
+	COB_OP_MOD,
+	COB_OP_BITWISE_AND,
+	COB_OP_BITWISE_OR,
+	COB_OP_BITWISE_XOR,
+	COB_OP_BITWISE_NOT,
+	COB_OP_RAND,
+	COB_OP_GET_UNIT_VALUE,
+	COB_OP_GET,
+	COB_OP_SET_LESS,
+	COB_OP_SET_LESS_OR_EQUAL,
+	COB_OP_SET_GREATER,
+	COB_OP_SET_GREATER_OR_EQUAL,
+	COB_OP_SET_EQUAL,
+	COB_OP_SET_NOT_EQUAL,
+	COB_OP_LOGICAL_AND,
+	COB_OP_LOGICAL_OR,
+	COB_OP_LOGICAL_XOR,
+	COB_OP_LOGICAL_NOT,
+	COB_OP_START,
+	COB_OP_CALL,
+	COB_OP_REAL_CALL,
+	COB_OP_LUA_CALL,
+	COB_OP_BATCH_LUA,
+	COB_OP_JUMP,
+	COB_OP_RETURN,
+	COB_OP_JUMP_NOT_EQUAL,
+	COB_OP_SIGNAL,
+	COB_OP_SET_SIGNAL_MASK,
+	COB_OP_EXPLODE,
+	COB_OP_PLAY_SOUND,
+	COB_OP_SET,
+	COB_OP_ATTACH,
+	COB_OP_DROP,
+	COB_OP_SIGNATURE_LUA,
+	COB_OP_UNKNOWN,
+	COB_OP_COUNT
+};
+
+static inline uint8_t EncodeCobOpcode(int opcode)
+{
+	switch (opcode) {
+		case MOVE:                 return COB_OP_MOVE;
+		case TURN:                 return COB_OP_TURN;
+		case SPIN:                 return COB_OP_SPIN;
+		case STOP_SPIN:            return COB_OP_STOP_SPIN;
+		case SHOW:                 return COB_OP_SHOW;
+		case HIDE:                 return COB_OP_HIDE;
+		case CACHE:                return COB_OP_CACHE;
+		case DONT_CACHE:           return COB_OP_DONT_CACHE;
+		case MOVE_NOW:             return COB_OP_MOVE_NOW;
+		case TURN_NOW:             return COB_OP_TURN_NOW;
+		case SHADE:                return COB_OP_SHADE;
+		case DONT_SHADE:           return COB_OP_DONT_SHADE;
+		case EMIT_SFX:             return COB_OP_EMIT_SFX;
+		case SCALE:                return COB_OP_SCALE;
+		case SCALE_NOW:            return COB_OP_SCALE_NOW;
+		case WAIT_TURN:            return COB_OP_WAIT_TURN;
+		case WAIT_MOVE:            return COB_OP_WAIT_MOVE;
+		case WAIT_SCALE:           return COB_OP_WAIT_SCALE;
+		case SLEEP:                return COB_OP_SLEEP;
+		case PUSH_CONSTANT:        return COB_OP_PUSH_CONSTANT;
+		case PUSH_LOCAL_VAR:       return COB_OP_PUSH_LOCAL_VAR;
+		case PUSH_STATIC:          return COB_OP_PUSH_STATIC;
+		case CREATE_LOCAL_VAR:     return COB_OP_CREATE_LOCAL_VAR;
+		case POP_LOCAL_VAR:        return COB_OP_POP_LOCAL_VAR;
+		case POP_STATIC:           return COB_OP_POP_STATIC;
+		case POP_STACK:            return COB_OP_POP_STACK;
+		case ADD:                  return COB_OP_ADD;
+		case SUB:                  return COB_OP_SUB;
+		case MUL:                  return COB_OP_MUL;
+		case DIV:                  return COB_OP_DIV;
+		case MOD:                  return COB_OP_MOD;
+		case BITWISE_AND:          return COB_OP_BITWISE_AND;
+		case BITWISE_OR:           return COB_OP_BITWISE_OR;
+		case BITWISE_XOR:          return COB_OP_BITWISE_XOR;
+		case BITWISE_NOT:          return COB_OP_BITWISE_NOT;
+		case RAND:                 return COB_OP_RAND;
+		case GET_UNIT_VALUE:       return COB_OP_GET_UNIT_VALUE;
+		case GET:                  return COB_OP_GET;
+		case SET_LESS:             return COB_OP_SET_LESS;
+		case SET_LESS_OR_EQUAL:    return COB_OP_SET_LESS_OR_EQUAL;
+		case SET_GREATER:          return COB_OP_SET_GREATER;
+		case SET_GREATER_OR_EQUAL: return COB_OP_SET_GREATER_OR_EQUAL;
+		case SET_EQUAL:            return COB_OP_SET_EQUAL;
+		case SET_NOT_EQUAL:        return COB_OP_SET_NOT_EQUAL;
+		case LOGICAL_AND:          return COB_OP_LOGICAL_AND;
+		case LOGICAL_OR:           return COB_OP_LOGICAL_OR;
+		case LOGICAL_XOR:          return COB_OP_LOGICAL_XOR;
+		case LOGICAL_NOT:          return COB_OP_LOGICAL_NOT;
+		case START:                return COB_OP_START;
+		case CALL:                 return COB_OP_CALL;
+		case REAL_CALL:            return COB_OP_REAL_CALL;
+		case LUA_CALL:             return COB_OP_LUA_CALL;
+		case BATCH_LUA:            return COB_OP_BATCH_LUA;
+		case JUMP:                 return COB_OP_JUMP;
+		case RETURN:               return COB_OP_RETURN;
+		case JUMP_NOT_EQUAL:       return COB_OP_JUMP_NOT_EQUAL;
+		case SIGNAL:               return COB_OP_SIGNAL;
+		case SET_SIGNAL_MASK:      return COB_OP_SET_SIGNAL_MASK;
+		case EXPLODE:              return COB_OP_EXPLODE;
+		case PLAY_SOUND:           return COB_OP_PLAY_SOUND;
+		case SET:                  return COB_OP_SET;
+		case ATTACH:               return COB_OP_ATTACH;
+		case DROP:                 return COB_OP_DROP;
+		case SIGNATURE_LUA:        return COB_OP_SIGNATURE_LUA;
+		default:                   return COB_OP_UNKNOWN;
+	}
+}
 
 #if 0
 static const char* GetOpcodeName(int opcode)

@@ -64,20 +64,18 @@ void TagUnitsThatMayBeStuck(std::vector<CUnit*> &curList, const CSolidObject* co
         if (moveDef == nullptr || unit->moveType == nullptr)
             continue;
 
-        auto unitMoveType = dynamic_cast<CGroundMoveType*>(unit->moveType);
-        if (unitMoveType == nullptr)
-            continue;
-
-        // Filter out units that will not overlap the collision area.
-        int squareX = int(unit->pos.x) / SQUARE_SIZE;
-        int squareZ = int(unit->pos.z) / SQUARE_SIZE;
+        // Filter out units that will not overlap the collision area before RTTI cast.
+        const int squareX = int(unit->pos.x) / SQUARE_SIZE;
+        const int squareZ = int(unit->pos.z) / SQUARE_SIZE;
 
         if ((squareX - moveDef->xsizeh) > xmax) continue;
         if ((squareZ - moveDef->zsizeh) > zmax) continue;
         if ((squareX + moveDef->xsizeh) < xmin) continue;
         if ((squareZ + moveDef->zsizeh) < zmin) continue;
-        
-        // curList.emplace_back(unit);
+
+        auto unitMoveType = dynamic_cast<CGroundMoveType*>(unit->moveType);
+        if (unitMoveType == nullptr)
+            continue;
 
         // This is okay for multithreading because the value will only be set one way.
         unitMoveType->OwnerMayBeStuck();
@@ -85,28 +83,34 @@ void TagUnitsThatMayBeStuck(std::vector<CUnit*> &curList, const CSolidObject* co
 }
 
 void UnitTrapCheckSystem::Update() {
+    auto view = Sim::registry.view<UnitTrapCheck>();
+    const size_t count = view.size();
+    if (count == 0)
+        return;
+
     SCOPED_TIMER("ECS::UnitTrapCheckSystem::Update");
 
     auto& comp = Sim::systemGlobals.GetSystemComponent<YardmapTrapCheckSystemComponent>();
-
-    // std::for_each(comp.trappedUnitLists.begin(), comp.trappedUnitLists.end(), [](auto& list){
-    //     list.clear();
-    // });
-
-    auto view = Sim::registry.view<UnitTrapCheck>();
-    for_mt(0, view.size(), [&comp, &view](int index){
-        int curThread = ThreadPool::GetThreadNum();
+    auto runItem = [&comp, &view](int index) {
+        const int curThread = ThreadPool::GetThreadNum();
         auto& curList = comp.trappedUnitLists[curThread];
 
-        entt::entity entity = view.begin()[index];
-        auto& unitToCheckComp = view.get<UnitTrapCheck>(entity);
+        const entt::entity entity = view.begin()[index];
+        const auto& unitToCheckComp = view.get<UnitTrapCheck>(entity);
 
         CSolidObject* object = (unitToCheckComp.type == UnitTrapCheckType::TRAPPER_IS_UNIT)
                 ? static_cast<CSolidObject*>( unitHandler.GetUnit(unitToCheckComp.id) )
                 : static_cast<CSolidObject*>( featureHandler.GetFeature(unitToCheckComp.id) );
 
         TagUnitsThatMayBeStuck(curList, object, curThread);
-    });
+    };
+
+    if (count < 8) {
+        for (size_t i = 0; i < count; ++i)
+            runItem(static_cast<int>(i));
+    } else {
+        for_mt_chunk(0, count, runItem, 1, 16);
+    }
 
     Sim::registry.clear<UnitTrapCheck>();
 }

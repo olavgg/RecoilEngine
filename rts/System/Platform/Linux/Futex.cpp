@@ -134,20 +134,20 @@ linux_signal::~linux_signal()
 void linux_signal::wait()
 {
 	int m; // cur gen
-	const int g = gen.load(); // our gen
-	sleepers++;
-	while ((g - (m = mtx)) >= 0) {
-		do_futex(&mtx, FUTEX_WAIT_PRIVATE, m, NULL);
+	const int g = gen.load(std::memory_order_acquire); // our gen
+	sleepers.fetch_add(1, std::memory_order_seq_cst);
+	while ((g - (m = static_cast<int>(__atomic_load_n(&mtx, __ATOMIC_ACQUIRE)))) >= 0) {
+		do_futex(&mtx, FUTEX_WAIT_PRIVATE, static_cast<uint32_t>(m), NULL);
 	}
-	sleepers--;
+	sleepers.fetch_sub(1, std::memory_order_relaxed);
 }
 
 
 void linux_signal::wait_for(spring_time t)
 {
 	int m; // cur gen
-	const int g = gen.load(); // our gen
-	sleepers++;
+	const int g = gen.load(std::memory_order_acquire); // our gen
+	sleepers.fetch_add(1, std::memory_order_seq_cst);
 
 	struct timespec linux_t;
 	linux_t.tv_sec  = 0;
@@ -155,19 +155,20 @@ void linux_signal::wait_for(spring_time t)
 
 	const spring_time endTimer = spring_now() + t;
 
-	while (((g - (m = mtx)) >= 0) && (spring_now() < endTimer)) {
-		do_futex(&mtx, FUTEX_WAIT_PRIVATE, m, &linux_t);
+	while (((g - (m = static_cast<int>(__atomic_load_n(&mtx, __ATOMIC_ACQUIRE)))) >= 0) && (spring_now() < endTimer)) {
+		do_futex(&mtx, FUTEX_WAIT_PRIVATE, static_cast<uint32_t>(m), &linux_t);
 	}
-	sleepers--;
+	sleepers.fetch_sub(1, std::memory_order_relaxed);
 }
 
 
 void linux_signal::notify_all(const int min_sleepers)
 {
-	if (sleepers.load() < std::max(1, min_sleepers))
+	if (sleepers.load(std::memory_order_seq_cst) < std::max(1, min_sleepers))
 		return;
 
-	mtx = gen++;
+	const int nextGen = gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+	__atomic_store_n(&mtx, static_cast<uint32_t>(nextGen), __ATOMIC_RELEASE);
 	do_futex(&mtx, FUTEX_WAKE_PRIVATE, INT_MAX, NULL);
 }
 

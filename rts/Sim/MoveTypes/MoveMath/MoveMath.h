@@ -16,7 +16,7 @@ namespace MoveTypes {
 	struct CheckCollisionQuery {
 		static constexpr float POS_Y_UNAVAILABLE = std::numeric_limits<float>::infinity();
 
-		CheckCollisionQuery(const CSolidObject* ref);
+		CheckCollisionQuery(const CSolidObject* ref, bool checkExitOnly = true);
 		CheckCollisionQuery(const MoveDef* refMoveDef)
 			: moveDef(refMoveDef)
 		{}
@@ -102,6 +102,11 @@ public:
 	static BlockType SquareIsBlocked(const MoveDef& moveDef, const float3& pos, MoveTypes::CheckCollisionQuery* collider) {
 		return (SquareIsBlocked(moveDef, pos.x / SQUARE_SIZE, pos.z / SQUARE_SIZE, collider));
 	}
+	static bool SquareIsBlockedStructure(const MoveDef& moveDef, int xSquare, int zSquare, MoveTypes::CheckCollisionQuery* collider);
+	static bool SquareIsBlockedStructure(const MoveDef& moveDef, const float3& pos, MoveTypes::CheckCollisionQuery* collider) {
+		return SquareIsBlockedStructure(moveDef, pos.x / SQUARE_SIZE, pos.z / SQUARE_SIZE, collider);
+	}
+	static bool RangeIsBlockedStructure(int xmin, int xmax, int zmin, int zmax, const MoveTypes::CheckCollisionQuery* collider);
 	static BlockType RangeIsBlocked(int xmin, int xmax, int zmin, int zmax, const MoveTypes::CheckCollisionQuery* collider, int thread = 0);
 	static BlockType RangeIsBlockedTempNum(int xmin, int xmax, int zmin, int zmax, const MoveTypes::CheckCollisionQuery* collider, int tempNum, int thread = 0);
 
@@ -110,7 +115,7 @@ public:
 	static void InitRangeIsBlockedHashes();
 	static BlockType RangeIsBlockedHashedMt(int xmin, int xmax, int zmin, int zmax, const MoveTypes::CheckCollisionQuery* collider, int magicNumber, int thread = 0);
 
-	static void FloodFillRangeIsBlocked(const MoveDef& moveDef, const CSolidObject* collider, const SRectangle& areaToSample, std::vector<std::uint8_t>& results, int thread);
+	static bool FloodFillRangeIsBlocked(const MoveDef& moveDef, const CSolidObject* collider, const SRectangle& areaToSample, std::vector<std::uint8_t>& results, int thread);
 
 	static bool RangeHasExitOnly(int xmin, int xmax, int zmin, int zmax, const ObjectCollisionMapHelper& object);
 

@@ -70,7 +70,19 @@ namespace Sync {
 	 */
 	template<typename T>
 	static inline void Assert(const T& x, const char* msg = "assert") {
-		Assert(&x, sizeof(T), msg);
+		if constexpr (sizeof(T) == 4) {
+			AssertDebugger(&x, 4, msg);
+#ifdef SYNCCHECK
+			assert(CSyncChecker::InSyncedCode());
+			CSyncChecker::Sync4(&x);
+	#ifdef TRACE_SYNC
+			unsigned int crc = CSyncChecker::GetChecksum();
+			fprintf(stderr, "[Sync::%s] msg=%s chksum=%u\n", __func__, msg, crc);
+	#endif
+#endif
+		} else {
+			Assert(&x, sizeof(T), msg);
+		}
 	}
 
 }

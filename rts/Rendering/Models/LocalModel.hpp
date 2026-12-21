@@ -78,6 +78,10 @@ struct LocalModel
 
 	void SetBoundariesNeedsRecalc()       { needsBoundariesRecalc = true; }
 	bool GetBoundariesNeedsRecalc() const { return needsBoundariesRecalc; }
+
+	void MarkPrevPieceTraDirty()          { prevPieceTraDirty = true; }
+	bool IsPrevPieceTraDirty()      const { return prevPieceTraDirty; }
+	void ClearPrevPieceTraDirty()         { prevPieceTraDirty = false; }
 private:
 	LocalModelPiece* CreateLocalModelPieces(const S3DModelPiece* mpParent);
 
@@ -95,4 +99,5 @@ private:
 	LuaObjectMaterialData luaMaterialData;
 
 	bool needsBoundariesRecalc = true;
+	bool prevPieceTraDirty = true;
 };
