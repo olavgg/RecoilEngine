@@ -695,6 +695,84 @@ void TBitmapAction<T, ch>::Blur(int iterations, float weight, int startx, int st
 	if (height == 0)
 		height = bmp->ysize;
 
+	if (width <= 0 || height <= 0 || iterations <= 0)
+		return;
+
+	const auto w0 = BLUR_KERNEL[BLUR_KERNEL_HS] * BLUR_KERNEL[BLUR_KERNEL_HS] * (weight - 1.0f);
+
+	// Fast lock-free, auto-vectorizable path for single-channel uint8 bitmaps (font shadow outlines)
+	if constexpr (ch == 1 && std::is_same_v<ChanType, uint8_t>) {
+		uint8_t* bmpMem = bmp->GetRawMem();
+		const int bmpW = bmp->xsize;
+		std::vector<uint8_t> tmp(static_cast<size_t>(width) * static_cast<size_t>(height));
+
+		for (int iter = 0; iter < iterations; ++iter) {
+			// Horizontal pass: bmp -> tmp (contiguous row access, no transpose)
+			for (int y = 0; y < height; ++y) {
+				const uint8_t* srcRow = bmpMem + (starty + y) * bmpW;
+				uint8_t* dstRow = tmp.data() + y * width;
+
+				for (int x = 0; x < width; ++x) {
+					const int gx = startx + x;
+					if (gx > 0 && gx < bmpW - 1) {
+						dstRow[x] = static_cast<uint8_t>((static_cast<uint32_t>(srcRow[gx - 1]) + 2u * static_cast<uint32_t>(srcRow[gx]) + static_cast<uint32_t>(srcRow[gx + 1])) >> 2);
+					} else {
+						float val = 0.5f * srcRow[gx];
+						float wSum = 0.5f;
+						if (gx > 0) {
+							val += 0.25f * srcRow[gx - 1];
+							wSum += 0.25f;
+						}
+						if (gx < bmpW - 1) {
+							val += 0.25f * srcRow[gx + 1];
+							wSum += 0.25f;
+						}
+						dstRow[x] = static_cast<uint8_t>(std::clamp(val / wSum, 0.0f, 255.0f));
+					}
+				}
+			}
+
+			// Vertical pass: tmp -> bmp (contiguous row access, auto-vectorizable)
+			for (int y = 0; y < height; ++y) {
+				const uint8_t* rowMid = tmp.data() + y * width;
+				uint8_t* dstRow = bmpMem + (starty + y) * bmpW + startx;
+
+				if (y > 0 && y < height - 1) {
+					const uint8_t* rowUp = tmp.data() + (y - 1) * width;
+					const uint8_t* rowDn = tmp.data() + (y + 1) * width;
+					if (w0 <= 0.0f) {
+						for (int x = 0; x < width; ++x) {
+							dstRow[x] = static_cast<uint8_t>((static_cast<uint32_t>(rowUp[x]) + 2u * static_cast<uint32_t>(rowMid[x]) + static_cast<uint32_t>(rowDn[x])) >> 2);
+						}
+					} else {
+						for (int x = 0; x < width; ++x) {
+							const float v = static_cast<float>(static_cast<uint32_t>(rowUp[x]) + 2u * static_cast<uint32_t>(rowMid[x]) + static_cast<uint32_t>(rowDn[x])) * 0.25f
+								+ w0 * static_cast<float>(dstRow[x]);
+							dstRow[x] = static_cast<uint8_t>(std::min(v, 255.0f));
+						}
+					}
+				} else {
+					const bool hasUp = (y > 0);
+					const bool hasDn = (y < height - 1);
+					const uint8_t* rowUp = hasUp ? (tmp.data() + (y - 1) * width) : nullptr;
+					const uint8_t* rowDn = hasDn ? (tmp.data() + (y + 1) * width) : nullptr;
+					const float invWSum = 1.0f / (0.5f + (hasUp ? 0.25f : 0.0f) + (hasDn ? 0.25f : 0.0f));
+
+					for (int x = 0; x < width; ++x) {
+						float val = 0.5f * rowMid[x];
+						if (hasUp) val += 0.25f * rowUp[x];
+						if (hasDn) val += 0.25f * rowDn[x];
+						float rawDstVal = val * invWSum;
+						if (w0 > 0.0f)
+							rawDstVal += w0 * static_cast<float>(dstRow[x]);
+						dstRow[x] = static_cast<uint8_t>(std::clamp(rawDstVal, 0.0f, 255.0f));
+					}
+				}
+			}
+		}
+		return;
+	}
+
 	// note ysize and xsize are swapped
 	CBitmap tmp(nullptr, height, width, ch, bmp->dataType);
 	auto tempAction = BitmapAction::GetBitmapAction(&tmp); // lifetime thing, not used furher
@@ -706,8 +784,6 @@ void TBitmapAction<T, ch>::Blur(int iterations, float weight, int startx, int st
 		std::tuple( bmp, &tmp, currTypedAction, tempTypedAction, startx, starty, 0, 0, width, height), // horizontal pass
 		std::tuple(&tmp, bmp, tempTypedAction, currTypedAction, 0, 0, startx, starty, height, width)  // vertical   pass
 	};
-
-	const auto w0 = BLUR_KERNEL[BLUR_KERNEL_HS] * BLUR_KERNEL[BLUR_KERNEL_HS] * (weight - 1.0f);
 
 	#define MT_EXECUTION 0
 
@@ -1400,7 +1476,6 @@ bool CBitmap::Load(std::string const& filename, float defaultAlpha, uint32_t req
 			memIdx = ITexMemPool::texMemPool->AllocIdxRaw(GetMemSize());
 
 			for (const ILubyte* imgData = ilGetData(); imgData != nullptr; imgData = nullptr) {
-				std::memset(GetRawMem(), 0xFF   , GetMemSize());
 				std::memcpy(GetRawMem(), imgData, GetMemSize());
 			}
 		}

@@ -9,6 +9,7 @@
 
 #include "IArchiveFactory.h"
 #include "BufferedArchive.h"
+#include "System/UnorderedMap.hpp"
 
 
 /**
@@ -92,9 +93,12 @@ public:
 	static std::string GetPoolFileName(const std::array<uint8_t, 16>& md5Sum);
 	static std::string GetPoolFilePath(const std::string& poolRootDir, const std::string& poolFile);
 	static std::string GetPoolFilePath(const std::string& poolRootDir, const std::array<uint8_t, 16>& md5Sum);
+	static void SetFastCacheEnabled(bool enabled);
+	static bool IsFastCacheEnabled();
 protected:
 	int GetFileImpl(uint32_t fid, std::vector<std::uint8_t>& buffer) override;
 private:
+	int ReadFileInternal(uint32_t fid, std::vector<std::uint8_t>& buffer, bool allowCache);
 	std::pair<uint64_t, uint64_t> GetSums() const {
 		std::pair<uint64_t, uint64_t> p;
 
@@ -121,14 +125,22 @@ private:
 
 		uint64_t fileIndx;
 		uint64_t readTime;
+		uint32_t readCount = 0;
 	};
 
 private:
+	static std::string GetMd5Hex(const std::array<uint8_t, 16>& md5Sum);
+
 	bool isOpen = false;
 
 	std::string poolRootDir;
 	std::vector<FileData> files;
 	std::vector<FileStat> stats;
+
+	spring::mutex hashMutex;
+	spring::mutex smallCacheMutex;
+	spring::unordered_map<uint32_t, std::vector<uint8_t>> smallFileCache;
+	size_t smallCacheBytes = 0;
 };
 
 #endif // _POOL_ARCHIVE_H

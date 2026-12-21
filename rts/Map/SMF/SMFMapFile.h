@@ -20,6 +20,7 @@ public:
 	~CSMFMapFile() { Close(); }
 
 	void Open(const std::string& mapFileName);
+	void OpenFromBuffer(const std::string& mapFileName, std::vector<std::uint8_t>&& rawData);
 	void Close();
 
 	void ReadMinimap(void* data);

@@ -205,7 +205,8 @@ CSkyBox::CSkyBox(const std::string& texture)
 {
 	CBitmap btex;
 #ifndef HEADLESS
-	if (!btex.Load(texture) || !(btex.textype == GL_TEXTURE_CUBE_MAP || btex.textype == GL_TEXTURE_2D)) {
+	const bool loaded = ISky::TakePreloadedSkyBox(texture, btex) || btex.Load(texture);
+	if (!loaded || !(btex.textype == GL_TEXTURE_CUBE_MAP || btex.textype == GL_TEXTURE_2D)) {
 		LOG_L(L_WARNING, "could not load skybox texture from file %s", texture.c_str());
 		valid = false;
 	}

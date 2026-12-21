@@ -8,6 +8,7 @@ class CWorldDrawer
 public:
 	void InitPre() const;
 	void InitPost() const;
+	void FinalizeModels() const;
 	void Kill();
 
 	void Update(bool newSimFrame);
@@ -24,6 +25,7 @@ private:
 
 private:
 	unsigned int numUpdates = 0;
+	mutable bool modelsFinalized = false;
 };
 
 #endif // _WORLD_DRAWER_H

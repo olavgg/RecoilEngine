@@ -28,6 +28,7 @@ public:
 	virtual ~CFileHandler() { Close(); }
 
 	void Open(const std::string& fileName, const std::string& modes = SPRING_VFS_RAW_FIRST);
+	void OpenFromBuffer(const std::string& fileName, std::vector<std::uint8_t>&& buffer);
 	void Close();
 
 	int Read(void* buf, int length);

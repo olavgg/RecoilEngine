@@ -44,12 +44,22 @@ public:
 	float4 CalcFrameMatrixParams(const float3& winCoors, const float2& winScale) const;
 private:
 	struct ImageData;
+	struct CachedImageRaw {
+		int xsize = 0;
+		int ysize = 0;
+		std::vector<uint8_t> rgba;
+	};
 
 	bool LoadDummyImage();
 	bool LoadCursorImage(const std::string& name, ImageData& image);
+	bool UploadCursorBitmap(const std::string& name, CBitmap& b, ImageData& image, std::vector<CachedImageRaw>* saveOut = nullptr, bool pushHwCursor = true);
+	bool TryLoadFromCache(const std::string& name, std::string& outCacheKey);
+	void SaveToCache(const std::string& cacheKey, const std::vector<CachedImageRaw>& rawImages) const;
+	void EnsureMaterialized(bool needHw, bool needSw) const;
 	bool Build(const std::string& name);
-	bool BuildFromSpecFile(const std::string& name, int& lastFrame);
-	bool BuildFromFileNames(const std::string& name, int lastFrame);
+	void RecalcFrameTimingsAndExtents();
+	bool BuildFromSpecFile(const std::string& name, int& lastFrame, std::vector<CachedImageRaw>* saveOut = nullptr, bool* hadDecodeFailure = nullptr);
+	bool BuildFromFileNames(const std::string& name, int lastFrame, std::vector<CachedImageRaw>* saveOut = nullptr, bool* hadDecodeFailure = nullptr);
 
 public:
 	static constexpr float MIN_FRAME_LENGTH = 0.010f;  // seconds
@@ -84,12 +94,12 @@ private:
 	};
 	std::string name;
 
-	std::vector<ImageData> images;
+	mutable std::vector<ImageData> images;
 	std::vector<FrameData> frames;
 
 	unsigned char hwCursorMem[HWC_MEM_SIZE] = {0};
 
-	IHardwareCursor* hwCursor = nullptr;
+	mutable IHardwareCursor* hwCursor = nullptr;
 
 	HotSpot hotSpot = Center;
 
@@ -103,7 +113,10 @@ private:
 	int xofs = 0; // describes where the center of the cursor is,
 	int yofs = 0; // based on xmaxsize, ymaxsize, and the hotspot
 
-	bool hwValid = false; // if hardware cursor is valid
+	mutable bool hwValid = false; // if hardware cursor is valid
+	std::string lazyCachePath;
+	mutable bool lazyHwPending = false;
+	mutable bool lazySwPending = false;
 };
 
 

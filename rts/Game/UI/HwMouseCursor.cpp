@@ -47,6 +47,7 @@ public:
 
 	bool NeedsYFlip() const override { return false; }
 	bool IsValid() const override { return false; }
+	bool IsSupported() const override { return false; }
 
 	void Init(CMouseCursor::HotSpot hs) override {}
 	void Kill() override {}

@@ -21,8 +21,10 @@
 #include "Rendering/GL/RenderBuffers.h"
 #include "Rendering/Models/3DModelPiece.hpp"
 #include "Rendering/Shaders/Shader.h"
+#include "Rendering/Textures/AtlasCache.h"
 #include "Rendering/Textures/ColorMap.h"
 #include "Rendering/Textures/TextureAtlas.h"
+#include "System/FileSystem/FileHandler.h"
 #include "Rendering/Common/ModelDrawerHelpers.h"
 #include "Sim/Misc/GlobalSynced.h"
 #include "Sim/Misc/LosHandler.h"
@@ -191,6 +193,100 @@ void CProjectileDrawer::KillStatic(bool reload) {
 TypedRenderBuffer<VA_TYPE_C>& CProjectileDrawer::GetMiniMapLinesRB() { return projectileDrawer->minimapLinesRB; }
 TypedRenderBuffer<VA_TYPE_C>& CProjectileDrawer::GetMiniMapPointsRB() { return projectileDrawer->minimapPointsRB; }
 
+static void CollectAtlasTexturePairs(
+	const bool blockTextures,
+	const LuaTable& textureTable,
+	spring::unordered_set<std::string>& blockedTextures,
+	std::vector<std::pair<std::string, std::string>>& outPairs
+) {
+	std::vector<std::string> subTables;
+	spring::unordered_map<std::string, std::string> texturesMap;
+
+	textureTable.GetMap(texturesMap);
+	textureTable.GetKeys(subTables);
+
+	std::vector<std::string> sortedTexNames;
+	sortedTexNames.reserve(texturesMap.size());
+	for (const auto& [name, _] : texturesMap) {
+		sortedTexNames.emplace_back(name);
+	}
+	std::sort(sortedTexNames.begin(), sortedTexNames.end());
+
+	for (const auto& texName : sortedTexNames) {
+		const std::string textureName = StringToLower(texName);
+		if (blockTextures)
+			blockedTextures.insert(textureName);
+		if (blockTextures || (blockedTextures.find(textureName) == blockedTextures.end()))
+			outPairs.emplace_back(texName, "bitmaps/" + texturesMap[texName]);
+	}
+
+	texturesMap.clear();
+
+	for (size_t i = 0; i < subTables.size(); i++) {
+		const LuaTable& textureSubTable = textureTable.SubTable(subTables[i]);
+		if (!textureSubTable.IsValid())
+			continue;
+
+		textureSubTable.GetMap(texturesMap);
+
+		sortedTexNames.clear();
+		sortedTexNames.reserve(texturesMap.size());
+		for (const auto& [name, _] : texturesMap) {
+			sortedTexNames.emplace_back(name);
+		}
+		std::sort(sortedTexNames.begin(), sortedTexNames.end());
+
+		for (const auto& texName : sortedTexNames) {
+			const std::string textureName = StringToLower(texName);
+			if (blockTextures)
+				blockedTextures.insert(textureName);
+			if (blockTextures || (blockedTextures.find(textureName) == blockedTextures.end()))
+				outPairs.emplace_back(texName, "bitmaps/" + texturesMap[texName]);
+		}
+
+		texturesMap.clear();
+	}
+}
+
+static std::string ComputeProjectileAtlasCacheKey(
+	const std::string& atlasName,
+	int maxTexLevel,
+	const std::vector<std::pair<std::string, std::string>>& pairs,
+	bool hasPerlin,
+	int perlinSize
+) {
+	if (!AtlasCache::IsEnabled())
+		return {};
+
+	const std::string modKey = SMFMapCache::GetCurrentModKey();
+	const std::string mapKey = SMFMapCache::GetCurrentMapKey();
+	if (modKey.empty() || mapKey.empty())
+		return {};
+
+	uint64_t h = SMFMapCache::HashString64(atlasName);
+	h = SMFMapCache::HashString64(modKey, h);
+	h = SMFMapCache::HashString64(mapKey, h);
+	h = SMFMapCache::HashU64(static_cast<uint64_t>(maxTexLevel), h);
+	h = SMFMapCache::HashU64(static_cast<uint64_t>(globalRendering->maxTextureSize), h);
+	if (configHandler != nullptr) {
+		h = SMFMapCache::HashU64(static_cast<uint64_t>(configHandler->GetInt("MaxTextureAtlasSizeX")), h);
+		h = SMFMapCache::HashU64(static_cast<uint64_t>(configHandler->GetInt("MaxTextureAtlasSizeY")), h);
+	}
+	h = SMFMapCache::HashU64(hasPerlin ? static_cast<uint64_t>(perlinSize) : 0ull, h);
+
+	spring::unordered_set<std::string> checkedRawFiles;
+	for (const auto& [texName, filePath] : pairs) {
+		if (checkedRawFiles.insert(filePath).second) {
+			if (CFileHandler::FileExists(filePath, SPRING_VFS_RAW))
+				return {};
+		}
+		h = SMFMapCache::HashString64(StringToLower(texName), h);
+		h = SMFMapCache::HashString64(StringToLower(filePath), h);
+	}
+
+	return StringToLower(atlasName) + "_" + SMFMapCache::FormatHash64(h);
+}
+
 void CProjectileDrawer::Init() {
 	RECOIL_DETAILED_TRACY_ZONE;
 	eventHandler.AddClient(this);
@@ -216,8 +312,13 @@ void CProjectileDrawer::Init() {
 	// as well as various defaults (repulsegfxtexture, etc)
 	spring::unordered_set<std::string> blockedTexNames;
 
-	ParseAtlasTextures(true, resProjTexturesTable, blockedTexNames, textureAtlas);
-	ParseAtlasTextures(true, resGroundFXTexturesTable, blockedTexNames, groundFXAtlas);
+	std::vector<std::pair<std::string, std::string>> projTexPairs;
+	std::vector<std::pair<std::string, std::string>> groundTexPairs;
+	projTexPairs.reserve(256);
+	groundTexPairs.reserve(64);
+
+	CollectAtlasTexturePairs(true, resProjTexturesTable, blockedTexNames, projTexPairs);
+	CollectAtlasTexturePairs(true, resGroundFXTexturesTable, blockedTexNames, groundTexPairs);
 
 	textureAtlas->SetMaxTexLevel(4);
 	groundFXAtlas->SetMaxTexLevel(4);
@@ -235,7 +336,7 @@ void CProjectileDrawer::Init() {
 				const std::string texName = "bitmaps/" + tex;
 				const std::string smokeName = "ismoke" + IntToString(smokeTexCount, "%02i");
 
-				textureAtlas->AddTexFromFile(smokeName, texName);
+				projTexPairs.emplace_back(smokeName, texName);
 				blockedTexNames.insert(StringToLower(smokeName));
 			}
 		} else {
@@ -245,7 +346,7 @@ void CProjectileDrawer::Init() {
 				const std::string smokeName = "ismoke" + smokeNum;
 				const std::string texName = "bitmaps/smoke/smoke" + smokeNum + ".tga";
 
-				textureAtlas->AddTexFromFile(smokeName, texName);
+				projTexPairs.emplace_back(smokeName, texName);
 				blockedTexNames.insert(StringToLower(smokeName));
 			}
 		}
@@ -257,13 +358,7 @@ void CProjectileDrawer::Init() {
 		}
 	}
 
-	{
-		// shield-texture memory
-		std::array<char, 4 * perlinTexSize * perlinTexSize> perlinTexMem;
-		perlinTexMem.fill(70);
-		textureAtlas->AddTexFromMem("perlintex", perlinTexSize, perlinTexSize, CTextureAtlas::RGBA32, &perlinTexMem[0]);
-		blockedTexNames.insert("perlintex");
-	}
+	blockedTexNames.insert("perlintex");
 
 	blockedTexNames.insert("flare");
 	blockedTexNames.insert("explo");
@@ -295,6 +390,7 @@ void CProjectileDrawer::Init() {
 	blockedTexNames.insert("wrecktexture");
 	blockedTexNames.insert("plasmatexture");
 
+	const size_t baseProjPairCount = projTexPairs.size();
 	if (mapResParser.Execute()) {
 		// allow map-specified atlas textures (for gaia-projectiles and ground-flashes)
 		const LuaTable& mapResTable = mapResParser.GetRoot();
@@ -302,14 +398,34 @@ void CProjectileDrawer::Init() {
 		const LuaTable& mapResProjTexturesTable = mapResGraphicsTable.SubTable("projectileTextures");
 		const LuaTable& mapResGroundFXTexturesTable = mapResGraphicsTable.SubTable("groundfx");
 
-		ParseAtlasTextures(false, mapResProjTexturesTable, blockedTexNames, textureAtlas);
-		ParseAtlasTextures(false, mapResGroundFXTexturesTable, blockedTexNames, groundFXAtlas);
+		CollectAtlasTexturePairs(false, mapResProjTexturesTable, blockedTexNames, projTexPairs);
+		CollectAtlasTexturePairs(false, mapResGroundFXTexturesTable, blockedTexNames, groundTexPairs);
 	}
 
-	if (!textureAtlas->Finalize()) {
+	const std::string projCacheKey = ComputeProjectileAtlasCacheKey("ExplosFXAtlas", 4, projTexPairs, true, perlinTexSize);
+	if (textureAtlas->TryLoadFromCache(projCacheKey)) {
+		textureAtlas->SetCachedReloadInfo(std::move(projTexPairs), true, perlinTexSize);
+	} else {
+		textureAtlas->SetCacheKeyToSave(projCacheKey);
+		if (baseProjPairCount > 0) {
+			std::vector<std::pair<std::string, std::string>> basePairs(projTexPairs.begin(), projTexPairs.begin() + baseProjPairCount);
+			textureAtlas->AddTexFromFilesBatch(basePairs);
+		}
+		{
+			// shield-texture memory
+			std::array<char, 4 * perlinTexSize * perlinTexSize> perlinTexMem;
+			perlinTexMem.fill(70);
+			textureAtlas->AddTexFromMem("perlintex", perlinTexSize, perlinTexSize, CTextureAtlas::RGBA32, &perlinTexMem[0]);
+		}
+		if (projTexPairs.size() > baseProjPairCount) {
+			std::vector<std::pair<std::string, std::string>> mapPairs(projTexPairs.begin() + baseProjPairCount, projTexPairs.end());
+			textureAtlas->AddTexFromFilesBatch(mapPairs);
+		}
+		if (!textureAtlas->Finalize()) {
 #ifndef HEADLESS
-		LOG_L(L_ERROR, "Could not finalize projectile-texture atlas. Use fewer/smaller textures.");
+			LOG_L(L_ERROR, "Could not finalize projectile-texture atlas. Use fewer/smaller textures.");
 #endif
+		}
 	}
 
 
@@ -351,8 +467,15 @@ void CProjectileDrawer::Init() {
 	plasmatex          = &textureAtlas->GetTextureWithBackup("plasmatexture",          "circularthingy");
 
 
-	if (!groundFXAtlas->Finalize())
-		LOG_L(L_ERROR, "Could not finalize groundFX texture atlas. Use fewer/smaller textures.");
+	const std::string groundCacheKey = ComputeProjectileAtlasCacheKey("GroundFXAtlas", 4, groundTexPairs, false, 0);
+	if (groundFXAtlas->TryLoadFromCache(groundCacheKey)) {
+		groundFXAtlas->SetCachedReloadInfo(std::move(groundTexPairs), false, 0);
+	} else {
+		groundFXAtlas->SetCacheKeyToSave(groundCacheKey);
+		groundFXAtlas->AddTexFromFilesBatch(groundTexPairs);
+		if (!groundFXAtlas->Finalize())
+			LOG_L(L_ERROR, "Could not finalize groundFX texture atlas. Use fewer/smaller textures.");
+	}
 
 	groundflashtex = &groundFXAtlas->GetTexture("groundflash");
 	groundringtex = &groundFXAtlas->GetTexture("groundring");
@@ -590,6 +713,9 @@ void CProjectileDrawer::ParseAtlasTextures(
 	}
 	std::sort(sortedTexNames.begin(), sortedTexNames.end());
 
+	std::vector<std::pair<std::string, std::string>> batchTextures;
+	batchTextures.reserve(sortedTexNames.size());
+
 	for (const auto& texName : sortedTexNames) {
 		const std::string textureName = StringToLower(texName);
 
@@ -600,8 +726,10 @@ void CProjectileDrawer::ParseAtlasTextures(
 			blockedTextures.insert(textureName);
 
 		if (blockTextures || (blockedTextures.find(textureName) == blockedTextures.end()))
-			texAtlas->AddTexFromFile(texName, "bitmaps/" + texturesMap[texName]);
+			batchTextures.emplace_back(texName, "bitmaps/" + texturesMap[texName]);
 	}
+
+	texAtlas->AddTexFromFilesBatch(batchTextures);
 
 	texturesMap.clear();
 
@@ -621,6 +749,8 @@ void CProjectileDrawer::ParseAtlasTextures(
 		}
 		std::sort(sortedTexNames.begin(), sortedTexNames.end());
 
+		batchTextures.clear();
+		batchTextures.reserve(sortedTexNames.size());
 		for (const auto& texName : sortedTexNames) {
 			const std::string textureName = StringToLower(texName);
 
@@ -628,8 +758,9 @@ void CProjectileDrawer::ParseAtlasTextures(
 				blockedTextures.insert(textureName);
 
 			if (blockTextures || (blockedTextures.find(textureName) == blockedTextures.end()))
-				texAtlas->AddTexFromFile(texName, "bitmaps/" + texturesMap[texName]);
+				batchTextures.emplace_back(texName, "bitmaps/" + texturesMap[texName]);
 		}
+		texAtlas->AddTexFromFilesBatch(batchTextures);
 
 		texturesMap.clear();
 	}

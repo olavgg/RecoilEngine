@@ -133,11 +133,12 @@ namespace GL {
 		auto&& [genTexID, binding] = Impl::InitTexture(tcp, texTarget, numLevels);
 		texID = genTexID;
 
-		if (GLAD_GL_ARB_texture_storage && !wantCompress) {
+		const bool useCompressed = wantCompress && globalRendering->compressTextures;
+		if (GLAD_GL_ARB_texture_storage && !useCompressed) {
 			glTexStorage2D(texTarget, numLevels, intFormat, size.x, size.y);
 		}
 		else {
-			const auto compressedIntFormat = GetCompressedInternalFormat(intFormat);
+			const auto compressedIntFormat = useCompressed ? GetCompressedInternalFormat(intFormat) : intFormat;
 			const auto extFormat = GetExternalFormatFromInternalFormat(intFormat);
 			const auto dataType = GetDataTypeFromInternalFormat(intFormat);
 
@@ -169,6 +170,36 @@ namespace GL {
 		glTexSubImage2D(texTarget, level, xOffset, yOffset, width, height, extFormat, dataType, data);
 	}
 
+	Texture2D Texture2D::CreateCompressed(uint32_t xsize_, uint32_t ysize_, uint32_t compressedIntFormat_, const TextureCreationParams& tcp)
+	{
+		Texture2D tex;
+		tex.size = int2(xsize_, ysize_);
+		tex.intFormat = compressedIntFormat_;
+		tex.numLevels = tcp.reqNumLevels <= 0
+			? std::bit_width(static_cast<uint32_t>(std::max({ tex.size.x, tex.size.y })))
+			: tcp.reqNumLevels;
+
+		tex.lastBoundSlot = GL::FetchActiveTextureSlot();
+		auto&& [genTexID, binding] = Impl::InitTexture(tcp, tex.texTarget, tex.numLevels);
+		tex.texID = genTexID;
+
+		glTexParameteri(tex.texTarget, GL_TEXTURE_BASE_LEVEL, 0);
+		glTexParameteri(tex.texTarget, GL_TEXTURE_MAX_LEVEL, tex.numLevels - 1);
+		return tex;
+	}
+
+	void Texture2D::UploadCompressedImage(const void* data, int32_t dataSize, int level) const
+	{
+#ifndef HEADLESS
+		assert(lastBoundSlot >= GL_TEXTURE0);
+		glCompressedTexImage2D(texTarget, level, intFormat, std::max(size.x >> level, 1), std::max(size.y >> level, 1), 0, dataSize, data);
+#else
+		(void)data;
+		(void)dataSize;
+		(void)level;
+#endif
+	}
+
 	void Texture2D::ProduceMipmaps() const
 	{
 		assert(lastBoundSlot >= GL_TEXTURE0);
@@ -198,11 +229,12 @@ namespace GL {
 		auto&& [genTexID, binding] = Impl::InitTexture(tcp, texTarget, numLevels);
 		texID = genTexID;
 
-		if (GLAD_GL_ARB_texture_storage && !wantCompress) {
+		const bool useCompressed = wantCompress && globalRendering->compressTextures;
+		if (GLAD_GL_ARB_texture_storage && !useCompressed) {
 			glTexStorage3D(texTarget, numLevels, intFormat, size.x, size.y, numPages);
 		}
 		else {
-			const auto compressedIntFormat = GetCompressedInternalFormat(intFormat);
+			const auto compressedIntFormat = useCompressed ? GetCompressedInternalFormat(intFormat) : intFormat;
 			const auto extFormat = GetExternalFormatFromInternalFormat(intFormat);
 			const auto dataType = GetDataTypeFromInternalFormat(intFormat);
 
@@ -217,7 +249,7 @@ namespace GL {
 	{
 		TextureBase::operator=(static_cast<TextureBase&&>(other));
 		std::swap(size, other.size);
-		std::swap(numLevels, other.numLevels);
+		std::swap(numPages, other.numPages);
 
 		return *this;
 	}
@@ -233,6 +265,37 @@ namespace GL {
 			PixelStoreUnpackAlignment(dataSize)
 		);
 		glTexSubImage3D(texTarget, level, xOffset, yOffset, layer, width, height, 1, extFormat, dataType, data);
+	}
+
+	Texture2DArray Texture2DArray::CreateCompressed(uint32_t xsize_, uint32_t ysize_, uint32_t numPages_, uint32_t compressedIntFormat_, const TextureCreationParams& tcp)
+	{
+		Texture2DArray tex;
+		tex.size = int2(xsize_, ysize_);
+		tex.numPages = numPages_;
+		tex.intFormat = compressedIntFormat_;
+		tex.numLevels = tcp.reqNumLevels <= 0
+			? std::bit_width(static_cast<uint32_t>(std::max({ tex.size.x, tex.size.y })))
+			: tcp.reqNumLevels;
+
+		tex.lastBoundSlot = GL::FetchActiveTextureSlot();
+		auto&& [genTexID, binding] = Impl::InitTexture(tcp, tex.texTarget, tex.numLevels);
+		tex.texID = genTexID;
+
+		glTexParameteri(tex.texTarget, GL_TEXTURE_BASE_LEVEL, 0);
+		glTexParameteri(tex.texTarget, GL_TEXTURE_MAX_LEVEL, tex.numLevels - 1);
+		return tex;
+	}
+
+	void Texture2DArray::UploadCompressedImage(const void* data, int32_t dataSize, int level) const
+	{
+#ifndef HEADLESS
+		assert(lastBoundSlot >= GL_TEXTURE0);
+		glCompressedTexImage3D(texTarget, level, intFormat, std::max(size.x >> level, 1), std::max(size.y >> level, 1), numPages, 0, dataSize, data);
+#else
+		(void)data;
+		(void)dataSize;
+		(void)level;
+#endif
 	}
 
 	void Texture2DArray::ProduceMipmaps() const

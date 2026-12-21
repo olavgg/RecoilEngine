@@ -37,6 +37,22 @@ public:
 		return *this;
 	}
 
+	struct DecodedData {
+		std::string filename;
+		std::vector<std::uint8_t> pcm;
+		ALenum format = 0;
+		ALuint channels = 0;
+		int rate = 0;
+		ALfloat length = 0.0f;
+		bool ok = false;
+	};
+
+	static DecodedData DecodeWAV(const std::string& file, const std::vector<std::uint8_t>& buffer);
+	static DecodedData DecodeVorbis(const std::string& file, const std::vector<std::uint8_t>& buffer);
+	static DecodedData DecodeMp3(const std::string& file, const std::vector<std::uint8_t>& buffer);
+
+	bool UploadDecoded(const DecodedData& decoded);
+
 	bool LoadWAV(const std::string& file, const std::vector<std::uint8_t>& buffer);
 	bool LoadVorbis(const std::string& file, const std::vector<std::uint8_t>& buffer);
 	bool LoadMp3(const std::string& file, const std::vector<std::uint8_t>& buffer);

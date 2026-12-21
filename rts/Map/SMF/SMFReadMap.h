@@ -3,7 +3,10 @@
 #pragma once
 
 #include <array>
+#include <future>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "SMFMapFile.h"
 #include "Map/ReadMap.h"
@@ -140,6 +143,8 @@ public:
 	inline CSMFMapFile& GetMapFile() { return mapFile; }
 	inline CBaseGroundDrawer* GetGroundDrawer() override;
 
+	bool TakePrefetchedTiles(std::vector<char>& outTiles, std::vector<int>& outTileMap);
+
 
 	void ConfigureTexAnisotropyLevels();
 	float GetTexAnisotropyLevel(bool ssmf) const { return texAnisotropyLevels[ssmf]; }
@@ -158,11 +163,15 @@ private:
 
 	void ParseHeader();
 	void LoadHeightMap();
-	void LoadMinimap();
-	void CreateSpecularTex();
-	void CreateSplatDetailTextures();
-	void CreateGrassTex();
-	void CreateDetailTex();
+	void StartAsyncTilePrefetch();
+	void StartAsyncMapTexturesPrefetch();
+	void FinalizePrefetchedTextures();
+	void WaitPrefetchedTextures();
+	void LoadMinimap(class CBitmap* preloadedBM = nullptr, bool preloadedOk = false);
+	void CreateSpecularTex(class CBitmap* preloadedBMs = nullptr, const bool* preloadedOk = nullptr, const bool* deferred = nullptr, bool deferredPass = false);
+	void CreateSplatDetailTextures(class CBitmap* preloadedBMs = nullptr, const bool* preloadedOk = nullptr, const bool* deferred = nullptr, bool deferredPass = false);
+	void CreateGrassTex(class CBitmap* preloadedBM = nullptr, bool preloadedOk = false, bool deferred = false, bool deferredPass = false);
+	void CreateDetailTex(class CBitmap* preloadedBM = nullptr, bool preloadedOk = false, bool deferred = false, bool deferredPass = false);
 	void CreateShadingTex();
 	void CreateNormalTex();
 	void CreateHeightMapTex();
@@ -237,4 +246,40 @@ private:
 	bool haveSplatNormalDistribTexture = false; // true if we have splatDistrTex and at least one splat[Detail]NormalTex
 
 	bool shadingTexUpdateNeeded = false;
+
+	struct PrefetchedTiles {
+		std::vector<char> tiles;
+		std::vector<int> tileMap;
+		std::string errorMsg;
+		bool valid = false;
+	};
+	std::future<PrefetchedTiles> prefetchedTilesFuture;
+
+	enum MapTexPreloadSlot {
+		SLOT_SPECULAR = 0,
+		SLOT_SKY_REFLECT,
+		SLOT_BLEND_NORMALS,
+		SLOT_LIGHT_EMISSION,
+		SLOT_PARALLAX_HEIGHT,
+		SLOT_SPLAT_DETAIL,
+		SLOT_SPLAT_DISTR,
+		SLOT_SPLAT_NORMAL_0,
+		SLOT_SPLAT_NORMAL_1,
+		SLOT_SPLAT_NORMAL_2,
+		SLOT_SPLAT_NORMAL_3,
+		SLOT_GRASS,
+		SLOT_DETAIL,
+		SLOT_COUNT
+	};
+
+	struct PrefetchedMapTex {
+		int slot = -1;
+		std::string texName;
+		std::shared_ptr<class CBitmap> bitmap;
+		bool ok = false;
+		bool deferred = false;
+	};
+	std::vector<std::future<std::vector<PrefetchedMapTex>>> prefetchedMapTexFutures;
+	std::string mapCacheKey;
+	bool mapTexturesFinalized = false;
 };

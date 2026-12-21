@@ -71,6 +71,7 @@ public:
 	virtual bool CanLoadSoundDefs() const = 0;
 
 	bool LoadSoundDefs(LuaParser* defsParser);
+	virtual void StopAsyncPreload() {}
 
 	virtual const float3& GetListenerPos() const = 0;
 

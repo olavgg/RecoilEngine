@@ -54,6 +54,26 @@ void CSMFMapFile::Open(const std::string& mapFileName)
 	throw content_error(buf);
 }
 
+void CSMFMapFile::OpenFromBuffer(const std::string& mapFileName, std::vector<std::uint8_t>&& rawData)
+{
+	RECOIL_DETAILED_TRACY_ZONE;
+	char buf[512] = {0};
+
+	memset(&       header, 0, sizeof(       header));
+	memset(&featureHeader, 0, sizeof(featureHeader));
+	memset( featureTypes , 0, sizeof(featureTypes ));
+
+	ifs.OpenFromBuffer(mapFileName, std::move(rawData));
+
+	ReadMapHeader(header, ifs);
+
+	if (CheckHeader(header))
+		return;
+
+	snprintf(buf, sizeof(buf), "[SMFMapFile::%s] corrupt header for \"%s\" (v=%d ts=%d tps=%d ss=%d)", __func__, mapFileName.c_str(), header.version, header.tilesize, header.texelPerSquare, header.squareSize);
+	throw content_error(buf);
+}
+
 void CSMFMapFile::Close()
 {
 	RECOIL_DETAILED_TRACY_ZONE;

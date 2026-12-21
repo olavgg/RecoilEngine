@@ -12,6 +12,9 @@
 #include "System/FileSystem/ArchiveScanner.h"
 #include "System/FileSystem/RapidHandler.h"
 #include "System/FileSystem/VFSHandler.h"
+#include "System/LobbyPreloader.h"
+#include "Game/Game.h"
+#include "Lua/LuaMenu.h"
 #include "System/Log/ILog.h"
 #include "System/StringUtil.h"
 
@@ -261,6 +264,13 @@ int LuaArchive::GetArchiveReplaces(lua_State* L)
 int LuaArchive::GetArchiveChecksum(lua_State* L)
 {
 	const std::string archiveName = luaL_checksstring(L, 1);
+
+	if (luaMenu != nullptr && game == nullptr) {
+		const auto& archiveData = archiveScanner->GetArchiveData(archiveName);
+		if (!archiveData.IsEmpty() && archiveData.GetModType() == modtype::map) {
+			LobbyPreloader::RequestPreloadMap(archiveName);
+		}
+	}
 
 	sha512::hex_digest asChecksumHexDigest;
 	sha512::hex_digest acChecksumHexDigest;

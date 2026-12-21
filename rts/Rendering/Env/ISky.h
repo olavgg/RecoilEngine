@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 
+class CBitmap;
 struct MapTextureData;
 class ISky
 {
@@ -54,7 +55,10 @@ public:
 	static void SetSky();
 	static void SetSkyLuaTexture(const MapTextureData& td);
 	static auto& GetSky() { return sky; }
-	static void KillSky() { sky = nullptr; }
+	static void KillSky();
+	static void StartAsyncSkyBoxPreload();
+	static bool TakePreloadedSkyBox(const std::string& texture, CBitmap& outBitmap);
+	static void ClearPreloadedSkyBox();
 public:
 	void SetSkyAxisAngle(const float4& skyAxisAngleRaw);
 	const float4& GetSkyAxisAngle() const { return skyAxisAngle; }

@@ -98,7 +98,8 @@ namespace QTPFS {
 			uint32_t zOffset;
 		};
 
-		~NodeLayer() { registry.clear(); }
+		// Registry lifetime is owned by PathManager::~PathManager(); do not wipe shared registry here.
+		~NodeLayer() = default;
 
 		NodeLayer() = default;
 		NodeLayer(NodeLayer&& nl) = default;
@@ -108,6 +109,9 @@ namespace QTPFS {
 
 		void Init(unsigned int layerNum);
 		void Clear();
+
+		void SerializeToCacheBuffer(std::vector<uint8_t>& outBuf) const;
+		bool DeserializeFromCacheBuffer(const uint8_t* data, size_t size);
 
 		bool InitialUpdate(UpdateThreadData& threadData);
 		bool IncrementalUpdate(UpdateThreadData& threadData);

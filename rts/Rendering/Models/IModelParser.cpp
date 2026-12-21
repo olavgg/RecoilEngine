@@ -183,6 +183,7 @@ void CModelLoader::Kill()
 	errors.clear();
 	cache.clear();
 	parsers.clear();
+	enqueuedPreloads.clear();
 }
 
 void CModelLoader::KillModels()
@@ -236,6 +237,9 @@ void CModelLoader::PreloadModel(const std::string& modelName)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
 	assert(Threading::IsMainThread() || Threading::IsGameLoadThread());
+
+	if (!enqueuedPreloads.insert(StringToLower(modelName)).second)
+		return;
 
 	//NB: do preload in any case
 	if (ThreadPool::HasThreads()) {
@@ -393,10 +397,20 @@ void CModelLoader::DrainPreloadFutures(uint32_t numAllowed)
 	if (preloadFutures.size() <= numAllowed)
 		return;
 
+	if (numAllowed == 0) {
+		for (auto& fut : preloadFutures) {
+			if (fut.valid())
+				fut.wait();
+		}
+		preloadFutures.clear();
+		return;
+	}
+
 	while (preloadFutures.size() > numAllowed) {
 		//drain queue until there are <= numAllowed items there
 		std::erase_if(preloadFutures, erasePredicate);
-		spring_sleep(spring_msecs(100));
+		if (preloadFutures.size() > numAllowed)
+			spring_sleep(spring_msecs(2));
 	}
 }
 

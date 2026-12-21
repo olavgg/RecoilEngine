@@ -52,8 +52,11 @@
 #include "Rendering/Units/UnitDrawer.h"
 #include "Rendering/UniformConstants.h"
 #include "Rendering/Map/InfoTexture/IInfoTextureHandler.h"
+#include "Rendering/Textures/AtlasCache.h"
 #include "Rendering/Textures/NamedTextures.h"
+#include "Lua/LuaBytecodeCache.h"
 #include "Lua/LuaGaia.h"
+#include "System/FileSystem/DataDirLocater.h"
 #include "Lua/LuaHandle.h"
 #include "Lua/LuaDebugExtra.h"
 #include "Lua/LuaInputReceiver.h"
@@ -362,6 +365,12 @@ void CGame::Load(const std::string& mapFileName)
 	Threading::SetGameLoadThread();
 	Watchdog::RegisterThread(WDT_LOAD);
 
+	LuaBytecodeCache::Init(
+		dataDirLocater.GetWriteDirPath(),
+		configHandler == nullptr || configHandler->GetBool("UseMapFastCache")
+	);
+	AtlasCache::PrefetchCacheDir();
+
 	ZoneScoped;
 
 	std::vector<std::string> contentErrors;
@@ -452,6 +461,9 @@ void CGame::Load(const std::string& mapFileName)
 		try {
 			LOG("[Game::%s][6] globalQuit=%d forcedQuit=%d", __func__, globalQuit.load(), forcedQuit);
 
+			worldDrawer.FinalizeModels();
+			Watchdog::ClearTimer(WDT_LOAD);
+
 			LoadLua(saveFileHandler != nullptr, false);
 			Watchdog::ClearTimer(WDT_LOAD);
 		} catch (const content_error& e) {
@@ -524,6 +536,23 @@ void CGame::Load(const std::string& mapFileName)
 
 	if (!forcedQuit && IsSavedGame())
 		saveFileHandler->PostLoad();
+
+	LuaBytecodeCache::Flush();
+	{
+		auto& st = LuaBytecodeCache::GetState();
+		size_t entryCount = 0;
+		size_t totalBytes = 0;
+		{
+			std::lock_guard<decltype(st.mtx)> lck(st.mtx);
+			entryCount = st.entries.size();
+			totalBytes = st.totalBytes;
+		}
+		LOG("[LuaBytecodeCache] hits=%llu misses=%llu entries=%zu bytes=%zuKB",
+			static_cast<unsigned long long>(st.hits.load(std::memory_order_relaxed)),
+			static_cast<unsigned long long>(st.misses.load(std::memory_order_relaxed)),
+			entryCount,
+			totalBytes / 1024);
+	}
 
 	Watchdog::DeregisterThread(WDT_LOAD);
 	AddTimedJobs();
@@ -997,6 +1026,8 @@ void CGame::KillMisc()
 {
 	RECOIL_DETAILED_TRACY_ZONE;
 	LOG("[Game::%s][1]", __func__);
+	if (sound != nullptr)
+		sound->StopAsyncPreload();
 	CEndGameBox::Destroy();
 	IVideoCapturing::FreeInstance();
 

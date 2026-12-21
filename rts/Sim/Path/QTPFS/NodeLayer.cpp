@@ -489,3 +489,222 @@ QTPFS::INode* QTPFS::NodeLayer::GetNodeThatEncasesPowerOfTwoArea(const SRectangl
 	assert(selectedNode != nullptr);
 	return selectedNode;
 }
+
+namespace {
+struct CachedLayerHeader {
+	uint32_t layerNumber;
+	uint32_t numLeafNodes;
+	uint32_t updateCounter;
+	uint32_t numOpenNodes;
+	uint32_t numClosedNodes;
+	int32_t  maxNodesAlloced;
+	int32_t  numRootNodes;
+	int32_t  xRootNodes;
+	int32_t  zRootNodes;
+	int32_t  rootNodeSize;
+	uint32_t rootMask;
+	uint32_t xsize;
+	uint32_t zsize;
+	float    maxRelSpeedMod;
+	float    avgRelSpeedMod;
+	uint32_t useShortestPath;
+	uint32_t curSpeedModsCount;
+	uint32_t curSpeedBinsCount;
+	uint32_t mapSquareStatusCount;
+	uint32_t nodeIndcsTotalCount;
+	uint32_t nodeIndcsPrefixLen;
+	uint32_t nodeIndcsTailCount;
+};
+
+struct CachedNodePOD {
+	uint32_t nodeNumber;
+	uint32_t index;
+	uint16_t points[4];
+	float    moveCostAvg;
+	uint32_t childBaseIndex;
+	uint32_t numNeighbours;
+};
+
+static_assert(std::is_trivially_copyable_v<QTPFS::INode::NeighbourPoints>);
+static_assert(sizeof(QTPFS::NodeLayer::MapSquareData) == sizeof(uint8_t));
+static_assert(sizeof(QTPFS::NodeLayer::NodeSpeedBinCache) == QTPFS::NodeLayer::NODE_CACHE_SECTOR_SIZE);
+
+static void AppendBytes(std::vector<uint8_t>& out, const void* src, size_t len) {
+	if (len == 0)
+		return;
+	const size_t pos = out.size();
+	out.resize(pos + len);
+	std::memcpy(out.data() + pos, src, len);
+}
+
+static bool ReadBytes(const uint8_t* data, size_t size, size_t& offset, void* dst, size_t len) {
+	if (len > size - offset)
+		return false;
+	if (len > 0)
+		std::memcpy(dst, data + offset, len);
+	offset += len;
+	return true;
+}
+} // namespace
+
+void QTPFS::NodeLayer::SerializeToCacheBuffer(std::vector<uint8_t>& outBuf) const {
+	RECOIL_DETAILED_TRACY_ZONE;
+	outBuf.clear();
+
+	// Count untouched identity prefix in nodeIndcs: nodeIndcs[i] == POOL_TOTAL_SIZE - 1 - i
+	uint32_t prefixLen = 0;
+	const uint32_t totalIndcs = static_cast<uint32_t>(nodeIndcs.size());
+	while (prefixLen < totalIndcs && nodeIndcs[prefixLen] == (POOL_TOTAL_SIZE - 1u - prefixLen)) {
+		++prefixLen;
+	}
+	const uint32_t tailCount = totalIndcs - prefixLen;
+
+	// Pre-estimate capacity to avoid reallocations
+	size_t estBytes = sizeof(CachedLayerHeader)
+		+ curSpeedMods.size() * sizeof(SpeedModType)
+		+ curSpeedBins.size() * sizeof(SpeedBinType)
+		+ mapSquareStatusCache.size() * sizeof(NodeSpeedBinCache)
+		+ static_cast<size_t>(tailCount) * sizeof(uint32_t)
+		+ static_cast<size_t>(std::max(0, maxNodesAlloced)) * (sizeof(CachedNodePOD) + 4 * sizeof(INode::NeighbourPoints));
+	outBuf.reserve(estBytes);
+
+	CachedLayerHeader hdr{};
+	hdr.layerNumber = layerNumber;
+	hdr.numLeafNodes = numLeafNodes;
+	hdr.updateCounter = updateCounter;
+	hdr.numOpenNodes = numOpenNodes;
+	hdr.numClosedNodes = numClosedNodes;
+	hdr.maxNodesAlloced = maxNodesAlloced;
+	hdr.numRootNodes = numRootNodes;
+	hdr.xRootNodes = xRootNodes;
+	hdr.zRootNodes = zRootNodes;
+	hdr.rootNodeSize = rootNodeSize;
+	hdr.rootMask = rootMask;
+	hdr.xsize = xsize;
+	hdr.zsize = zsize;
+	hdr.maxRelSpeedMod = maxRelSpeedMod;
+	hdr.avgRelSpeedMod = avgRelSpeedMod;
+	hdr.useShortestPath = useShortestPath ? 1u : 0u;
+	hdr.curSpeedModsCount = static_cast<uint32_t>(curSpeedMods.size());
+	hdr.curSpeedBinsCount = static_cast<uint32_t>(curSpeedBins.size());
+	hdr.mapSquareStatusCount = static_cast<uint32_t>(mapSquareStatusCache.size());
+	hdr.nodeIndcsTotalCount = totalIndcs;
+	hdr.nodeIndcsPrefixLen = prefixLen;
+	hdr.nodeIndcsTailCount = tailCount;
+
+	AppendBytes(outBuf, &hdr, sizeof(hdr));
+	AppendBytes(outBuf, curSpeedMods.data(), curSpeedMods.size() * sizeof(SpeedModType));
+	AppendBytes(outBuf, curSpeedBins.data(), curSpeedBins.size() * sizeof(SpeedBinType));
+	AppendBytes(outBuf, mapSquareStatusCache.data(), mapSquareStatusCache.size() * sizeof(NodeSpeedBinCache));
+	if (tailCount > 0)
+		AppendBytes(outBuf, nodeIndcs.data() + prefixLen, static_cast<size_t>(tailCount) * sizeof(uint32_t));
+
+	for (int32_t idx = 0; idx < maxNodesAlloced; ++idx) {
+		const INode* node = GetPoolNode(static_cast<unsigned int>(idx));
+		CachedNodePOD pod{};
+		pod.nodeNumber = node->nodeNumber;
+		pod.index = node->index;
+		for (int k = 0; k < 4; ++k)
+			pod.points[k] = node->points[k];
+		pod.moveCostAvg = node->moveCostAvg;
+		pod.childBaseIndex = node->childBaseIndex;
+		pod.numNeighbours = static_cast<uint32_t>(node->neighbours.size());
+
+		AppendBytes(outBuf, &pod, sizeof(pod));
+		if (pod.numNeighbours > 0)
+			AppendBytes(outBuf, node->neighbours.data(), static_cast<size_t>(pod.numNeighbours) * sizeof(INode::NeighbourPoints));
+	}
+}
+
+bool QTPFS::NodeLayer::DeserializeFromCacheBuffer(const uint8_t* data, size_t size) {
+	RECOIL_DETAILED_TRACY_ZONE;
+	size_t offset = 0;
+
+	CachedLayerHeader hdr{};
+	if (!ReadBytes(data, size, offset, &hdr, sizeof(hdr)))
+		return false;
+
+	if (hdr.maxNodesAlloced < 0 || static_cast<uint32_t>(hdr.maxNodesAlloced) > POOL_TOTAL_SIZE)
+		return false;
+	if (hdr.nodeIndcsTotalCount > POOL_TOTAL_SIZE || hdr.nodeIndcsPrefixLen + hdr.nodeIndcsTailCount != hdr.nodeIndcsTotalCount)
+		return false;
+
+	openNodes.clear();
+	selectedNodes.clear();
+	openNodes.reserve(256);
+	selectedNodes.reserve(256);
+
+	layerNumber = hdr.layerNumber;
+	numLeafNodes = hdr.numLeafNodes;
+	updateCounter = hdr.updateCounter;
+	numOpenNodes = hdr.numOpenNodes;
+	numClosedNodes = hdr.numClosedNodes;
+	maxNodesAlloced = hdr.maxNodesAlloced;
+	numRootNodes = hdr.numRootNodes;
+	xRootNodes = hdr.xRootNodes;
+	zRootNodes = hdr.zRootNodes;
+	rootNodeSize = hdr.rootNodeSize;
+	rootMask = hdr.rootMask;
+	xsize = hdr.xsize;
+	zsize = hdr.zsize;
+	maxRelSpeedMod = hdr.maxRelSpeedMod;
+	avgRelSpeedMod = hdr.avgRelSpeedMod;
+	useShortestPath = (hdr.useShortestPath != 0);
+
+	curSpeedMods.resize(hdr.curSpeedModsCount);
+	curSpeedBins.resize(hdr.curSpeedBinsCount);
+	mapSquareStatusCache.resize(hdr.mapSquareStatusCount);
+
+	if (!ReadBytes(data, size, offset, curSpeedMods.data(), curSpeedMods.size() * sizeof(SpeedModType)))
+		return false;
+	if (!ReadBytes(data, size, offset, curSpeedBins.data(), curSpeedBins.size() * sizeof(SpeedBinType)))
+		return false;
+	if (!ReadBytes(data, size, offset, mapSquareStatusCache.data(), mapSquareStatusCache.size() * sizeof(NodeSpeedBinCache)))
+		return false;
+
+	nodeIndcs.resize(hdr.nodeIndcsTotalCount);
+	for (uint32_t i = 0; i < hdr.nodeIndcsPrefixLen; ++i) {
+		nodeIndcs[i] = POOL_TOTAL_SIZE - 1u - i;
+	}
+	if (hdr.nodeIndcsTailCount > 0) {
+		if (!ReadBytes(data, size, offset, nodeIndcs.data() + hdr.nodeIndcsPrefixLen, static_cast<size_t>(hdr.nodeIndcsTailCount) * sizeof(uint32_t)))
+			return false;
+	}
+
+	for (size_t c = 0; c < NUM_POOL_CHUNKS; ++c)
+		poolNodes[c].clear();
+
+	const uint32_t numNeededChunks = (hdr.maxNodesAlloced > 0)
+		? ((static_cast<uint32_t>(hdr.maxNodesAlloced) + POOL_CHUNK_SIZE - 1u) / POOL_CHUNK_SIZE)
+		: 0u;
+	if (numNeededChunks > NUM_POOL_CHUNKS)
+		return false;
+	for (uint32_t c = 0; c < numNeededChunks; ++c)
+		poolNodes[c].resize(POOL_CHUNK_SIZE);
+
+	for (int32_t idx = 0; idx < hdr.maxNodesAlloced; ++idx) {
+		CachedNodePOD pod{};
+		if (!ReadBytes(data, size, offset, &pod, sizeof(pod)))
+			return false;
+
+		INode* node = GetPoolNode(static_cast<unsigned int>(idx));
+		node->nodeNumber = pod.nodeNumber;
+		node->index = pod.index;
+		for (int k = 0; k < 4; ++k)
+			node->points[k] = pod.points[k];
+		node->moveCostAvg = pod.moveCostAvg;
+		if (pod.childBaseIndex != -1u && (static_cast<uint64_t>(pod.childBaseIndex) + 4ull > static_cast<uint64_t>(hdr.maxNodesAlloced)))
+			return false;
+		node->childBaseIndex = pod.childBaseIndex;
+
+		if (pod.numNeighbours > 0) {
+			node->neighbours.resize(pod.numNeighbours);
+			if (!ReadBytes(data, size, offset, node->neighbours.data(), static_cast<size_t>(pod.numNeighbours) * sizeof(INode::NeighbourPoints)))
+				return false;
+		} else {
+			node->neighbours.clear();
+		}
+	}
+
+	return (offset == size);
+}

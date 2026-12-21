@@ -47,6 +47,7 @@ public:
 			memTextures = std::move(ta.memTextures);
 			files = std::move(ta.files);
 			textures = std::move(ta.textures);
+			cachedAllocatorEntries = std::move(ta.cachedAllocatorEntries);
 			texToName = std::move(ta.texToName);
 			atlasTex = std::move(ta.atlasTex);
 			initialized = ta.initialized;
@@ -56,6 +57,14 @@ public:
 			atlasSizeY = ta.atlasSizeY;
 
 			reloadable = ta.reloadable;
+			loadedFromCache = ta.loadedFromCache;
+			cachedAtlasSize = ta.cachedAtlasSize;
+			cachedNumPages = ta.cachedNumPages;
+			cachedNumLevels = ta.cachedNumLevels;
+			cacheKeyToSave = std::move(ta.cacheKeyToSave);
+			cachedReloadPairs = std::move(ta.cachedReloadPairs);
+			cachedReloadHasPerlin = ta.cachedReloadHasPerlin;
+			cachedReloadPerlinSize = ta.cachedReloadPerlinSize;
 
 			// Trick to not call destructor on atlasAllocator multiple times
 			ta.atlasAllocator = nullptr;
@@ -68,6 +77,8 @@ public:
 	size_t AddTexFromMem(std::string name, int xsize, int ysize, TextureType texType, const void* data);
 	// add a texture from a file
 	size_t AddTexFromFile(std::string name, const std::string& file);
+	// add multiple textures from files (parallel decode, deterministic insertion order)
+	void AddTexFromFilesBatch(const std::vector<std::pair<std::string, std::string>>& nameFilePairs);
 	// add a blank texture
 	size_t AddTex(std::string name, int xsize, int ysize, TextureType texType = RGBA32);
 
@@ -86,6 +97,18 @@ public:
 	 *         into the specified maxsize.
 	 */
 	bool Finalize();
+
+	bool TryLoadFromCache(const std::string& cacheKey);
+	void SetCacheKeyToSave(std::string cacheKey) { cacheKeyToSave = std::move(cacheKey); }
+	void SetCachedReloadInfo(
+		std::vector<std::pair<std::string, std::string>> pairs,
+		bool hasPerlin = false,
+		int perlinSize = 0
+	) {
+		cachedReloadPairs = std::move(pairs);
+		cachedReloadHasPerlin = hasPerlin;
+		cachedReloadPerlinSize = perlinSize;
+	}
 
 	/**
 	 * @return a boolean true if the texture exists within
@@ -187,11 +210,20 @@ protected:
 
 	spring::unordered_map<std::string, size_t> files;
 	spring::unordered_map<std::string, AtlasedTexture> textures;
+	spring::unordered_map<std::string, IAtlasAllocator::SAtlasEntry> cachedAllocatorEntries;
 	spring::unordered_map<AtlasedTexture*, std::string> texToName;  // non-creg serialization
 
 	std::unique_ptr<GL::TextureBase> atlasTex;
 
 	bool initialized = false;
+	bool loadedFromCache = false;
+	int2 cachedAtlasSize = { 0, 0 };
+	uint32_t cachedNumPages = 0;
+	int cachedNumLevels = 0;
+	std::string cacheKeyToSave;
+	std::vector<std::pair<std::string, std::string>> cachedReloadPairs;
+	bool cachedReloadHasPerlin = false;
+	int cachedReloadPerlinSize = 0;
 
 	// set to true to write finalized texture atlas to disk
 	static inline bool debug = false;

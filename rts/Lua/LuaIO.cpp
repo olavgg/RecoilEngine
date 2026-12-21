@@ -9,6 +9,7 @@
 
 #include <string>
 #include <array>
+#include <filesystem>
 #include <nowide/cstdio.hpp>
 
 #include "LuaIO.h"
@@ -27,6 +28,80 @@
 /******************************************************************************/
 /******************************************************************************/
 
+static bool IsProtectedEngineCachePath(const std::string& path)
+{
+	std::string norm = StringToLower(path);
+	for (char& c : norm) {
+		if (c == '\\')
+			c = '/';
+	}
+	// Inspect path segments and protect engine-owned cache subdirectories under <writeDir>/cache/.
+	static constexpr const char* kProtectedCacheSubdirs[] = {
+		"luabc", "maps", "atlases", "cursors", "shaders", "qtpfs", "defs", "pool_fast"
+	};
+	auto isProtectedSubdir = [](const std::string& name) {
+		for (const char* sub : kProtectedCacheSubdirs) {
+			if (name == sub)
+				return true;
+		}
+		return false;
+	};
+	std::vector<std::string> segs;
+	size_t i = 0;
+	while (i < norm.size()) {
+		while (i < norm.size() && norm[i] == '/')
+			++i;
+		if (i >= norm.size())
+			break;
+		size_t j = norm.find('/', i);
+		if (j == std::string::npos)
+			j = norm.size();
+		std::string seg = norm.substr(i, j - i);
+		i = j;
+		if (seg == ".")
+			continue;
+#ifdef _WIN32
+		if (seg.find(':') != std::string::npos)
+			return true;
+#endif
+		while (!seg.empty() && (seg.back() == '.' || seg.back() == ' '))
+			seg.pop_back();
+		if (!seg.empty())
+			segs.push_back(std::move(seg));
+	}
+	if (segs.size() >= 2 && segs[0] == "cache" && isProtectedSubdir(segs[1]))
+		return true;
+
+	// Also verify canonical resolved path does not enter <writeDir>/cache/<engineSubdir> (catches symlinks/aliases).
+	std::error_code ec;
+	const std::string writeDir = dataDirsAccess.InWriteDir(".") ? FileSystem::EnsurePathSepAtEnd(FileSystem::GetCwd()) : std::string{};
+	if (!writeDir.empty()) {
+		const std::filesystem::path cacheRoot = std::filesystem::weakly_canonical(std::filesystem::path(writeDir) / "cache", ec);
+		if (!ec) {
+			const std::filesystem::path resolved = std::filesystem::weakly_canonical(std::filesystem::path(path), ec);
+			if (!ec) {
+				auto itRoot = cacheRoot.begin();
+				auto itPath = resolved.begin();
+				bool underCache = true;
+				for (; itRoot != cacheRoot.end(); ++itRoot, ++itPath) {
+					if (itPath == resolved.end() || StringToLower(itRoot->string()) != StringToLower(itPath->string())) {
+						underCache = false;
+						break;
+					}
+				}
+				if (underCache && itPath != resolved.end()) {
+					std::string sub = StringToLower(itPath->string());
+					while (!sub.empty() && (sub.back() == '.' || sub.back() == ' '))
+						sub.pop_back();
+					if (isProtectedSubdir(sub))
+						return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
 static bool IsSafePath(const std::string& path)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
@@ -42,6 +117,8 @@ static bool IsSafePath(const std::string& path)
 	) {
 		return false;
 	}
+	if (IsProtectedEngineCachePath(path))
+		return false;
 
 	return true;
 }
@@ -82,6 +159,8 @@ bool LuaIO::SafeWritePath(const std::string& path)
 	const std::string ext = FileSystem::GetExtensionLowerCase(path);
 
 	if (std::find(std::begin(exeFiles), std::end(exeFiles), ext) != exeFiles.end())
+		return false;
+	if (IsProtectedEngineCachePath(path))
 		return false;
 
 	return dataDirsAccess.InWriteDir(path);

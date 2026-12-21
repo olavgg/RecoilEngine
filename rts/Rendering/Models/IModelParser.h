@@ -10,6 +10,7 @@
 #include <future>
 
 #include "System/UnorderedMap.hpp"
+#include "System/UnorderedSet.hpp"
 
 struct S3DModel;
 
@@ -62,6 +63,7 @@ private:
 
 	//can't be weak_ptr here, because in that case there are no owners left for futures. preloadFutures needs to own futures
 	std::vector<std::shared_future<void>> preloadFutures;
+	spring::unordered_set<std::string> enqueuedPreloads;
 
 	std::vector<S3DModel> models;
 	std::vector< std::pair<std::string, std::string> > errors;

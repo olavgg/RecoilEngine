@@ -33,8 +33,11 @@
 #include "System/Config/ConfigHandler.h"
 #include "System/Exceptions.h"
 #include "System/FileSystem/FileHandler.h"
+#include "System/FileSystem/FileSystem.h"
+#include "Game/GameSetup.h"
 #include "Lua/LuaParser.h"
 #include "Map/Ground.h"
+#include "Map/SMF/SMFMapCache.h"
 #include "Sim/Misc/GlobalConstants.h"
 #include "System/SpringMath.h"
 #include "System/StringHash.h"
@@ -42,6 +45,7 @@
 #include "System/Platform/Threading.h"
 #include "System/Platform/Watchdog.h"
 #include "System/Threading/SpringThreading.h"
+#include "System/Threading/ThreadPool.h"
 
 #include "System/float3.h"
 
@@ -849,6 +853,7 @@ void CSound::UpdateThread(int cfgMaxSounds)
 	}
 
 	{
+		StopAsyncPreload();
 		Watchdog::DeregisterThread(WDT_AUDIO);
 
 		LOG("[Sound::%s][3] #sources=%u #items=%u", __func__, uint32_t(soundSources.size()), uint32_t(soundItems.size()));
@@ -875,6 +880,8 @@ void CSound::Update()
 {
 	std::lock_guard<spring::recursive_mutex> lck(soundMutex);
 
+	ProcessAsyncPreloadedSounds();
+
 	// limit consumption-rate to prevent source starvation
 	// lock is held, size can not be changed except by loop
 	for (size_t i = 0, n = std::min(size_t(4), preloadSet.size()); i < n; i++) {
@@ -887,6 +894,84 @@ void CSound::Update()
 
 	CheckError("[Sound::Update]");
 	UpdateListenerReal();
+}
+
+void CSound::StopAsyncPreload()
+{
+	std::lock_guard<spring::recursive_mutex> lck(soundMutex);
+	asyncPreloadCancel.store(true, std::memory_order_release);
+	for (auto& fut : asyncPreloadWorkers) {
+		if (fut.valid())
+			fut.wait();
+	}
+	asyncPreloadWorkers.clear();
+	asyncPreloadActiveWorkers.store(0, std::memory_order_release);
+
+	{
+		std::lock_guard<spring::mutex> qLck(asyncPreloadMutex);
+		asyncDecodedQueue.clear();
+	}
+	asyncPreloadNames.clear();
+	asyncPreloadCancel.store(false, std::memory_order_release);
+}
+
+void CSound::ProcessAsyncPreloadedSounds()
+{
+	constexpr size_t MAX_UPLOADS_PER_TICK = 32;
+	std::vector<AsyncDecodedSound> batch;
+	{
+		std::lock_guard<spring::mutex> qLck(asyncPreloadMutex);
+		const size_t n = std::min(MAX_UPLOADS_PER_TICK, asyncDecodedQueue.size());
+		batch.reserve(n);
+		for (size_t i = 0; i < n; ++i) {
+			batch.push_back(std::move(asyncDecodedQueue.front()));
+			asyncDecodedQueue.pop_front();
+		}
+	}
+
+	for (auto& res : batch) {
+		if (SoundBuffer::GetId(res.path) > 0 || failureSet.find(res.path) != failureSet.end())
+			continue;
+
+		if (res.fileMissing) {
+			LOG_L(L_ERROR, "[LoadSoundBuffer] unable to open audio file \"%s\"", res.path.c_str());
+			failureSet.insert(res.path);
+			continue;
+		}
+		if (res.unknownExt) {
+			LOG_L(L_WARNING, "[LoadSoundBuffer] unknown audio format \"%s\"", res.ext.c_str());
+		}
+
+		SoundBuffer soundBuf;
+		soundBuf.UploadDecoded(res.decoded);
+		CheckError("[Sound::LoadSoundBuffer]");
+
+		if (soundBuf.GetLength() <= 0.0f) {
+			LOG_L(L_WARNING, "[LoadSoundBuffer] failed to load file \"%s\"", res.path.c_str());
+			failureSet.insert(res.path);
+			continue;
+		}
+
+		SoundBuffer::Insert(std::move(soundBuf));
+	}
+
+	if (!asyncPreloadNames.empty() && asyncPreloadActiveWorkers.load(std::memory_order_acquire) == 0) {
+		bool queueEmpty = false;
+		{
+			std::lock_guard<spring::mutex> qLck(asyncPreloadMutex);
+			queueEmpty = asyncDecodedQueue.empty();
+		}
+		if (queueEmpty) {
+			std::vector<std::string> names = std::move(asyncPreloadNames);
+			asyncPreloadNames.clear();
+			for (const std::string& name : names) {
+				if (FindLoadedSoundId(name) > 0)
+					continue;
+				if (const auto it = soundItemDefsMap.find(name); it != soundItemDefsMap.end())
+					MakeItemFromDef(it->second);
+			}
+		}
+	}
 }
 
 size_t CSound::MakeItemFromDef(const SoundItemNameMap& itemDef)
@@ -967,22 +1052,150 @@ void CSound::PrintDebugInfo()
 	LOG_L(L_DEBUG, "# SoundItems: %i", (int)soundItems.size());
 }
 
+namespace {
+
+struct SoundDefsCacheHeader {
+	uint32_t magic;
+	uint32_t version;
+	uint32_t numDefaultKV;
+	uint32_t numItems;
+	uint32_t numPreloadNames;
+	uint32_t reserved;
+};
+
+static constexpr uint32_t SOUND_DEFS_CACHE_MAGIC = 0x444e5352u; // "RSND"
+static constexpr uint32_t SOUND_DEFS_CACHE_VERSION = 1u;
+
+static void WriteCacheString(std::ofstream& ofs, const std::string& s) {
+	const uint32_t len = static_cast<uint32_t>(s.size());
+	ofs.write(reinterpret_cast<const char*>(&len), sizeof(len));
+	if (len > 0)
+		ofs.write(s.data(), static_cast<std::streamsize>(len));
+}
+
+static bool ReadCacheString(std::ifstream& ifs, std::string& out) {
+	uint32_t len = 0;
+	ifs.read(reinterpret_cast<char*>(&len), sizeof(len));
+	if (!ifs || len > 65536)
+		return false;
+	out.resize(len);
+	if (len > 0)
+		ifs.read(out.data(), static_cast<std::streamsize>(len));
+	return static_cast<bool>(ifs);
+}
+
+static std::string ComputeSoundDefsCachePath(const std::string& fileName) {
+	if (!SMFMapCache::IsEnabled() || fileName != "gamedata/sounds.lua" || gameSetup == nullptr)
+		return {};
+	if (CFileHandler::FileExists(fileName, SPRING_VFS_RAW))
+		return {};
+
+	const std::string modKey = SMFMapCache::GetCurrentModKey();
+	const std::string mapKey = SMFMapCache::GetCurrentMapKey();
+	if (modKey.empty() || mapKey.empty())
+		return {};
+
+	const std::string writeRoot = SMFMapCache::GetWriteRoot();
+	if (writeRoot.empty())
+		return {};
+
+	uint64_t h = SMFMapCache::HashString64(modKey);
+	h = SMFMapCache::HashString64(mapKey, h);
+	for (const std::string& mut : gameSetup->GetMutatorsCont())
+		h = SMFMapCache::HashString64(mut, h);
+
+	auto hashSortedMap = [&h](const spring::unordered_map<std::string, std::string>& m) {
+		std::vector<std::pair<std::string, std::string>> sorted(m.begin(), m.end());
+		std::sort(sorted.begin(), sorted.end());
+		for (const auto& [k, v] : sorted) {
+			h = SMFMapCache::HashString64(k, h);
+			h = SMFMapCache::HashString64(v, h);
+		}
+	};
+	hashSortedMap(CGameSetup::GetModOptions());
+	hashSortedMap(CGameSetup::GetMapOptions());
+
+	return writeRoot + "cache/defs/sounds_" + SMFMapCache::FormatHash64(h) + ".bin";
+}
+
+} // namespace
+
 bool CSound::LoadSoundDefsImpl(LuaParser* defsParser)
 {
 	// can be called from LuaUnsyncedCtrl too
 	std::lock_guard<spring::recursive_mutex> lck(soundMutex);
 
-	defsParser->Execute();
-
 	const std::string& fileName = defsParser->fileName;
-	const std::string& errorLog = defsParser->GetErrorLog();
+	const std::string cachePath = ComputeSoundDefsCachePath(fileName);
 
-	if (!defsParser->IsValid()) {
-		LOG_L(L_WARNING, "[%s] could not load %s: %s", __func__, fileName.c_str(), errorLog.c_str());
-		return false;
+	std::vector<std::string> preloadNames;
+	bool loadedFromCache = false;
+
+	if (!cachePath.empty()) {
+		std::ifstream ifs(cachePath, std::ios::binary);
+		if (ifs.is_open()) {
+			SoundDefsCacheHeader hdr{};
+			ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+			if (ifs && hdr.magic == SOUND_DEFS_CACHE_MAGIC && hdr.version == SOUND_DEFS_CACHE_VERSION
+				&& hdr.numDefaultKV <= 1024 && hdr.numItems <= 65536 && hdr.numPreloadNames <= 65536)
+			{
+				SoundItemNameMap cachedDefault;
+				std::vector<std::pair<std::string, SoundItemNameMap>> cachedItems;
+				std::vector<std::string> cachedPreload;
+				cachedItems.reserve(hdr.numItems);
+				cachedPreload.reserve(hdr.numPreloadNames);
+
+				bool ok = true;
+				for (uint32_t i = 0; i < hdr.numDefaultKV && ok; ++i) {
+					std::string k, v;
+					ok = ReadCacheString(ifs, k) && ReadCacheString(ifs, v);
+					if (ok)
+						cachedDefault.emplace(std::move(k), std::move(v));
+				}
+				for (uint32_t i = 0; i < hdr.numItems && ok; ++i) {
+					std::string itemName;
+					uint32_t numKV = 0;
+					ok = ReadCacheString(ifs, itemName) && static_cast<bool>(ifs.read(reinterpret_cast<char*>(&numKV), sizeof(numKV))) && numKV <= 1024;
+					SoundItemNameMap kvMap;
+					for (uint32_t j = 0; j < numKV && ok; ++j) {
+						std::string k, v;
+						ok = ReadCacheString(ifs, k) && ReadCacheString(ifs, v);
+						if (ok)
+							kvMap.emplace(std::move(k), std::move(v));
+					}
+					if (ok)
+						cachedItems.emplace_back(std::move(itemName), std::move(kvMap));
+				}
+				for (uint32_t i = 0; i < hdr.numPreloadNames && ok; ++i) {
+					std::string pn;
+					ok = ReadCacheString(ifs, pn);
+					if (ok)
+						cachedPreload.push_back(std::move(pn));
+				}
+
+				if (ok) {
+					if (!cachedDefault.empty())
+						defaultItemNameMap = std::move(cachedDefault);
+					for (auto& [itemName, kvMap] : cachedItems)
+						soundItemDefsMap[itemName] = std::move(kvMap);
+					preloadNames = std::move(cachedPreload);
+					loadedFromCache = true;
+					LOG("[%s] loaded %u cached sounds for %s", __func__, hdr.numItems, fileName.c_str());
+				}
+			}
+		}
 	}
 
-	{
+	if (!loadedFromCache) {
+		defsParser->Execute();
+
+		const std::string& errorLog = defsParser->GetErrorLog();
+
+		if (!defsParser->IsValid()) {
+			LOG_L(L_WARNING, "[%s] could not load %s: %s", __func__, fileName.c_str(), errorLog.c_str());
+			return false;
+		}
+
 		const LuaTable& soundRoot = defsParser->GetRoot();
 		const LuaTable& soundItemTable = soundRoot.SubTable("SoundItems");
 
@@ -991,41 +1204,215 @@ bool CSound::LoadSoundDefsImpl(LuaParser* defsParser)
 			return false;
 		}
 
-		{
-			std::vector<std::string> keys;
-			soundItemTable.GetKeys(keys);
+		std::vector<std::string> keys;
+		soundItemTable.GetKeys(keys);
 
-			for (const std::string& name: keys) {
-				SoundItemNameMap bufmap;
-				const LuaTable buf(soundItemTable.SubTable(name));
-				buf.GetMap(bufmap);
-				bufmap["name"] = name;
+		preloadNames.reserve(keys.size());
+		std::vector<std::string> parsedItemNames;
+		parsedItemNames.reserve(keys.size());
 
-				if (name == "default") {
-					defaultItemNameMap = std::move(bufmap);
-					defaultItemNameMap.erase("name"); // must be empty for default item
-					defaultItemNameMap.erase("file");
-					continue;
-				}
+		for (const std::string& name: keys) {
+			SoundItemNameMap bufmap;
+			const LuaTable buf(soundItemTable.SubTable(name));
+			buf.GetMap(bufmap);
+			bufmap["name"] = name;
 
-				if (soundItemDefsMap.find(name) != soundItemDefsMap.end())
-					LOG_L(L_WARNING, "[%s] sound %s overwrites %s", __func__, fileName.c_str(), name.c_str());
-
-				if (!buf.KeyExists("file")) {
-					// no file, drop
-					LOG_L(L_WARNING, "[%s] sound %s is missing file tag (ignoring)", __func__, name.c_str());
-					continue;
-				}
-
-				soundItemDefsMap[name] = std::move(bufmap);
-
-				if (!buf.KeyExists("preload"))
-					continue;
-
-				MakeItemFromDef(soundItemDefsMap[name]);
+			if (name == "default") {
+				defaultItemNameMap = std::move(bufmap);
+				defaultItemNameMap.erase("name"); // must be empty for default item
+				defaultItemNameMap.erase("file");
+				continue;
 			}
 
-			LOG("[%s] parsed %i sounds from %s", __func__, (int)keys.size(), fileName.c_str());
+			if (soundItemDefsMap.find(name) != soundItemDefsMap.end())
+				LOG_L(L_WARNING, "[%s] sound %s overwrites %s", __func__, fileName.c_str(), name.c_str());
+
+			if (!buf.KeyExists("file")) {
+				// no file, drop
+				LOG_L(L_WARNING, "[%s] sound %s is missing file tag (ignoring)", __func__, name.c_str());
+				continue;
+			}
+
+			soundItemDefsMap[name] = std::move(bufmap);
+			parsedItemNames.push_back(name);
+
+			if (!buf.KeyExists("preload"))
+				continue;
+
+			preloadNames.push_back(name);
+		}
+
+		if (!cachePath.empty()) {
+			const std::string defsDir = SMFMapCache::GetWriteRoot() + "cache/defs/";
+			if (FileSystem::CreateDirectory(defsDir)) {
+				const std::string tmpPath = SMFMapCache::UniqueTempPath(cachePath);
+				std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+				if (ofs.is_open()) {
+					SoundDefsCacheHeader hdr{};
+					hdr.magic = SOUND_DEFS_CACHE_MAGIC;
+					hdr.version = SOUND_DEFS_CACHE_VERSION;
+					hdr.numDefaultKV = static_cast<uint32_t>(defaultItemNameMap.size());
+					hdr.numItems = static_cast<uint32_t>(parsedItemNames.size());
+					hdr.numPreloadNames = static_cast<uint32_t>(preloadNames.size());
+					hdr.reserved = 0;
+
+					ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+					for (const auto& [k, v] : defaultItemNameMap) {
+						WriteCacheString(ofs, k);
+						WriteCacheString(ofs, v);
+					}
+					for (const std::string& itemName : parsedItemNames) {
+						const auto& kvMap = soundItemDefsMap[itemName];
+						WriteCacheString(ofs, itemName);
+						const uint32_t numKV = static_cast<uint32_t>(kvMap.size());
+						ofs.write(reinterpret_cast<const char*>(&numKV), sizeof(numKV));
+						for (const auto& [k, v] : kvMap) {
+							WriteCacheString(ofs, k);
+							WriteCacheString(ofs, v);
+						}
+					}
+					for (const std::string& pn : preloadNames)
+						WriteCacheString(ofs, pn);
+
+					ofs.close();
+					if (ofs.good() && SMFMapCache::AtomicReplaceFile(tmpPath, cachePath)) {
+						// Enforce a 32 MB LRU budget on cache/defs so old mod/option combinations don't grow unbounded.
+						std::error_code ec;
+						const std::filesystem::path root(defsDir);
+						const std::filesystem::path keepFs(cachePath);
+						struct DefEntry {
+							std::filesystem::path path;
+							uint64_t bytes = 0;
+							std::filesystem::file_time_type mtime{};
+						};
+						std::vector<DefEntry> entries;
+						uint64_t totalBytes = 0;
+						for (const auto& f : std::filesystem::directory_iterator(root, ec)) {
+							if (!f.is_regular_file(ec) || f.path().extension() != ".bin")
+								continue;
+							const uint64_t sz = f.file_size(ec);
+							if (ec)
+								continue;
+							auto mt = f.last_write_time(ec);
+							if (ec)
+								continue;
+							totalBytes += sz;
+							entries.push_back({ f.path(), sz, mt });
+						}
+						constexpr uint64_t MAX_DEFS_CACHE_BYTES = 32ull * 1024ull * 1024ull;
+						if (totalBytes > MAX_DEFS_CACHE_BYTES) {
+							std::sort(entries.begin(), entries.end(), [](const DefEntry& a, const DefEntry& b) {
+								return a.mtime < b.mtime;
+							});
+							for (const auto& e : entries) {
+								if (totalBytes <= MAX_DEFS_CACHE_BYTES)
+									break;
+								if (e.path == keepFs)
+									continue;
+								std::error_code rmEc;
+								if (std::filesystem::remove(e.path, rmEc) && !rmEc)
+									totalBytes = (totalBytes > e.bytes) ? (totalBytes - e.bytes) : 0;
+							}
+						}
+					} else {
+						std::error_code rmEc;
+						std::filesystem::remove(tmpPath, rmEc);
+					}
+				}
+			}
+		}
+
+		LOG("[%s] parsed %i sounds from %s", __func__, (int)keys.size(), fileName.c_str());
+	}
+
+	{
+		{
+			// Decode unique preloaded sound files asynchronously in background workers
+			// so Game::LoadDefs (Sound) returns immediately, while the audio thread
+			// uploads decoded PCM buffers into OpenAL during the rest of loading/pregame.
+			if (!preloadNames.empty()) {
+				// Preserve any still-pending preload names from an earlier LoadSoundDefs call
+				// before restarting the async decode batch so they are not dropped.
+				std::vector<std::string> prevPending = asyncPreloadNames;
+				StopAsyncPreload();
+				if (!prevPending.empty()) {
+					preloadNames.insert(preloadNames.end(),
+						std::make_move_iterator(prevPending.begin()),
+						std::make_move_iterator(prevPending.end()));
+				}
+
+				spring::unordered_set<std::string> seenPaths;
+				std::vector<std::string> uniquePaths;
+				uniquePaths.reserve(preloadNames.size());
+
+				for (const std::string& name : preloadNames) {
+					const auto it = soundItemDefsMap[name].find("file");
+					if (it == soundItemDefsMap[name].end())
+						continue;
+					const std::string& path = it->second;
+					if (SoundBuffer::GetId(path) > 0 || failureSet.find(path) != failureSet.end())
+						continue;
+					if (seenPaths.insert(path).second)
+						uniquePaths.push_back(path);
+				}
+
+				if (uniquePaths.empty()) {
+					for (const std::string& name : preloadNames) {
+						MakeItemFromDef(soundItemDefsMap[name]);
+					}
+				} else {
+					asyncPreloadNames = std::move(preloadNames);
+					const size_t numWorkers = std::min<size_t>(4, uniquePaths.size());
+					asyncPreloadActiveWorkers.store(static_cast<uint32_t>(numWorkers), std::memory_order_release);
+					asyncPreloadCancel.store(false, std::memory_order_release);
+
+					auto sharedPaths = std::make_shared<std::vector<std::string>>(std::move(uniquePaths));
+					asyncPreloadWorkers.reserve(numWorkers);
+
+					for (size_t w = 0; w < numWorkers; ++w) {
+						asyncPreloadWorkers.push_back(std::async(std::launch::async, [this, sharedPaths, w, numWorkers]() {
+							for (size_t idx = w; idx < sharedPaths->size(); idx += numWorkers) {
+								if (asyncPreloadCancel.load(std::memory_order_acquire))
+									break;
+
+								const std::string& path = (*sharedPaths)[idx];
+								AsyncDecodedSound res;
+								res.path = path;
+
+								CFileHandler file(path, SPRING_VFS_RAW_FIRST);
+								if (!file.FileExists()) {
+									res.fileMissing = true;
+								} else {
+									std::vector<std::uint8_t> rawBuf = std::move(file.GetBuffer());
+									if (rawBuf.empty()) {
+										rawBuf.resize(file.FileSize());
+										file.Read(rawBuf.data(), rawBuf.size());
+									}
+
+									const std::string soundExt = file.GetFileExt();
+									switch (soundExt.empty() ? '\0' : soundExt[0]) {
+										case 'w': { res.decoded = SoundBuffer::DecodeWAV   (path, rawBuf); } break;
+										case 'o': { res.decoded = SoundBuffer::DecodeVorbis(path, rawBuf); } break;
+										case 'm': { res.decoded = SoundBuffer::DecodeMp3   (path, rawBuf); } break;
+										default : {
+											res.unknownExt = true;
+											res.ext = soundExt;
+										} break;
+									}
+								}
+
+								if (asyncPreloadCancel.load(std::memory_order_acquire))
+									break;
+
+								std::lock_guard<spring::mutex> qLck(asyncPreloadMutex);
+								asyncDecodedQueue.push_back(std::move(res));
+							}
+
+							asyncPreloadActiveWorkers.fetch_sub(1, std::memory_order_acq_rel);
+						}));
+					}
+				}
+			}
 		}
 	}
 

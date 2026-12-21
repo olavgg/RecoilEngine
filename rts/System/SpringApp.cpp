@@ -67,6 +67,7 @@
 #include "System/EventHandler.h"
 #include "System/Exceptions.h"
 #include "System/GlobalConfig.h"
+#include "System/LobbyPreloader.h"
 #include "System/SpringMath.h"
 #include "System/MsgStrings.h"
 #include "System/SafeUtil.h"
@@ -79,6 +80,7 @@
 #include "System/Config/ConfigHandler.h"
 #include "System/creg/creg_runtime_tests.h"
 #include "System/FileSystem/ArchiveScanner.h"
+#include "System/FileSystem/Archives/PoolArchive.h"
 #include "System/FileSystem/DataDirLocater.h"
 #include "System/FileSystem/DataDirsAccess.h"
 #include "System/FileSystem/FileHandler.h"
@@ -180,6 +182,8 @@ static void ConsolePrintInitialize(const std::string& configSource, bool safemod
 
 	LOG_DISABLE();
 	FileSystemInitializer::PreInitializeConfigHandler(configSource, "", safemode);
+	if (configHandler != nullptr)
+		CPoolArchive::SetFastCacheEnabled(configHandler->GetBool("UseMapFastCache"));
 	FileSystemInitializer::InitializeLogOutput();
 	LOG_ENABLE();
 }
@@ -589,6 +593,8 @@ void SpringApp::ParseCmdLine(int argc, char* argv[])
 	// if this fails, configHandler remains null
 	// logOutput's init depends on configHandler
 	FileSystemInitializer::PreInitializeConfigHandler(FLAGS_config, FLAGS_name, FLAGS_safemode);
+	if (configHandler != nullptr)
+		CPoolArchive::SetFastCacheEnabled(configHandler->GetBool("UseMapFastCache"));
 	FileSystemInitializer::InitializeLogOutput();
 }
 
@@ -809,6 +815,7 @@ void SpringApp::Reload(const std::string script)
 	// do not cleanup+reinit; LuaVFS thread might see NULL while scanner is temporarily gone
 	// handling that in ScanAllDirs would leave the archive-cache incomplete, which also has
 	// implications for sync
+	LobbyPreloader::Shutdown();
 	FileSystemInitializer::Reload();
 	#endif
 
@@ -1064,6 +1071,7 @@ void SpringApp::Kill(bool fromRun)
 	globalConfig.RemoveConfigNotify();
 
 	// also gets rid of configHandler
+	LobbyPreloader::Shutdown();
 	FileSystemInitializer::Cleanup();
 	DataDirLocater::FreeInstance();
 	ThreadPool::ClearExtJobs();
