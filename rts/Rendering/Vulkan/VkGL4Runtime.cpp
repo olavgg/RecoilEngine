@@ -1446,17 +1446,24 @@ bool VkGL4Runtime::Init(const VkContext& ctx)
 
 	const VkShaderStageFlags allStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT
 		| (ctx.hasGeometryShader ? VK_SHADER_STAGE_GEOMETRY_BIT : 0u);
+	partialBindEnabled = ctx.hasBindless;
 
 	// Set 0: 17 UBOs (0..15 GL UBOs + 16 _VkDefaultUniforms)
 	{
 		VkDescriptorSetLayoutBinding binds[MAX_UBOS]{};
+		VkDescriptorBindingFlags bFlags[MAX_UBOS]{};
 		for (uint32_t i = 0; i < MAX_UBOS; ++i) {
 			binds[i].binding = i;
 			binds[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 			binds[i].descriptorCount = 1;
 			binds[i].stageFlags = allStages;
+			bFlags[i] = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
 		}
+		VkDescriptorSetLayoutBindingFlagsCreateInfo bfCi{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO };
+		bfCi.bindingCount = MAX_UBOS;
+		bfCi.pBindingFlags = bFlags;
 		VkDescriptorSetLayoutCreateInfo ci{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+		ci.pNext = partialBindEnabled ? &bfCi : nullptr;
 		ci.bindingCount = MAX_UBOS;
 		ci.pBindings = binds;
 		if (ctx.fn.vkCreateDescriptorSetLayout(ctx.device, &ci, nullptr, &uboSetLayout) != VK_SUCCESS) {
@@ -1468,13 +1475,19 @@ bool VkGL4Runtime::Init(const VkContext& ctx)
 	// Set 1: 16 SSBOs (0..15 GL SSBOs)
 	{
 		VkDescriptorSetLayoutBinding binds[MAX_SSBOS]{};
+		VkDescriptorBindingFlags bFlags[MAX_SSBOS]{};
 		for (uint32_t i = 0; i < MAX_SSBOS; ++i) {
 			binds[i].binding = i;
 			binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 			binds[i].descriptorCount = 1;
 			binds[i].stageFlags = allStages;
+			bFlags[i] = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
 		}
+		VkDescriptorSetLayoutBindingFlagsCreateInfo bfCi{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO };
+		bfCi.bindingCount = MAX_SSBOS;
+		bfCi.pBindingFlags = bFlags;
 		VkDescriptorSetLayoutCreateInfo ci{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+		ci.pNext = partialBindEnabled ? &bfCi : nullptr;
 		ci.bindingCount = MAX_SSBOS;
 		ci.pBindings = binds;
 		if (ctx.fn.vkCreateDescriptorSetLayout(ctx.device, &ci, nullptr, &ssboSetLayout) != VK_SUCCESS) {
@@ -1486,13 +1499,19 @@ bool VkGL4Runtime::Init(const VkContext& ctx)
 	// Set 2: 16 Combined Image Samplers (0..15 shader samplers)
 	{
 		VkDescriptorSetLayoutBinding binds[MAX_SAMPLERS]{};
+		VkDescriptorBindingFlags bFlags[MAX_SAMPLERS]{};
 		for (uint32_t i = 0; i < MAX_SAMPLERS; ++i) {
 			binds[i].binding = i;
 			binds[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 			binds[i].descriptorCount = 1;
 			binds[i].stageFlags = allStages;
+			bFlags[i] = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
 		}
+		VkDescriptorSetLayoutBindingFlagsCreateInfo bfCi{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO };
+		bfCi.bindingCount = MAX_SAMPLERS;
+		bfCi.pBindingFlags = bFlags;
 		VkDescriptorSetLayoutCreateInfo ci{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+		ci.pNext = partialBindEnabled ? &bfCi : nullptr;
 		ci.bindingCount = MAX_SAMPLERS;
 		ci.pBindings = binds;
 		if (ctx.fn.vkCreateDescriptorSetLayout(ctx.device, &ci, nullptr, &samplerSetLayout) != VK_SUCCESS) {
@@ -1607,6 +1626,30 @@ bool VkGL4Runtime::Init(const VkContext& ctx)
 		}
 	}
 
+	if (partialBindEnabled) {
+		VkDescriptorPoolSize emptySizes[3] = {
+			{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, MAX_UBOS },
+			{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, MAX_SSBOS },
+			{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, MAX_SAMPLERS },
+		};
+		VkDescriptorPoolCreateInfo epCi{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+		epCi.maxSets = 3u;
+		epCi.poolSizeCount = 3u;
+		epCi.pPoolSizes = emptySizes;
+		if (ctx.fn.vkCreateDescriptorPool(ctx.device, &epCi, nullptr, &emptyDescPool) == VK_SUCCESS) {
+			VkDescriptorSet emptySets[3]{};
+			VkDescriptorSetAllocateInfo ea{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+			ea.descriptorPool = emptyDescPool;
+			ea.descriptorSetCount = 3u;
+			ea.pSetLayouts = layouts;
+			if (ctx.fn.vkAllocateDescriptorSets(ctx.device, &ea, emptySets) == VK_SUCCESS) {
+				emptyUboSet = emptySets[0];
+				emptySsboSet = emptySets[1];
+				emptySamplerSet = emptySets[2];
+			}
+		}
+	}
+
 	initialized = true;
 	return true;
 }
@@ -1650,6 +1693,14 @@ void VkGL4Runtime::Destroy(const VkContext& ctx)
 			}
 			DestroyBuffer(ctx, ringBufs[f]);
 		}
+		if (emptyDescPool != VK_NULL_HANDLE) {
+			ctx.fn.vkDestroyDescriptorPool(ctx.device, emptyDescPool, nullptr);
+			emptyDescPool = VK_NULL_HANDLE;
+		}
+		emptyUboSet = VK_NULL_HANDLE;
+		emptySsboSet = VK_NULL_HANDLE;
+		emptySamplerSet = VK_NULL_HANDLE;
+		partialBindEnabled = false;
 		for (auto& b : freeLargeBufs)
 			DestroyBuffer(ctx, b);
 		freeLargeBufs.clear();
@@ -2559,23 +2610,37 @@ int32_t VkGL4Runtime::QueueDraw(
 		}
 	}
 
-	// 2. Allocate descriptor sets (Set 0: UBOs, Set 1: SSBOs, Set 2: Samplers) from this frame's pool
-	VkDescriptorSetLayout setLayouts[3] = { uboSetLayout, ssboSetLayout, samplerSetLayout };
-	VkDescriptorSet sets[3]{};
-	VkDescriptorSetAllocateInfo dsAi{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-	dsAi.descriptorPool = frameDescPools[activeFrame];
-	dsAi.descriptorSetCount = 3;
-	dsAi.pSetLayouts = setLayouts;
-	if (ctx.fn.vkAllocateDescriptorSets(ctx.device, &dsAi, sets) != VK_SUCCESS) {
-		if (!descPoolExhaustedWarned) {
-			LOG_L(L_WARNING, "[VkGL4Runtime] Per-frame descriptor pool exhausted; tail GL4 draws skipped");
-			descPoolExhaustedWarned = true;
+	// 2. Allocate only needed descriptor sets (partially-bound sets skip unused bindings & empty sets!)
+	const bool usePartial = partialBindEnabled && emptyUboSet != VK_NULL_HANDLE
+		&& emptySsboSet != VK_NULL_HANDLE && emptySamplerSet != VK_NULL_HANDLE;
+	const bool needUboSet = !usePartial || (prog.uboMask != 0u) || !prog.uniformBytes.empty();
+	const bool needSsboSet = !usePartial || (prog.ssboMask != 0u);
+	const bool needSamplerSet = !usePartial || !prog.samplers.empty();
+
+	VkDescriptorSetLayout allocLayouts[3]{};
+	uint32_t allocCount = 0u;
+	if (needUboSet)     allocLayouts[allocCount++] = uboSetLayout;
+	if (needSsboSet)    allocLayouts[allocCount++] = ssboSetLayout;
+	if (needSamplerSet) allocLayouts[allocCount++] = samplerSetLayout;
+
+	VkDescriptorSet allocSets[3]{};
+	if (allocCount > 0u) {
+		VkDescriptorSetAllocateInfo dsAi{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+		dsAi.descriptorPool = frameDescPools[activeFrame];
+		dsAi.descriptorSetCount = allocCount;
+		dsAi.pSetLayouts = allocLayouts;
+		if (ctx.fn.vkAllocateDescriptorSets(ctx.device, &dsAi, allocSets) != VK_SUCCESS) {
+			if (!descPoolExhaustedWarned) {
+				LOG_L(L_WARNING, "[VkGL4Runtime] Per-frame descriptor pool exhausted; tail GL4 draws skipped");
+				descPoolExhaustedWarned = true;
+			}
+			return -1;
 		}
-		return -1;
 	}
-	qd.uboSet = sets[0];
-	qd.ssboSet = sets[1];
-	qd.samplerSet = sets[2];
+	uint32_t setCursor = 0u;
+	qd.uboSet     = needUboSet     ? allocSets[setCursor++] : emptyUboSet;
+	qd.ssboSet    = needSsboSet    ? allocSets[setCursor++] : emptySsboSet;
+	qd.samplerSet = needSamplerSet ? allocSets[setCursor++] : emptySamplerSet;
 
 	const VkBuffer ringVkBuf = ringBufs[activeFrame].buffer;
 
@@ -2583,116 +2648,130 @@ int32_t VkGL4Runtime::QueueDraw(
 	VkWriteDescriptorSet writes[MAX_UBOS + MAX_SSBOS + MAX_SAMPLERS]{};
 	uint32_t wCount = 0;
 
-	// UBOs 0..15
-	for (uint32_t i = 0; i < 16u; ++i) {
-		uboInfos[i] = { dummyBuf.buffer, 0, 4096u };
-		if ((prog.uboMask & (1u << i)) != 0u && in.ubos[i].cpuData != nullptr && in.ubos[i].cpuSize > 0) {
-			RingSlice sl = UploadOrReuseBuffer(ctx, in.ubos[i], minUboAlign);
-			if (sl.offset != UINT64_MAX && sl.buffer != VK_NULL_HANDLE) {
-				const VkDeviceSize rOff = std::min<VkDeviceSize>(in.ubos[i].rangeOffset, sl.size);
-				const VkDeviceSize maxSz = sl.size - rOff;
-				const VkDeviceSize rSz = (in.ubos[i].rangeSize > 0) ? std::min<VkDeviceSize>(in.ubos[i].rangeSize, maxSz) : maxSz;
-				if (rSz > 0 && ((sl.offset + rOff) & (minUboAlign - 1u)) == 0) {
-					uboInfos[i] = { sl.buffer, sl.offset + rOff, rSz };
-				} else if (rSz > 0) {
-					// Sub-range wasn't aligned to minUboAlign -> copy aligned slice
-					const VkDeviceSize aOff = AllocRing(rSz, minUboAlign);
-					if (aOff != UINT64_MAX) {
-						std::memcpy(static_cast<uint8_t*>(ringBufs[activeFrame].mapped) + aOff,
-							static_cast<const uint8_t*>(in.ubos[i].cpuData) + rOff, rSz);
-						uboInfos[i] = { ringVkBuf, aOff, rSz };
+	// UBOs 0..15 + 16 (_VkDefaultUniforms)
+	if (needUboSet) {
+		for (uint32_t i = 0; i < 16u; ++i) {
+			const bool active = ((prog.uboMask & (1u << i)) != 0u);
+			if (usePartial && !active)
+				continue;
+			uboInfos[i] = { dummyBuf.buffer, 0, 4096u };
+			if (active && in.ubos[i].cpuData != nullptr && in.ubos[i].cpuSize > 0) {
+				RingSlice sl = UploadOrReuseBuffer(ctx, in.ubos[i], minUboAlign);
+				if (sl.offset != UINT64_MAX && sl.buffer != VK_NULL_HANDLE) {
+					const VkDeviceSize rOff = std::min<VkDeviceSize>(in.ubos[i].rangeOffset, sl.size);
+					const VkDeviceSize maxSz = sl.size - rOff;
+					const VkDeviceSize rSz = (in.ubos[i].rangeSize > 0) ? std::min<VkDeviceSize>(in.ubos[i].rangeSize, maxSz) : maxSz;
+					if (rSz > 0 && ((sl.offset + rOff) & (minUboAlign - 1u)) == 0) {
+						uboInfos[i] = { sl.buffer, sl.offset + rOff, rSz };
+					} else if (rSz > 0) {
+						const VkDeviceSize aOff = AllocRing(rSz, minUboAlign);
+						if (aOff != UINT64_MAX) {
+							std::memcpy(static_cast<uint8_t*>(ringBufs[activeFrame].mapped) + aOff,
+								static_cast<const uint8_t*>(in.ubos[i].cpuData) + rOff, rSz);
+							uboInfos[i] = { ringVkBuf, aOff, rSz };
+						}
 					}
 				}
 			}
+			writes[wCount++] = {
+				VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, qd.uboSet, i, 0, 1,
+				VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uboInfos[i], nullptr
+			};
 		}
-		writes[wCount++] = {
-			VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, qd.uboSet, i, 0, 1,
-			VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uboInfos[i], nullptr
-		};
-	}
 
-	// UBO 16: _VkDefaultUniforms (snapshot of current glUniform* values!)
-	uboInfos[16] = { dummyBuf.buffer, 0, 4096u };
-	if (!prog.uniformBytes.empty()) {
-		const VkDeviceSize uOff = AllocRing(prog.uniformBytes.size(), minUboAlign);
-		if (uOff != UINT64_MAX) {
-			std::memcpy(static_cast<uint8_t*>(ringBufs[activeFrame].mapped) + uOff,
-				prog.uniformBytes.data(), prog.uniformBytes.size());
-			uboInfos[16] = { ringVkBuf, uOff, prog.uniformBytes.size() };
+		if (!usePartial || !prog.uniformBytes.empty()) {
+			uboInfos[16] = { dummyBuf.buffer, 0, 4096u };
+			if (!prog.uniformBytes.empty()) {
+				const VkDeviceSize uOff = AllocRing(prog.uniformBytes.size(), minUboAlign);
+				if (uOff != UINT64_MAX) {
+					std::memcpy(static_cast<uint8_t*>(ringBufs[activeFrame].mapped) + uOff,
+						prog.uniformBytes.data(), prog.uniformBytes.size());
+					uboInfos[16] = { ringVkBuf, uOff, prog.uniformBytes.size() };
+				}
+			}
+			writes[wCount++] = {
+				VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, qd.uboSet, 16u, 0, 1,
+				VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uboInfos[16], nullptr
+			};
 		}
 	}
-	writes[wCount++] = {
-		VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, qd.uboSet, 16u, 0, 1,
-		VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uboInfos[16], nullptr
-	};
 
 	// SSBOs 0..15
 	VkDescriptorBufferInfo ssboInfos[MAX_SSBOS]{};
-	for (uint32_t i = 0; i < MAX_SSBOS; ++i) {
-		ssboInfos[i] = { dummyBuf.buffer, 0, 4096u };
-		if ((prog.ssboMask & (1u << i)) != 0u && in.ssbos[i].cpuData != nullptr && in.ssbos[i].cpuSize > 0) {
-			RingSlice sl = UploadOrReuseBuffer(ctx, in.ssbos[i], minSsboAlign);
-			if (sl.offset != UINT64_MAX && sl.buffer != VK_NULL_HANDLE) {
-				const VkDeviceSize rOff = std::min<VkDeviceSize>(in.ssbos[i].rangeOffset, sl.size);
-				const VkDeviceSize maxSz = sl.size - rOff;
-				const VkDeviceSize rSz = (in.ssbos[i].rangeSize > 0) ? std::min<VkDeviceSize>(in.ssbos[i].rangeSize, maxSz) : maxSz;
-				if (rSz > 0 && ((sl.offset + rOff) & (minSsboAlign - 1u)) == 0) {
-					ssboInfos[i] = { sl.buffer, sl.offset + rOff, rSz };
-				} else if (rSz > 0) {
-					const VkDeviceSize aOff = AllocRing(rSz, minSsboAlign);
-					if (aOff != UINT64_MAX) {
-						std::memcpy(static_cast<uint8_t*>(ringBufs[activeFrame].mapped) + aOff,
-							static_cast<const uint8_t*>(in.ssbos[i].cpuData) + rOff, rSz);
-						ssboInfos[i] = { ringVkBuf, aOff, rSz };
+	if (needSsboSet) {
+		for (uint32_t i = 0; i < MAX_SSBOS; ++i) {
+			const bool active = ((prog.ssboMask & (1u << i)) != 0u);
+			if (usePartial && !active)
+				continue;
+			ssboInfos[i] = { dummyBuf.buffer, 0, 4096u };
+			if (active && in.ssbos[i].cpuData != nullptr && in.ssbos[i].cpuSize > 0) {
+				RingSlice sl = UploadOrReuseBuffer(ctx, in.ssbos[i], minSsboAlign);
+				if (sl.offset != UINT64_MAX && sl.buffer != VK_NULL_HANDLE) {
+					const VkDeviceSize rOff = std::min<VkDeviceSize>(in.ssbos[i].rangeOffset, sl.size);
+					const VkDeviceSize maxSz = sl.size - rOff;
+					const VkDeviceSize rSz = (in.ssbos[i].rangeSize > 0) ? std::min<VkDeviceSize>(in.ssbos[i].rangeSize, maxSz) : maxSz;
+					if (rSz > 0 && ((sl.offset + rOff) & (minSsboAlign - 1u)) == 0) {
+						ssboInfos[i] = { sl.buffer, sl.offset + rOff, rSz };
+					} else if (rSz > 0) {
+						const VkDeviceSize aOff = AllocRing(rSz, minSsboAlign);
+						if (aOff != UINT64_MAX) {
+							std::memcpy(static_cast<uint8_t*>(ringBufs[activeFrame].mapped) + aOff,
+								static_cast<const uint8_t*>(in.ssbos[i].cpuData) + rOff, rSz);
+							ssboInfos[i] = { ringVkBuf, aOff, rSz };
+						}
 					}
 				}
 			}
+			writes[wCount++] = {
+				VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, qd.ssboSet, i, 0, 1,
+				VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ssboInfos[i], nullptr
+			};
 		}
-		writes[wCount++] = {
-			VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, qd.ssboSet, i, 0, 1,
-			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ssboInfos[i], nullptr
-		};
 	}
 
 	// Samplers 0..15
 	VkDescriptorImageInfo imgInfos[MAX_SAMPLERS]{};
-	const VkImageView fallbackView = (texCache.slots.size() > VkTextureCache::FALLBACK_WHITE)
-		? texCache.slots[VkTextureCache::FALLBACK_WHITE].image.view
-		: VK_NULL_HANDLE;
-	const VkSampler fallbackSamp = texCache.linearClampNoMipSampler ? texCache.linearClampNoMipSampler : texCache.linearClampSampler;
-	for (uint32_t i = 0; i < MAX_SAMPLERS; ++i) {
-		imgInfos[i] = { fallbackSamp, fallbackView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-		if (i < prog.samplers.size()) {
-			const uint32_t unit = std::min<uint32_t>(prog.samplers[i].texUnit, 15u);
-			if (prog.samplers[i].isShadow && shadowFallbackSampler != VK_NULL_HANDLE) {
-				if (in.shadowMapView != VK_NULL_HANDLE) {
-					imgInfos[i] = { shadowFallbackSampler, in.shadowMapView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-				} else if (dummyDepthOneImg.view != VK_NULL_HANDLE) {
-					imgInfos[i] = { shadowFallbackSampler, dummyDepthOneImg.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL };
-				}
-			} else if ((in.depthUnitMask & (1u << unit)) != 0u && in.depthCopyView != VK_NULL_HANDLE) {
-				VkSampler depthSamp = texCache.nearestClampSampler ? texCache.nearestClampSampler : fallbackSamp;
-				imgInfos[i] = { depthSamp, in.depthCopyView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL };
-			} else {
-				const uint32_t slot = in.texUnitSlots[unit];
-				if (slot < texCache.slots.size() && texCache.slots[slot].inUse && texCache.slots[slot].image.view != VK_NULL_HANDLE) {
-					const auto& ent = texCache.slots[slot];
-					VkSampler samp = ent.nearest
-						? (ent.clampEdge ? texCache.nearestClampSampler : texCache.nearestRepeatSampler)
-						: (ent.useMipmaps
-							? (ent.clampEdge ? texCache.linearClampSampler : texCache.linearRepeatSampler)
-							: (ent.clampEdge ? texCache.linearClampNoMipSampler : texCache.linearRepeatNoMipSampler));
-					imgInfos[i] = { samp ? samp : fallbackSamp, ent.image.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+	if (needSamplerSet) {
+		const VkImageView fallbackView = (texCache.slots.size() > VkTextureCache::FALLBACK_WHITE)
+			? texCache.slots[VkTextureCache::FALLBACK_WHITE].image.view
+			: VK_NULL_HANDLE;
+		const VkSampler fallbackSamp = texCache.linearClampNoMipSampler ? texCache.linearClampNoMipSampler : texCache.linearClampSampler;
+		const uint32_t sampLimit = usePartial ? std::min<uint32_t>(static_cast<uint32_t>(prog.samplers.size()), MAX_SAMPLERS) : MAX_SAMPLERS;
+		for (uint32_t i = 0; i < sampLimit; ++i) {
+			imgInfos[i] = { fallbackSamp, fallbackView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+			if (i < prog.samplers.size()) {
+				const uint32_t unit = std::min<uint32_t>(prog.samplers[i].texUnit, 15u);
+				if (prog.samplers[i].isShadow && shadowFallbackSampler != VK_NULL_HANDLE) {
+					if (in.shadowMapView != VK_NULL_HANDLE) {
+						imgInfos[i] = { shadowFallbackSampler, in.shadowMapView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+					} else if (dummyDepthOneImg.view != VK_NULL_HANDLE) {
+						imgInfos[i] = { shadowFallbackSampler, dummyDepthOneImg.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL };
+					}
+				} else if ((in.depthUnitMask & (1u << unit)) != 0u && in.depthCopyView != VK_NULL_HANDLE) {
+					VkSampler depthSamp = texCache.nearestClampSampler ? texCache.nearestClampSampler : fallbackSamp;
+					imgInfos[i] = { depthSamp, in.depthCopyView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL };
+				} else {
+					const uint32_t slot = in.texUnitSlots[unit];
+					if (slot < texCache.slots.size() && texCache.slots[slot].inUse && texCache.slots[slot].image.view != VK_NULL_HANDLE) {
+						const auto& ent = texCache.slots[slot];
+						VkSampler samp = ent.nearest
+							? (ent.clampEdge ? texCache.nearestClampSampler : texCache.nearestRepeatSampler)
+							: (ent.useMipmaps
+								? (ent.clampEdge ? texCache.linearClampSampler : texCache.linearRepeatSampler)
+								: (ent.clampEdge ? texCache.linearClampNoMipSampler : texCache.linearRepeatNoMipSampler));
+						imgInfos[i] = { samp ? samp : fallbackSamp, ent.image.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+					}
 				}
 			}
+			writes[wCount++] = {
+				VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, qd.samplerSet, i, 0, 1,
+				VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &imgInfos[i], nullptr, nullptr
+			};
 		}
-		writes[wCount++] = {
-			VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, qd.samplerSet, i, 0, 1,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &imgInfos[i], nullptr, nullptr
-		};
 	}
 
-	ctx.fn.vkUpdateDescriptorSets(ctx.device, wCount, writes, 0, nullptr);
+	if (wCount > 0u)
+		ctx.fn.vkUpdateDescriptorSets(ctx.device, wCount, writes, 0, nullptr);
 
 	// 3. Populate Pipeline Key (colorFormat & depthFormat filled at RecordDraw time!)
 	VkGL4PipelineKey& pk = qd.pipeKey;
@@ -2878,7 +2957,7 @@ VkPipeline VkGL4Runtime::GetOrCreatePipeline(const VkContext& ctx, Program& prog
 		VK_DYNAMIC_STATE_STENCIL_REFERENCE
 	};
 	VkPipelineDynamicStateCreateInfo dyn{ VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
-	dyn.dynamicStateCount = 7;
+	dyn.dynamicStateCount = (hasStencil && key.stencilTestEnable) ? 7u : 4u;
 	dyn.pDynamicStates = dynStates;
 
 	VkFormat colFmt = static_cast<VkFormat>(key.colorFormat);
@@ -3010,17 +3089,21 @@ void VkGL4Runtime::RecordDraw(
 		else
 			ctx.fn.vkCmdSetDepthBias(cmd, 0.0f, 0.0f, 0.0f);
 	}
-	if (cmdSetStencilCompareMask) {
-		cmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_BIT, qd.stencilReadMaskFront);
-		cmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_BACK_BIT, qd.stencilReadMaskBack);
-	}
-	if (cmdSetStencilWriteMask) {
-		cmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_BIT, qd.stencilWriteMaskFront);
-		cmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_BACK_BIT, qd.stencilWriteMaskBack);
-	}
-	if (cmdSetStencilReference) {
-		cmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_BIT, qd.stencilRefFront);
-		cmdSetStencilReference(cmd, VK_STENCIL_FACE_BACK_BIT, qd.stencilRefBack);
+	const bool hasStencil = (key.depthFormat == VK_FORMAT_D32_SFLOAT_S8_UINT
+		|| key.depthFormat == VK_FORMAT_D24_UNORM_S8_UINT);
+	if (hasStencil && key.stencilTestEnable) {
+		if (cmdSetStencilCompareMask) {
+			cmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_BIT, qd.stencilReadMaskFront);
+			cmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_BACK_BIT, qd.stencilReadMaskBack);
+		}
+		if (cmdSetStencilWriteMask) {
+			cmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_BIT, qd.stencilWriteMaskFront);
+			cmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_BACK_BIT, qd.stencilWriteMaskBack);
+		}
+		if (cmdSetStencilReference) {
+			cmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_BIT, qd.stencilRefFront);
+			cmdSetStencilReference(cmd, VK_STENCIL_FACE_BACK_BIT, qd.stencilRefBack);
+		}
 	}
 
 	VkDescriptorSet sets[3] = { qd.uboSet, qd.ssboSet, qd.samplerSet };

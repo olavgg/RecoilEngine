@@ -50,12 +50,20 @@ struct VkRayTracing {
 	bool supported = false;
 	bool tlasBuilt = false;
 
-	// Terrain mesh & BLAS
+	// Terrain mesh & BLAS (supports zero-stall in-place GPU refit on craters!)
 	VkBufferObj terrainVertBuf{};
 	VkBufferObj terrainIndxBuf{};
+	VkBufferObj terrainUpdateScratchBuf{};
+	VkBufferObj terrainStagingBufs[MAX_FRAMES_IN_FLIGHT]{};
 	VkBlasEntry terrainBlas{};
+	std::vector<float> cpuTerrainVerts;
 	uint32_t terrainGridX = 0;
 	uint32_t terrainGridZ = 0;
+	uint32_t terrainStepX = 1;
+	uint32_t terrainStepZ = 1;
+	int terrainHmWidth = 0;
+	int terrainHmHeight = 0;
+	uint32_t terrainTriCount = 0;
 	uint32_t terrainRebuildCooldown = 0;
 
 	// Per-S3DModel BLAS cache (static bind-pose for features) + Per-Piece BLAS cache (live animated units!)
@@ -86,13 +94,28 @@ struct VkRayTracing {
 	void Destroy(const VkContext& ctx);
 	void ResetScene(const VkContext& ctx);
 
-	// Build or rebuild terrain BLAS from RecoilEngine's unsynced heightmap
+	// Build terrain BLAS from RecoilEngine's unsynced heightmap (initial build, allows in-place refit)
 	bool BuildTerrainBlas(
 		const VkContext& ctx,
 		const float* heightMap,
 		int hmWidth,
 		int hmHeight,
 		float squareSize
+	);
+
+	// Record zero-stall in-place GPU vertex copy + BLAS refit (MODE_UPDATE_KHR) into the main frame cmd
+	bool RecordUpdateTerrainBlas(
+		const VkContext& ctx,
+		VkCommandBuffer cmd,
+		uint32_t frameIdx,
+		const float* heightMap,
+		int hmWidth,
+		int hmHeight,
+		bool hasDirtyRect,
+		int x1,
+		int z1,
+		int x2,
+		int z2
 	);
 
 	// Lazily builds a bind-pose-baked BLAS for a model range (accurate piece offsets, zero self-intersection!)

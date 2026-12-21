@@ -153,6 +153,15 @@ void VkRayTracing::ResetScene(const VkContext& ctx)
 	DestroyBuffer(ctx, terrainBlas.buffer);
 	DestroyBuffer(ctx, terrainVertBuf);
 	DestroyBuffer(ctx, terrainIndxBuf);
+	DestroyBuffer(ctx, terrainUpdateScratchBuf);
+	for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i)
+		DestroyBuffer(ctx, terrainStagingBufs[i]);
+	cpuTerrainVerts.clear();
+	terrainGridX = 0;
+	terrainGridZ = 0;
+	terrainHmWidth = 0;
+	terrainHmHeight = 0;
+	terrainTriCount = 0;
 
 	for (auto& kv : modelBlases) {
 		if (kv.second.handle != VK_NULL_HANDLE)
@@ -296,13 +305,18 @@ bool VkRayTracing::BuildTerrainBlas(
 		ctx.fn.vkDestroyAccelerationStructureKHR(ctx.device, terrainBlas.handle, nullptr);
 		terrainBlas.handle = VK_NULL_HANDLE;
 		terrainBlas.deviceAddress = 0;
-		DestroyBuffer(ctx, terrainBlas.buffer);
 	}
+	DestroyBuffer(ctx, terrainBlas.buffer);
 	DestroyBuffer(ctx, terrainVertBuf);
 	DestroyBuffer(ctx, terrainIndxBuf);
+	DestroyBuffer(ctx, terrainUpdateScratchBuf);
+	for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i)
+		DestroyBuffer(ctx, terrainStagingBufs[i]);
 
 	const VkBufferUsageFlags rtGeoUsage =
-		VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+		VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
+		| VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+		| VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
 	if (!UploadBufferStaged(ctx, verts.data(), verts.size() * sizeof(float), rtGeoUsage, terrainVertBuf)
 	 || !UploadBufferStaged(ctx, indices.data(), indices.size() * sizeof(uint32_t), rtGeoUsage, terrainIndxBuf))
@@ -328,7 +342,8 @@ bool VkRayTracing::BuildTerrainBlas(
 	VkAccelerationStructureBuildGeometryInfoKHR buildInfo{};
 	buildInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
 	buildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-	buildInfo.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+	buildInfo.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
+		| VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
 	buildInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
 	buildInfo.geometryCount = 1;
 	buildInfo.pGeometries = &geom;
@@ -339,6 +354,12 @@ bool VkRayTracing::BuildTerrainBlas(
 		ctx.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &buildInfo, &triCount, &sizes);
 
 	if (!EnsureBlasScratch(ctx, sizes.buildScratchSize))
+		return false;
+
+	const VkDeviceSize updScratchSize = AlignUpVk(std::max<VkDeviceSize>(sizes.updateScratchSize, 256u * 1024u), 256);
+	if (!CreateBuffer(ctx, updScratchSize,
+			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+			VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false, terrainUpdateScratchBuf))
 		return false;
 
 	const VkDeviceSize blasSize = AlignUpVk(sizes.accelerationStructureSize, 256);
@@ -373,10 +394,149 @@ bool VkRayTracing::BuildTerrainBlas(
 	addrInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
 	addrInfo.accelerationStructure = terrainBlas.handle;
 	terrainBlas.deviceAddress = ctx.fn.vkGetAccelerationStructureDeviceAddressKHR(ctx.device, &addrInfo);
+	cpuTerrainVerts = std::move(verts);
 	terrainGridX = gx;
 	terrainGridZ = gz;
-	LOG("[VkRayTracing] Terrain BLAS built (%ux%u grid, %u tris)", gx, gz, triCount);
+	terrainStepX = stepX;
+	terrainStepZ = stepZ;
+	terrainHmWidth = hmWidth;
+	terrainHmHeight = hmHeight;
+	terrainTriCount = triCount;
+	LOG("[VkRayTracing] Terrain BLAS built (%ux%u grid, %u tris, in-place refit enabled)", gx, gz, triCount);
 	return (terrainBlas.deviceAddress != 0);
+}
+
+bool VkRayTracing::RecordUpdateTerrainBlas(
+	const VkContext& ctx,
+	VkCommandBuffer cmd,
+	uint32_t frameIdx,
+	const float* heightMap,
+	int hmWidth,
+	int hmHeight,
+	bool hasDirtyRect,
+	int x1,
+	int z1,
+	int x2,
+	int z2
+)
+{
+	if (!supported || cmd == VK_NULL_HANDLE || heightMap == nullptr
+	 || terrainBlas.handle == VK_NULL_HANDLE || terrainVertBuf.buffer == VK_NULL_HANDLE
+	 || terrainIndxBuf.buffer == VK_NULL_HANDLE || terrainUpdateScratchBuf.buffer == VK_NULL_HANDLE
+	 || terrainGridX < 2u || terrainGridZ < 2u || terrainTriCount == 0u
+	 || hmWidth != terrainHmWidth || hmHeight != terrainHmHeight
+	 || cpuTerrainVerts.size() != static_cast<size_t>(terrainGridX) * terrainGridZ * 3u)
+		return false;
+
+	const uint32_t fi = frameIdx % MAX_FRAMES_IN_FLIGHT;
+	const VkDeviceSize fullVertBytes = static_cast<VkDeviceSize>(cpuTerrainVerts.size()) * sizeof(float);
+	if (terrainStagingBufs[fi].buffer == VK_NULL_HANDLE || terrainStagingBufs[fi].size < fullVertBytes) {
+		DestroyBuffer(ctx, terrainStagingBufs[fi]);
+		if (!CreateBuffer(ctx, fullVertBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+				VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true, terrainStagingBufs[fi]))
+			return false;
+	}
+
+	uint32_t gx0 = 0u, gx1 = terrainGridX - 1u;
+	uint32_t gz0 = 0u, gz1 = terrainGridZ - 1u;
+	if (hasDirtyRect) {
+		const int cx1 = std::clamp(x1, 0, hmWidth - 1);
+		const int cz1 = std::clamp(z1, 0, hmHeight - 1);
+		const int cx2 = std::clamp(x2, cx1, hmWidth - 1);
+		const int cz2 = std::clamp(z2, cz1, hmHeight - 1);
+		gx0 = static_cast<uint32_t>(cx1) / terrainStepX;
+		gz0 = static_cast<uint32_t>(cz1) / terrainStepZ;
+		gx1 = std::min(terrainGridX - 1u, (static_cast<uint32_t>(cx2) + terrainStepX - 1u) / terrainStepX);
+		gz1 = std::min(terrainGridZ - 1u, (static_cast<uint32_t>(cz2) + terrainStepZ - 1u) / terrainStepZ);
+	}
+
+	for (uint32_t z = gz0; z <= gz1; ++z) {
+		const int hz = std::min(hmHeight - 1, static_cast<int>(z * terrainStepZ));
+		const float* hmRow = heightMap + static_cast<size_t>(hz) * static_cast<size_t>(hmWidth);
+		float* vRow = cpuTerrainVerts.data() + static_cast<size_t>(z) * terrainGridX * 3u;
+		for (uint32_t x = gx0; x <= gx1; ++x) {
+			const int hx = std::min(hmWidth - 1, static_cast<int>(x * terrainStepX));
+			vRow[x * 3u + 1u] = hmRow[hx];
+		}
+	}
+
+	const VkDeviceSize rowBytes = static_cast<VkDeviceSize>(terrainGridX) * 3u * sizeof(float);
+	const VkDeviceSize dstByteOff = static_cast<VkDeviceSize>(gz0) * rowBytes;
+	const VkDeviceSize copyBytes = static_cast<VkDeviceSize>(gz1 - gz0 + 1u) * rowBytes;
+	std::memcpy(terrainStagingBufs[fi].mapped,
+		reinterpret_cast<const uint8_t*>(cpuTerrainVerts.data()) + dstByteOff,
+		static_cast<size_t>(copyBytes));
+
+	// Wait for prior frame's RT reads of terrainVertBuf / terrainBlas before mutating in place
+	VkMemoryBarrier2 preCopy{};
+	preCopy.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+	preCopy.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+	preCopy.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT;
+	preCopy.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+	preCopy.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+	VkDependencyInfo depPre{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+	depPre.memoryBarrierCount = 1u;
+	depPre.pMemoryBarriers = &preCopy;
+	ctx.fn.vkCmdPipelineBarrier2(cmd, &depPre);
+
+	VkBufferCopy copyReg{ 0u, dstByteOff, copyBytes };
+	ctx.fn.vkCmdCopyBuffer(cmd, terrainStagingBufs[fi].buffer, terrainVertBuf.buffer, 1u, &copyReg);
+
+	VkMemoryBarrier2 copyToAs{};
+	copyToAs.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+	copyToAs.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+	copyToAs.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+	copyToAs.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+	copyToAs.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+	VkDependencyInfo depBuild{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+	depBuild.memoryBarrierCount = 1u;
+	depBuild.pMemoryBarriers = &copyToAs;
+	ctx.fn.vkCmdPipelineBarrier2(cmd, &depBuild);
+
+	VkAccelerationStructureGeometryTrianglesDataKHR tris{};
+	tris.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+	tris.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+	tris.vertexData.deviceAddress = terrainVertBuf.deviceAddress;
+	tris.vertexStride = sizeof(float) * 3u;
+	tris.maxVertex = (terrainGridX * terrainGridZ) - 1u;
+	tris.indexType = VK_INDEX_TYPE_UINT32;
+	tris.indexData.deviceAddress = terrainIndxBuf.deviceAddress;
+
+	VkAccelerationStructureGeometryKHR geom{};
+	geom.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+	geom.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+	geom.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+	geom.geometry.triangles = tris;
+
+	VkAccelerationStructureBuildGeometryInfoKHR updInfo{};
+	updInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+	updInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+	updInfo.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
+		| VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+	updInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+	updInfo.srcAccelerationStructure = terrainBlas.handle;
+	updInfo.dstAccelerationStructure = terrainBlas.handle;
+	updInfo.geometryCount = 1u;
+	updInfo.pGeometries = &geom;
+	updInfo.scratchData.deviceAddress = terrainUpdateScratchBuf.deviceAddress;
+
+	VkAccelerationStructureBuildRangeInfoKHR range{};
+	range.primitiveCount = terrainTriCount;
+	const VkAccelerationStructureBuildRangeInfoKHR* pRange = &range;
+	ctx.fn.vkCmdBuildAccelerationStructuresKHR(cmd, 1u, &updInfo, &pRange);
+
+	VkMemoryBarrier2 blasToTlas{};
+	blasToTlas.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+	blasToTlas.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+	blasToTlas.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+	blasToTlas.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+	blasToTlas.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+	VkDependencyInfo depPost{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+	depPost.memoryBarrierCount = 1u;
+	depPost.pMemoryBarriers = &blasToTlas;
+	ctx.fn.vkCmdPipelineBarrier2(cmd, &depPost);
+
+	return true;
 }
 
 VkDeviceAddress VkRayTracing::GetOrBuildModelBlas(

@@ -903,7 +903,7 @@ void CSMFReadMap::UpdateHeightMapUnsynced(const SRectangle& update)
 	UpdateHeightBoundsUnsynced(update);
 	UpdateFaceNormalsUnsynced(update);
 	UpdateVisNormalsAndShadingTexture(update);
-	vkRenderer.NotifyHeightMapChanged();
+	vkRenderer.NotifyHeightMapChanged(update.x1, update.z1, update.x2, update.z2);
 }
 
 void CSMFReadMap::UpdateHeightMapUnsyncedPost()

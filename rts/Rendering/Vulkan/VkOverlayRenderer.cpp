@@ -1962,6 +1962,7 @@ void VkOverlayRenderer::RecordScreenPass(
 			? ((useHdrTarget && !startOnUiLayer) ? screenHdrPipes : screenPipes)
 			: ((useHdrTarget && !startOnUiLayer) ? screenHdrNoDepthPipes : screenNoDepthPipes);
 		bool hasLastPc = false;
+		bool overlayBindingsDirty = false;
 		VkUiPushConstants lastPc{};
 
 		for (uint32_t cmdIdx = 0u; cmdIdx < static_cast<uint32_t>(queuedCmds.size()); ++cmdIdx) {
@@ -1990,6 +1991,7 @@ void VkOverlayRenderer::RecordScreenPass(
 				viewportUnknown = false;
 				scissorUnknown = false;
 				hasLastPc = false;
+				overlayBindingsDirty = false;
 			}
 			const QueuedCmd& qc = queuedCmds[cmdIdx];
 			if (qc.isPostUnitSplit) {
@@ -2017,6 +2019,7 @@ void VkOverlayRenderer::RecordScreenPass(
 					viewportUnknown = false;
 					scissorUnknown = false;
 					hasLastPc = false;
+					overlayBindingsDirty = false;
 				}
 				continue;
 			}
@@ -2060,6 +2063,7 @@ void VkOverlayRenderer::RecordScreenPass(
 					viewportUnknown = false;
 					scissorUnknown = false;
 					hasLastPc = false;
+					overlayBindingsDirty = false;
 				}
 				continue;
 			}
@@ -2082,26 +2086,33 @@ void VkOverlayRenderer::RecordScreenPass(
 						const int32_t vkSrcTop = static_cast<int32_t>(extent.height) - (syBottom + ch);
 						const int32_t vkSrcBot = static_cast<int32_t>(extent.height) - syBottom;
 
-						ctx.TransitionImage(cmd, srcImg, VK_IMAGE_ASPECT_COLOR_BIT,
-							VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-							VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-							VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+						VkImageMemoryBarrier2 preBars[2]{};
+						preBars[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+						preBars[0].srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+						preBars[0].srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+						preBars[0].dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+						preBars[0].dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+						preBars[0].oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+						preBars[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+						preBars[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+						preBars[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+						preBars[0].image = srcImg;
+						preBars[0].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u };
 
-						VkImageMemoryBarrier2 dstBar{};
-						dstBar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-						dstBar.srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-						dstBar.srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
-						dstBar.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-						dstBar.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-						dstBar.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-						dstBar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-						dstBar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-						dstBar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-						dstBar.image = qc.copyDstImage;
-						dstBar.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, qc.copyDstMip, 1u, 0u, 1u };
+						preBars[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+						preBars[1].srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+						preBars[1].srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+						preBars[1].dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+						preBars[1].dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+						preBars[1].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+						preBars[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+						preBars[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+						preBars[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+						preBars[1].image = qc.copyDstImage;
+						preBars[1].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, qc.copyDstMip, 1u, 0u, 1u };
 						VkDependencyInfo dep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-						dep.imageMemoryBarrierCount = 1u;
-						dep.pImageMemoryBarriers = &dstBar;
+						dep.imageMemoryBarrierCount = 2u;
+						dep.pImageMemoryBarriers = preBars;
 						ctx.fn.vkCmdPipelineBarrier2(cmd, &dep);
 
 						// Flip Y during blit so Vulkan top-down screen row (vkSrcBot-1) lands at GL texture bottom row (dy0).
@@ -2117,19 +2128,22 @@ void VkOverlayRenderer::RecordScreenPass(
 							qc.copyDstImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 							1u, &blit, VK_FILTER_NEAREST);
 
-						dstBar.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-						dstBar.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-						dstBar.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-						dstBar.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-						dstBar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-						dstBar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-						ctx.fn.vkCmdPipelineBarrier2(cmd, &dep);
+						VkImageMemoryBarrier2 postBars[2] = { preBars[0], preBars[1] };
+						postBars[0].srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+						postBars[0].srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+						postBars[0].dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+						postBars[0].dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+						postBars[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+						postBars[0].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 
-						ctx.TransitionImage(cmd, srcImg, VK_IMAGE_ASPECT_COLOR_BIT,
-							VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-							VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
-							VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-							VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+						postBars[1].srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+						postBars[1].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+						postBars[1].dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+						postBars[1].dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+						postBars[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+						postBars[1].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+						dep.pImageMemoryBarriers = postBars;
+						ctx.fn.vkCmdPipelineBarrier2(cmd, &dep);
 
 						colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
 						if (hasDepth)
@@ -2148,6 +2162,7 @@ void VkOverlayRenderer::RecordScreenPass(
 						viewportUnknown = false;
 						scissorUnknown = false;
 						hasLastPc = false;
+						overlayBindingsDirty = false;
 					}
 				}
 				continue;
@@ -2206,10 +2221,14 @@ void VkOverlayRenderer::RecordScreenPass(
 				viewportUnknown = true;
 				scissorUnknown = true;
 				hasLastPc = false;
+				overlayBindingsDirty = true;
+				continue;
+			}
+			if (overlayBindingsDirty) {
 				ctx.fn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeLayout, 0, 1, &texCache.bindlessSet, 0, nullptr);
 				ctx.fn.vkCmdBindVertexBuffers(cmd, 0, 1, &vertBufs[activeFrame].buffer, &zeroOff);
 				ctx.fn.vkCmdBindIndexBuffer(cmd, indxBufs[activeFrame].buffer, 0, VK_INDEX_TYPE_UINT32);
-				continue;
+				overlayBindingsDirty = false;
 			}
 			VkPipeline targetPipe = qc.hasCustomState
 				? GetOrCreateCustomPipe(ctx, activeColorFmt, activeDepthFmt, qc.pipeIdx, qc.customState)

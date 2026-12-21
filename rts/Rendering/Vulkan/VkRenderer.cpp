@@ -77,6 +77,7 @@ bool CVkRenderer::ReadbackScreenDepth(int, int, uint32_t, uint32_t, float*) { re
 void CVkRenderer::ConfigNotify(const std::string&, const std::string&) {}
 void CVkRenderer::OnMapChanged() {}
 void CVkRenderer::NotifyHeightMapChanged() {}
+void CVkRenderer::NotifyHeightMapChanged(int, int, int, int) {}
 void CVkRenderer::NotifyMapSquareTextureChanged(int, int, unsigned int) {}
 void CVkRenderer::NotifySunOrShadingChanged() {}
 bool CVkRenderer::RenderWorld() { return false; }
@@ -145,6 +146,7 @@ bool CVkRenderer::HandlesShadows() const { return false; }
 
 #include <SDL_video.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -2236,8 +2238,14 @@ void CVkRenderer::OnMapChanged()
 	mirroredVertCount = 0;
 	mirroredIndxCount = 0;
 	heightMapDirty = false;
+	hasDirtyHmRect = false;
 	shadingTexDirty = false;
 	terrainBlasDirty = false;
+	hasDirtyBlasRect = false;
+	lastTerrainBlasFrame = 0;
+	waterCoastDirty = false;
+	lastWaterCoastFrame = 0;
+	unitDefIsCommander.clear();
 }
 
 void CVkRenderer::NotifyHeightMapChanged()
@@ -2245,8 +2253,73 @@ void CVkRenderer::NotifyHeightMapChanged()
 	if (!initialized)
 		return;
 	heightMapDirty = true;
+	hasDirtyHmRect = false;
 	terrainBlasDirty = true;
+	hasDirtyBlasRect = false;
 	waterCoastDirty = true;
+}
+
+void CVkRenderer::NotifyHeightMapChanged(int x1, int z1, int x2, int z2)
+{
+	if (!initialized)
+		return;
+	const int maxX = std::max(0, mapDims.mapx);
+	const int maxZ = std::max(0, mapDims.mapy);
+	const int cx1 = std::clamp(std::min(x1, x2), 0, maxX);
+	const int cz1 = std::clamp(std::min(z1, z2), 0, maxZ);
+	const int cx2 = std::clamp(std::max(x1, x2), cx1, maxX);
+	const int cz2 = std::clamp(std::max(z1, z2), cz1, maxZ);
+
+	if (!heightMapDirty) {
+		heightMapDirty = true;
+		hasDirtyHmRect = true;
+		dirtyHmX1 = cx1; dirtyHmZ1 = cz1;
+		dirtyHmX2 = cx2; dirtyHmZ2 = cz2;
+	} else if (hasDirtyHmRect) {
+		dirtyHmX1 = std::min(dirtyHmX1, cx1);
+		dirtyHmZ1 = std::min(dirtyHmZ1, cz1);
+		dirtyHmX2 = std::max(dirtyHmX2, cx2);
+		dirtyHmZ2 = std::max(dirtyHmZ2, cz2);
+	}
+
+	if (!terrainBlasDirty) {
+		terrainBlasDirty = true;
+		hasDirtyBlasRect = true;
+		dirtyBlasX1 = cx1; dirtyBlasZ1 = cz1;
+		dirtyBlasX2 = cx2; dirtyBlasZ2 = cz2;
+	} else if (hasDirtyBlasRect) {
+		dirtyBlasX1 = std::min(dirtyBlasX1, cx1);
+		dirtyBlasZ1 = std::min(dirtyBlasZ1, cz1);
+		dirtyBlasX2 = std::max(dirtyBlasX2, cx2);
+		dirtyBlasZ2 = std::max(dirtyBlasZ2, cz2);
+	}
+
+	// Only rebuild the water coastmap if the crater actually approaches or touches water level (<= 16 elmos)
+	if (!waterCoastDirty && readMap != nullptr) {
+		const float* hm = readMap->GetCornerHeightMapUnsynced();
+		const int hmW = mapDims.mapxp1;
+		const int hmH = mapDims.mapyp1;
+		if (hm != nullptr && hmW > 1 && hmH > 1) {
+			const int sx0 = std::max(0, cx1 - 16);
+			const int sz0 = std::max(0, cz1 - 16);
+			const int sx1 = std::min(hmW - 1, cx2 + 16);
+			const int sz1 = std::min(hmH - 1, cz2 + 16);
+			bool nearWater = false;
+			for (int z = sz0; z <= sz1 && !nearWater; ++z) {
+				const float* row = hm + static_cast<size_t>(z) * static_cast<size_t>(hmW);
+				for (int x = sx0; x <= sx1; ++x) {
+					if (row[x] <= 16.0f) {
+						nearWater = true;
+						break;
+					}
+				}
+			}
+			if (nearWater)
+				waterCoastDirty = true;
+		} else {
+			waterCoastDirty = true;
+		}
+	}
 }
 
 void CVkRenderer::NotifySunOrShadingChanged()
@@ -4083,44 +4156,83 @@ void CVkRenderer::SyncMapResources()
 			waterCausticSlots.size());
 	}
 
-	// Refresh Vulkan heightmap immediately when explosions/terraforming create craters (keeps decals & depth 1:1!)
+	// Refresh Vulkan heightmap incrementally (zero-stall async ring upload) when explosions/terraforming create craters
 	if (heightMapDirty && heightTexSlot != UINT32_MAX) {
 		const float* hm = readMap->GetCornerHeightMapUnsynced();
 		const int hmW = mapDims.mapxp1;
 		const int hmH = mapDims.mapyp1;
+		const bool canInPlace = (heightTexSlot < texCache.slots.size()
+			&& texCache.slots[heightTexSlot].inUse
+			&& texCache.slots[heightTexSlot].image.format == VK_FORMAT_R32_SFLOAT
+			&& texCache.slots[heightTexSlot].image.extent.width == static_cast<uint32_t>(hmW)
+			&& texCache.slots[heightTexSlot].image.extent.height == static_cast<uint32_t>(hmH));
 		if (hm != nullptr && hmW > 1 && hmH > 1) {
-			texCache.UploadRawTexture(
-				ctx, hm,
-				static_cast<uint32_t>(hmW), static_cast<uint32_t>(hmH),
-				sizeof(float), VK_FORMAT_R32_SFLOAT,
-				true, false, heightTexSlot
-			);
+			if (canInPlace && hasDirtyHmRect) {
+				const uint32_t rx = static_cast<uint32_t>(std::clamp(dirtyHmX1, 0, hmW - 1));
+				const uint32_t rz = static_cast<uint32_t>(std::clamp(dirtyHmZ1, 0, hmH - 1));
+				const uint32_t rx2 = static_cast<uint32_t>(std::clamp(dirtyHmX2, static_cast<int>(rx), hmW - 1));
+				const uint32_t rz2 = static_cast<uint32_t>(std::clamp(dirtyHmZ2, static_cast<int>(rz), hmH - 1));
+				const uint32_t rw = rx2 - rx + 1u;
+				const uint32_t rh = rz2 - rz + 1u;
+				scratchHmPatch.resize(static_cast<size_t>(rw) * static_cast<size_t>(rh));
+				for (uint32_t row = 0; row < rh; ++row) {
+					std::memcpy(
+						scratchHmPatch.data() + static_cast<size_t>(row) * rw,
+						hm + static_cast<size_t>(rz + row) * static_cast<size_t>(hmW) + rx,
+						static_cast<size_t>(rw) * sizeof(float)
+					);
+				}
+				if (!texCache.QueueSubImageUpload(ctx, heightTexSlot, rx, rz, rw, rh, 0u, scratchHmPatch.data(), sizeof(float)))
+					texCache.UploadSubImage2D(ctx, heightTexSlot, rx, rz, rw, rh, 0u, scratchHmPatch.data(), sizeof(float));
+			} else if (canInPlace) {
+				if (!texCache.QueueSubImageUpload(ctx, heightTexSlot, 0u, 0u, static_cast<uint32_t>(hmW), static_cast<uint32_t>(hmH), 0u, hm, sizeof(float)))
+					texCache.UploadSubImage2D(ctx, heightTexSlot, 0u, 0u, static_cast<uint32_t>(hmW), static_cast<uint32_t>(hmH), 0u, hm, sizeof(float));
+			} else {
+				texCache.UploadRawTexture(
+					ctx, hm,
+					static_cast<uint32_t>(hmW), static_cast<uint32_t>(hmH),
+					sizeof(float), VK_FORMAT_R32_SFLOAT,
+					true, false, heightTexSlot
+				);
+			}
 		}
+		const bool doPartialNorm = hasDirtyHmRect && !shadingTexDirty;
+		const int px1 = dirtyHmX1, pz1 = dirtyHmZ1, px2 = dirtyHmX2, pz2 = dirtyHmZ2;
 		heightMapDirty = false;
-		SyncMapNormalsAndShading();
+		hasDirtyHmRect = false;
+		SyncMapNormalsAndShading(doPartialNorm, px1, pz1, px2, pz2);
 		shadingTexDirty = false;
 	} else if (shadingTexDirty && cachedReadMapPtr != nullptr) {
-		SyncMapNormalsAndShading();
+		SyncMapNormalsAndShading(false);
 		shadingTexDirty = false;
 	}
 	if (!waterTexturesLoaded && readMap->HasVisibleWater()) {
 		SyncWaterTextures();
 		waterCoastDirty = false;
-	} else if (waterCoastDirty && readMap->HasVisibleWater()) {
+		lastWaterCoastFrame = frameCounter;
+	} else if (waterCoastDirty && readMap->HasVisibleWater()
+	 && (waterCoastSlot == UINT32_MAX || frameCounter >= lastWaterCoastFrame + 15u)) {
 		SyncWaterCoastmap();
 		waterCoastDirty = false;
+		lastWaterCoastFrame = frameCounter;
 	}
 	const bool anyRtxActive = (rtxPathTracingConfig > 0 || rtxShadowsConfig || rtxGiConfig) && rt.supported;
-	if (terrainBlasDirty && anyRtxActive && (!terrainBlasBuilt || frameCounter >= lastTerrainBlasFrame + 4u)) {
+	if (!terrainBlasBuilt && terrainBlasDirty && anyRtxActive
+	 && (lastTerrainBlasFrame == 0u || frameCounter >= lastTerrainBlasFrame + 120u || frameCounter < lastTerrainBlasFrame)) {
 		const float* hm = readMap->GetCornerHeightMapUnsynced();
 		const int hmW = mapDims.mapxp1;
 		const int hmH = mapDims.mapyp1;
 		if (hm != nullptr && hmW > 1 && hmH > 1) {
-			rt.BuildTerrainBlas(ctx, hm, hmW, hmH, static_cast<float>(SQUARE_SIZE));
-			terrainBlasBuilt = true;
-			lastTerrainBlasFrame = frameCounter;
+			if (rt.BuildTerrainBlas(ctx, hm, hmW, hmH, static_cast<float>(SQUARE_SIZE))) {
+				terrainBlasBuilt = true;
+				terrainBlasDirty = false;
+				hasDirtyBlasRect = false;
+				lastTerrainBlasFrame = frameCounter;
+			} else {
+				hasDirtyBlasRect = false;
+				lastTerrainBlasFrame = frameCounter;
+			}
 		}
-		terrainBlasDirty = false;
 	}
 
 	// Lazily mirror map's real $reflection skybox+terrain cubemap (skipped in Pure Zero-GL mode)
@@ -4201,7 +4313,7 @@ static uint16_t FloatToHalfBits(float v)
 	return static_cast<uint16_t>(sign | ((static_cast<uint32_t>(exp) << 10u) + ((mant + 0x00001000u) >> 13u)));
 }
 
-void CVkRenderer::SyncMapNormalsAndShading()
+void CVkRenderer::SyncMapNormalsAndShading(bool partialRect, int x1, int z1, int x2, int z2)
 {
 	if (readMap == nullptr)
 		return;
@@ -4219,60 +4331,99 @@ void CVkRenderer::SyncMapNormalsAndShading()
 	const float3 ambCol = (sunLighting != nullptr) ? sunLighting->groundAmbientColor : float3(0.4f, 0.4f, 0.4f);
 	const float3 difCol = (sunLighting != nullptr) ? sunLighting->groundDiffuseColor : float3(0.8f, 0.8f, 0.8f);
 
-	std::vector<uint16_t> normHalf(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
-	std::vector<uint8_t> shadRgba(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+	const GLuint normGl = readMap->GetTexture(MAP_BASE_NORMALS_TEX);
+	const uint32_t normGlSlot = (normGl != 0) ? VkGLShim::GetBindlessSlot(normGl, UINT32_MAX) : UINT32_MAX;
+	auto isSlotReady = [&](uint32_t slot, VkFormat fmt) -> bool {
+		return slot >= VkTextureCache::FIRST_DYNAMIC_SLOT && slot < texCache.slots.size()
+			&& texCache.slots[slot].inUse
+			&& texCache.slots[slot].image.format == fmt
+			&& texCache.slots[slot].image.extent.width == static_cast<uint32_t>(w)
+			&& texCache.slots[slot].image.extent.height == static_cast<uint32_t>(h);
+	};
 
-	for (int z = 0; z < h; ++z) {
+	const uint32_t normInPlaceSlot = isSlotReady(normGlSlot, VK_FORMAT_R16G16B16A16_SFLOAT)
+		? normGlSlot
+		: (isSlotReady(normalsTexSlot, VK_FORMAT_R16G16B16A16_SFLOAT) ? normalsTexSlot : UINT32_MAX);
+	const GLuint shdGl = readMap->GetTexture(MAP_BASE_SHADING_TEX);
+	const uint32_t shdGlSlot = (shdGl != 0) ? VkGLShim::GetBindlessSlot(shdGl, UINT32_MAX) : UINT32_MAX;
+	const uint32_t shdInPlaceSlot = isSlotReady(shdGlSlot, VK_FORMAT_R8G8B8A8_UNORM) ? shdGlSlot : UINT32_MAX;
+
+	const bool usePartial = partialRect && (normInPlaceSlot != UINT32_MAX);
+	const int rx0 = usePartial ? std::clamp(x1 - 1, 0, w - 1) : 0;
+	const int rz0 = usePartial ? std::clamp(z1 - 1, 0, h - 1) : 0;
+	const int rx1 = usePartial ? std::clamp(x2 + 1, rx0, w - 1) : (w - 1);
+	const int rz1 = usePartial ? std::clamp(z2 + 1, rz0, h - 1) : (h - 1);
+	const uint32_t rw = static_cast<uint32_t>(rx1 - rx0 + 1);
+	const uint32_t rh = static_cast<uint32_t>(rz1 - rz0 + 1);
+
+	const size_t totalPx = static_cast<size_t>(rw) * static_cast<size_t>(rh);
+	scratchNormHalf.resize(totalPx * 4u);
+	const bool needShad = (shdInPlaceSlot != UINT32_MAX);
+	if (needShad)
+		scratchShadRgba.resize(totalPx * 4u);
+
+	auto computeRow = [&](int localZ) {
+		const int z = rz0 + localZ;
 		const int zm = std::max(0, z - 1);
 		const int zp = std::min(h - 1, z + 1);
-		for (int x = 0; x < w; ++x) {
+		const float invZ = (z > 0 && z < h - 1) ? inv2Sq : (inv2Sq * 2.0f);
+		const float* rowC = hm + static_cast<size_t>(z) * static_cast<size_t>(w);
+		const float* rowM = hm + static_cast<size_t>(zm) * static_cast<size_t>(w);
+		const float* rowP = hm + static_cast<size_t>(zp) * static_cast<size_t>(w);
+		uint16_t* dstNorm = scratchNormHalf.data() + static_cast<size_t>(localZ) * static_cast<size_t>(rw) * 4u;
+		uint8_t* dstShad = needShad ? (scratchShadRgba.data() + static_cast<size_t>(localZ) * static_cast<size_t>(rw) * 4u) : nullptr;
+		for (uint32_t localX = 0; localX < rw; ++localX) {
+			const int x = rx0 + static_cast<int>(localX);
 			const int xm = std::max(0, x - 1);
 			const int xp = std::min(w - 1, x + 1);
-			const float dhdx = (hm[z * w + xp] - hm[z * w + xm]) * (x > 0 && x < w - 1 ? inv2Sq : inv2Sq * 2.0f);
-			const float dhdz = (hm[zp * w + x] - hm[zm * w + x]) * (z > 0 && z < h - 1 ? inv2Sq : inv2Sq * 2.0f);
-			float3 n(-dhdx, 1.0f, -dhdz);
-			const float invLen = 1.0f / std::max(1e-6f, std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z));
-			n *= invLen;
+			const float dhdx = (rowC[xp] - rowC[xm]) * ((x > 0 && x < w - 1) ? inv2Sq : (inv2Sq * 2.0f));
+			const float dhdz = (rowP[x] - rowM[x]) * invZ;
+			const float invLen = 1.0f / std::max(1e-6f, std::sqrt(dhdx * dhdx + 1.0f + dhdz * dhdz));
+			const float nx = -dhdx * invLen;
+			const float ny = invLen;
+			const float nz = -dhdz * invLen;
 
-			const size_t idx = (static_cast<size_t>(z) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 4u;
-			// Pack {nx, nz, nz, nz} matching SMFReadMap::normalsTex SWIZZLE_RGBA {R, G, G, G} so .raa reads (nx, nz, nz)
-			const uint16_t hx = FloatToHalfBits(n.x);
-			const uint16_t hz = FloatToHalfBits(n.z);
-			normHalf[idx + 0u] = hx;
-			normHalf[idx + 1u] = hz;
-			normHalf[idx + 2u] = hz;
-			normHalf[idx + 3u] = hz;
+			const size_t o = static_cast<size_t>(localX) * 4u;
+			const uint16_t hx = FloatToHalfBits(nx);
+			const uint16_t hz = FloatToHalfBits(nz);
+			dstNorm[o + 0u] = hx;
+			dstNorm[o + 1u] = hz;
+			dstNorm[o + 2u] = hz;
+			dstNorm[o + 3u] = hz;
 
-			const float ndl = std::max(0.0f, n.x * sunDir.x + n.y * sunDir.y + n.z * sunDir.z);
-			shadRgba[idx + 0u] = static_cast<uint8_t>(std::clamp((ambCol.x + difCol.x * ndl) * 255.0f, 0.0f, 255.0f));
-			shadRgba[idx + 1u] = static_cast<uint8_t>(std::clamp((ambCol.y + difCol.y * ndl) * 255.0f, 0.0f, 255.0f));
-			shadRgba[idx + 2u] = static_cast<uint8_t>(std::clamp((ambCol.z + difCol.z * ndl) * 255.0f, 0.0f, 255.0f));
-			shadRgba[idx + 3u] = 255u;
+			if (dstShad != nullptr) {
+				const float ndl = std::max(0.0f, nx * sunDir.x + ny * sunDir.y + nz * sunDir.z);
+				dstShad[o + 0u] = static_cast<uint8_t>(std::clamp((ambCol.x + difCol.x * ndl) * 255.0f, 0.0f, 255.0f));
+				dstShad[o + 1u] = static_cast<uint8_t>(std::clamp((ambCol.y + difCol.y * ndl) * 255.0f, 0.0f, 255.0f));
+				dstShad[o + 2u] = static_cast<uint8_t>(std::clamp((ambCol.z + difCol.z * ndl) * 255.0f, 0.0f, 255.0f));
+				dstShad[o + 3u] = 255u;
+			}
 		}
+	};
+
+	if (rh >= 64u && totalPx >= 65536u && ThreadPool::HasThreads() && !ThreadPool::IsInMultiThreadedSection()) {
+		for_mt(0, static_cast<int>(rh), computeRow);
+	} else {
+		for (int lz = 0; lz < static_cast<int>(rh); ++lz)
+			computeRow(lz);
 	}
 
-	auto uploadInPlace = [&](uint32_t slot, uint32_t imgW, uint32_t imgH, const void* data, uint32_t bpp) {
-		if (!texCache.QueueSubImageUpload(ctx, slot, 0u, 0u, imgW, imgH, 0u, data, bpp))
-			texCache.UploadSubImage2D(ctx, slot, 0u, 0u, imgW, imgH, 0u, data, bpp);
+	auto uploadSubInPlace = [&](uint32_t slot, uint32_t ux, uint32_t uz, uint32_t uw, uint32_t uh, const void* data, uint32_t bpp) {
+		if (!texCache.QueueSubImageUpload(ctx, slot, ux, uz, uw, uh, 0u, data, bpp))
+			texCache.UploadSubImage2D(ctx, slot, ux, uz, uw, uh, 0u, data, bpp);
 		if (slot < texCache.slots.size() && texCache.slots[slot].image.mipLevels > 1u)
 			texCache.QueueMipGen(slot);
 	};
 
-	const GLuint normGl = readMap->GetTexture(MAP_BASE_NORMALS_TEX);
-	const uint32_t normGlSlot = (normGl != 0) ? VkGLShim::GetBindlessSlot(normGl, UINT32_MAX) : UINT32_MAX;
-	if (normGlSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT && normGlSlot < texCache.slots.size()
-	 && texCache.slots[normGlSlot].inUse
-	 && texCache.slots[normGlSlot].image.format == VK_FORMAT_R16G16B16A16_SFLOAT
-	 && texCache.slots[normGlSlot].image.extent.width == static_cast<uint32_t>(w)
-	 && texCache.slots[normGlSlot].image.extent.height == static_cast<uint32_t>(h)) {
-		uploadInPlace(normGlSlot, static_cast<uint32_t>(w), static_cast<uint32_t>(h), normHalf.data(), 8u);
-		normalsTexSlot = normGlSlot;
+	if (normInPlaceSlot != UINT32_MAX) {
+		uploadSubInPlace(normInPlaceSlot, static_cast<uint32_t>(rx0), static_cast<uint32_t>(rz0), rw, rh, scratchNormHalf.data(), 8u);
+		normalsTexSlot = normInPlaceSlot;
 		hasNormalsTexture = true;
 	} else {
 		const uint32_t targetNormSlot = (normGlSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT && normGlSlot != UINT32_MAX) ? normGlSlot
 			: ((normalsTexSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT && normalsTexSlot != UINT32_MAX) ? normalsTexSlot : UINT32_MAX);
 		const uint32_t upNormSlot = texCache.UploadRawTexture(
-			ctx, normHalf.data(), static_cast<uint32_t>(w), static_cast<uint32_t>(h),
+			ctx, scratchNormHalf.data(), static_cast<uint32_t>(w), static_cast<uint32_t>(h),
 			8u, VK_FORMAT_R16G16B16A16_SFLOAT, true, false, targetNormSlot);
 		if (upNormSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT) {
 			normalsTexSlot = upNormSlot;
@@ -4280,15 +4431,9 @@ void CVkRenderer::SyncMapNormalsAndShading()
 		}
 	}
 
-	const GLuint shdGl = readMap->GetTexture(MAP_BASE_SHADING_TEX);
-	const uint32_t shdGlSlot = (shdGl != 0) ? VkGLShim::GetBindlessSlot(shdGl, UINT32_MAX) : UINT32_MAX;
-	if (shdGlSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT && shdGlSlot < texCache.slots.size()
-	 && texCache.slots[shdGlSlot].inUse
-	 && texCache.slots[shdGlSlot].image.format == VK_FORMAT_R8G8B8A8_UNORM
-	 && texCache.slots[shdGlSlot].image.extent.width == static_cast<uint32_t>(w)
-	 && texCache.slots[shdGlSlot].image.extent.height == static_cast<uint32_t>(h)) {
-		uploadInPlace(shdGlSlot, static_cast<uint32_t>(w), static_cast<uint32_t>(h), shadRgba.data(), 4u);
-		shadingTexSlot = shdGlSlot;
+	if (shdInPlaceSlot != UINT32_MAX) {
+		uploadSubInPlace(shdInPlaceSlot, static_cast<uint32_t>(rx0), static_cast<uint32_t>(rz0), rw, rh, scratchShadRgba.data(), 4u);
+		shadingTexSlot = shdInPlaceSlot;
 	}
 }
 
@@ -4371,14 +4516,23 @@ void CVkRenderer::SyncInfoTextures()
 		 || img.extent.width != static_cast<uint32_t>(lt.size.x)
 		 || img.extent.height != static_cast<uint32_t>(lt.size.y))
 			return;
-		std::vector<uint8_t> buf(static_cast<size_t>(lt.size.x) * static_cast<size_t>(lt.size.y));
-		for (int z = 0; z < lt.size.y; ++z) {
-			for (int x = 0; x < lt.size.x; ++x) {
-				buf[static_cast<size_t>(z) * static_cast<size_t>(lt.size.x) + static_cast<size_t>(x)] =
-					(forceFull || sampleLos(lt, x, z) > 0u) ? 255u : 0u;
-			}
+		const size_t total = static_cast<size_t>(lt.size.x) * static_cast<size_t>(lt.size.y);
+		scratchInfoU8.resize(total);
+		uint8_t* dst = scratchInfoU8.data();
+		if (forceFull) {
+			std::memset(dst, 255, total);
+		} else if (allyTeam >= 0 && static_cast<size_t>(allyTeam) < lt.losMaps.size()) {
+			const auto& vec = lt.losMaps[allyTeam].GetLosMap();
+			const size_t n = std::min(total, vec.size());
+			const uint16_t* src = vec.data();
+			for (size_t i = 0; i < n; ++i)
+				dst[i] = (src[i] != 0u) ? 255u : 0u;
+			if (n < total)
+				std::memset(dst + n, 0, total - n);
+		} else {
+			std::memset(dst, 0, total);
 		}
-		uploadInPlace(glSlot, static_cast<uint32_t>(lt.size.x), static_cast<uint32_t>(lt.size.y), buf.data(), 1u);
+		uploadInPlace(glSlot, static_cast<uint32_t>(lt.size.x), static_cast<uint32_t>(lt.size.y), dst, 1u);
 	};
 
 	uploadSingleChannel("los", losHandler->los, fullView);
@@ -4396,22 +4550,45 @@ void CVkRenderer::SyncInfoTextures()
 		 && texCache.slots[rSlot].image.extent.width == static_cast<uint32_t>(rw)
 		 && texCache.slots[rSlot].image.extent.height == static_cast<uint32_t>(rh)
 		 && rw > 0 && rh > 0) {
-			std::vector<uint8_t> rg(static_cast<size_t>(rw) * static_cast<size_t>(rh) * 2u);
-			for (int z = 0; z < rh; ++z) {
-				for (int x = 0; x < rw; ++x) {
-					const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(rw);
-					const float v = (static_cast<float>(z) + 0.5f) / static_cast<float>(rh);
-					const int lx = std::clamp(static_cast<int>(u * static_cast<float>(losHandler->los.size.x)), 0, std::max(0, losHandler->los.size.x - 1));
-					const int lz = std::clamp(static_cast<int>(v * static_cast<float>(losHandler->los.size.y)), 0, std::max(0, losHandler->los.size.y - 1));
-					const bool inRadar = globalLos || (sampleLos(losHandler->radar, x, z) > 0u);
-					const bool inLos = fullView || (sampleLos(losHandler->los, lx, lz) > 0u);
-					const bool inJam = !globalLos && (sampleLosTeam(losHandler->jammer, jamTeam, x, z) > 0u);
-					const size_t oi = (static_cast<size_t>(z) * static_cast<size_t>(rw) + static_cast<size_t>(x)) * 2u;
-					rg[oi + 0u] = inRadar ? 255u : 0u;
-					rg[oi + 1u] = (inLos && inJam) ? 255u : 0u;
+			const size_t total = static_cast<size_t>(rw) * static_cast<size_t>(rh);
+			scratchInfoU8.resize(total * 2u);
+			uint8_t* rg = scratchInfoU8.data();
+			if (globalLos) {
+				for (size_t i = 0; i < total; ++i) {
+					rg[i * 2u + 0u] = 255u;
+					rg[i * 2u + 1u] = 0u;
+				}
+			} else {
+				const auto* radVec = (allyTeam >= 0 && static_cast<size_t>(allyTeam) < losHandler->radar.losMaps.size())
+					? &losHandler->radar.losMaps[allyTeam].GetLosMap() : nullptr;
+				const auto* jamVec = (jamTeam >= 0 && static_cast<size_t>(jamTeam) < losHandler->jammer.losMaps.size())
+					? &losHandler->jammer.losMaps[jamTeam].GetLosMap() : nullptr;
+				const auto* losVec = (!fullView && allyTeam >= 0 && static_cast<size_t>(allyTeam) < losHandler->los.losMaps.size())
+					? &losHandler->los.losMaps[allyTeam].GetLosMap() : nullptr;
+				const int lw = losHandler->los.size.x;
+				const int lh = losHandler->los.size.y;
+				const float invRw = 1.0f / static_cast<float>(rw);
+				const float invRh = 1.0f / static_cast<float>(rh);
+				for (int z = 0; z < rh; ++z) {
+					const int lz = std::clamp(static_cast<int>((static_cast<float>(z) + 0.5f) * invRh * static_cast<float>(lh)), 0, std::max(0, lh - 1));
+					const size_t losRow = static_cast<size_t>(lz) * static_cast<size_t>(lw);
+					const size_t radRow = static_cast<size_t>(z) * static_cast<size_t>(rw);
+					for (int x = 0; x < rw; ++x) {
+						const size_t ri = radRow + static_cast<size_t>(x);
+						const bool inRadar = (radVec != nullptr && ri < radVec->size() && (*radVec)[ri] != 0u);
+						const bool inJam = (jamVec != nullptr && ri < jamVec->size() && (*jamVec)[ri] != 0u);
+						bool inLos = fullView;
+						if (!inLos && inJam && losVec != nullptr) {
+							const int lx = std::clamp(static_cast<int>((static_cast<float>(x) + 0.5f) * invRw * static_cast<float>(lw)), 0, std::max(0, lw - 1));
+							const size_t li = losRow + static_cast<size_t>(lx);
+							inLos = (li < losVec->size() && (*losVec)[li] != 0u);
+						}
+						rg[ri * 2u + 0u] = inRadar ? 255u : 0u;
+						rg[ri * 2u + 1u] = (inLos && inJam) ? 255u : 0u;
+					}
 				}
 			}
-			uploadInPlace(rSlot, static_cast<uint32_t>(rw), static_cast<uint32_t>(rh), rg.data(), 2u);
+			uploadInPlace(rSlot, static_cast<uint32_t>(rw), static_cast<uint32_t>(rh), rg, 2u);
 		}
 	}
 
@@ -4428,22 +4605,36 @@ void CVkRenderer::SyncInfoTextures()
 		 && texCache.slots[mSlot].image.format == VK_FORMAT_R32_SFLOAT
 		 && texCache.slots[mSlot].image.extent.width == static_cast<uint32_t>(mw)
 		 && texCache.slots[mSlot].image.extent.height == static_cast<uint32_t>(mz)) {
-			std::vector<float> extBuf(static_cast<size_t>(mw) * static_cast<size_t>(mz), 0.0f);
-			for (int z = 0; z < mz; ++z) {
-				const float v = (static_cast<float>(z) + 0.5f) / static_cast<float>(mz);
-				const int lz = std::clamp(static_cast<int>(v * static_cast<float>(losHandler->los.size.y)), 0, std::max(0, losHandler->los.size.y - 1));
-				for (int x = 0; x < mw; ++x) {
-					const size_t idx = static_cast<size_t>(z) * static_cast<size_t>(mw) + static_cast<size_t>(x);
-					if (fullView) {
-						extBuf[idx] = em[idx] * 800.0f;
-					} else {
-						const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(mw);
-						const int lx = std::clamp(static_cast<int>(u * static_cast<float>(losHandler->los.size.x)), 0, std::max(0, losHandler->los.size.x - 1));
-						extBuf[idx] = (sampleLos(losHandler->los, lx, lz) > 0u) ? (em[idx] * 800.0f) : 0.0f;
+			const size_t total = static_cast<size_t>(mw) * static_cast<size_t>(mz);
+			scratchInfoF32.resize(total);
+			float* extBuf = scratchInfoF32.data();
+			if (fullView) {
+				for (size_t i = 0; i < total; ++i)
+					extBuf[i] = em[i] * 800.0f;
+			} else {
+				const auto* losVec = (allyTeam >= 0 && static_cast<size_t>(allyTeam) < losHandler->los.losMaps.size())
+					? &losHandler->los.losMaps[allyTeam].GetLosMap() : nullptr;
+				const int lw = losHandler->los.size.x;
+				const int lh = losHandler->los.size.y;
+				const float invMw = 1.0f / static_cast<float>(mw);
+				const float invMz = 1.0f / static_cast<float>(mz);
+				for (int z = 0; z < mz; ++z) {
+					const int lz = std::clamp(static_cast<int>((static_cast<float>(z) + 0.5f) * invMz * static_cast<float>(lh)), 0, std::max(0, lh - 1));
+					const size_t losRow = static_cast<size_t>(lz) * static_cast<size_t>(lw);
+					const size_t mRow = static_cast<size_t>(z) * static_cast<size_t>(mw);
+					for (int x = 0; x < mw; ++x) {
+						const size_t idx = mRow + static_cast<size_t>(x);
+						if (em[idx] == 0.0f || losVec == nullptr) {
+							extBuf[idx] = 0.0f;
+						} else {
+							const int lx = std::clamp(static_cast<int>((static_cast<float>(x) + 0.5f) * invMw * static_cast<float>(lw)), 0, std::max(0, lw - 1));
+							const size_t li = losRow + static_cast<size_t>(lx);
+							extBuf[idx] = (li < losVec->size() && (*losVec)[li] != 0u) ? (em[idx] * 800.0f) : 0.0f;
+						}
 					}
 				}
 			}
-			uploadInPlace(mSlot, static_cast<uint32_t>(mw), static_cast<uint32_t>(mz), extBuf.data(), sizeof(float));
+			uploadInPlace(mSlot, static_cast<uint32_t>(mw), static_cast<uint32_t>(mz), extBuf, sizeof(float));
 		}
 	}
 
@@ -4723,75 +4914,125 @@ void CVkRenderer::SyncWaterCoastmap()
 		return;
 
 	const size_t N = static_cast<size_t>(W) * static_cast<size_t>(H);
-	std::vector<float> r0(N), r1(N), bCh(N), distField(N), g0(N), g1(N);
-	bool anyLand = false;
-	for (int y = 0; y < H; ++y) {
-		const int rowHm = y * mapDims.mapxp1;
-		const int rowOut = y * W;
+	scratchCoastR0.resize(N);
+	scratchCoastR1.resize(N);
+	scratchCoastB.resize(N);
+	scratchCoastDist.resize(N);
+	scratchCoastG0.resize(N);
+	scratchCoastG1.resize(N);
+	scratchCoastRgba.resize(N * 4u);
+
+	float* r0 = scratchCoastR0.data();
+	float* r1 = scratchCoastR1.data();
+	float* bCh = scratchCoastB.data();
+	float* distField = scratchCoastDist.data();
+	float* g0 = scratchCoastG0.data();
+	float* g1 = scratchCoastG1.data();
+	uint8_t* rgba = scratchCoastRgba.data();
+
+	const bool useMt = (H >= 64 && N >= 65536u && ThreadPool::HasThreads() && !ThreadPool::IsInMultiThreadedSection());
+	std::atomic<uint32_t> anyLandAtomic{ 0u };
+
+	auto initRow = [&](int y) {
+		const float* hmRow = hm + static_cast<size_t>(y) * static_cast<size_t>(mapDims.mapxp1);
+		const size_t rowOut = static_cast<size_t>(y) * static_cast<size_t>(W);
+		bool rowLand = false;
 		for (int x = 0; x < W; ++x) {
-			const float h = hm[rowHm + x];
+			const float h = hmRow[x];
 			const bool isLand = (h > 0.0f);
-			anyLand |= isLand;
+			rowLand |= isLand;
 			r0[rowOut + x] = (h > 10.0f) ? 1.0f : 0.0f;
 			bCh[rowOut + x] = (h < 0.0f) ? (static_cast<float>(CReadMap::EncodeHeight(h)) / 255.0f) : 1.0f;
 			distField[rowOut + x] = isLand ? 0.0f : 1e6f;
 		}
+		if (rowLand)
+			anyLandAtomic.store(1u, std::memory_order_relaxed);
+	};
+	if (useMt) {
+		for_mt(0, H, initRow);
+	} else {
+		for (int y = 0; y < H; ++y) initRow(y);
 	}
 
-	if (anyLand) {
-		const int maxDim = std::max(W, H);
-		std::vector<float> fBuf(maxDim), dBuf(maxDim), zBuf(maxDim + 1);
-		std::vector<int> vBuf(maxDim);
-
-		// Horizontal pass
-		for (int y = 0; y < H; ++y) {
-			float* row = distField.data() + static_cast<size_t>(y) * W;
-			Edt1DSquared(row, dBuf.data(), vBuf.data(), zBuf.data(), W);
-			std::memcpy(row, dBuf.data(), static_cast<size_t>(W) * sizeof(float));
-		}
-		// Vertical pass -> exact Euclidean distance transform matching BumpWaterCoastBlurFS (res = 15.0)
-		for (int x = 0; x < W; ++x) {
-			for (int y = 0; y < H; ++y)
-				fBuf[y] = distField[static_cast<size_t>(y) * W + x];
-			Edt1DSquared(fBuf.data(), dBuf.data(), vBuf.data(), zBuf.data(), H);
-			for (int y = 0; y < H; ++y) {
-				const float dist = std::sqrt(std::max(0.0f, dBuf[y]));
-				const float fDist = 1.0f - std::min(15.0f, dist) / 15.0f;
-				g0[static_cast<size_t>(y) * W + x] = fDist * fDist * fDist;
+	if (anyLandAtomic.load(std::memory_order_relaxed) != 0u) {
+		// Horizontal EDT pass
+		auto edtHoriz = [&](int y) {
+			thread_local std::vector<float> tlD, tlZ;
+			thread_local std::vector<int> tlV;
+			if (static_cast<int>(tlD.size()) < W) {
+				tlD.resize(W);
+				tlV.resize(W);
+				tlZ.resize(W + 1);
 			}
+			float* row = distField + static_cast<size_t>(y) * static_cast<size_t>(W);
+			Edt1DSquared(row, tlD.data(), tlV.data(), tlZ.data(), W);
+			std::memcpy(row, tlD.data(), static_cast<size_t>(W) * sizeof(float));
+		};
+		if (useMt) {
+			for_mt(0, H, edtHoriz);
+		} else {
+			for (int y = 0; y < H; ++y) edtHoriz(y);
+		}
+
+		// Vertical EDT pass -> exact Euclidean distance transform matching BumpWaterCoastBlurFS (res = 15.0)
+		auto edtVert = [&](int x) {
+			thread_local std::vector<float> tlF, tlD, tlZ;
+			thread_local std::vector<int> tlV;
+			if (static_cast<int>(tlF.size()) < H) {
+				tlF.resize(H);
+				tlD.resize(H);
+				tlV.resize(H);
+				tlZ.resize(H + 1);
+			}
+			for (int y = 0; y < H; ++y)
+				tlF[y] = distField[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)];
+			Edt1DSquared(tlF.data(), tlD.data(), tlV.data(), tlZ.data(), H);
+			for (int y = 0; y < H; ++y) {
+				const float dist = std::sqrt(std::max(0.0f, tlD[y]));
+				const float fDist = 1.0f - std::min(15.0f, dist) / 15.0f;
+				g0[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)] = fDist * fDist * fDist;
+			}
+		};
+		if (useMt) {
+			for_mt(0, W, edtVert);
+		} else {
+			for (int x = 0; x < W; ++x) edtVert(x);
 		}
 	} else {
-		std::fill(g0.begin(), g0.end(), 0.0f);
+		std::memset(g0, 0, N * sizeof(float));
 	}
 
 	// Pass 9 & Pass 10 matching BumpWaterCoastBlurFS.glsl lines 104-133
-	auto idxClamped = [W, H](int x, int y) -> size_t {
-		const int cx = std::clamp(x, 0, W - 1);
-		const int cy = std::clamp(y, 0, H - 1);
-		return static_cast<size_t>(cy) * W + cx;
-	};
-	for (int y = 0; y < H; ++y) {
+	auto pass9Row = [&](int y) {
+		const size_t y0 = static_cast<size_t>(y) * static_cast<size_t>(W);
+		const size_t ym = static_cast<size_t>(std::max(0, y - 1)) * static_cast<size_t>(W);
+		const size_t yp = static_cast<size_t>(std::min(H - 1, y + 1)) * static_cast<size_t>(W);
 		for (int x = 0; x < W; ++x) {
-			const size_t c = static_cast<size_t>(y) * W + x;
-			const size_t d0 = idxClamped(x + 1, y + 1);
-			const size_t d1 = idxClamped(x - 1, y + 1);
-			const size_t d2 = idxClamped(x - 1, y - 1);
-			const size_t d3 = idxClamped(x + 1, y - 1);
+			const int xm = std::max(0, x - 1);
+			const int xp = std::min(W - 1, x + 1);
+			const size_t c = y0 + static_cast<size_t>(x);
+			const size_t d0 = yp + static_cast<size_t>(xp);
+			const size_t d1 = yp + static_cast<size_t>(xm);
+			const size_t d2 = ym + static_cast<size_t>(xm);
+			const size_t d3 = ym + static_cast<size_t>(xp);
 			const float sumR = r0[c] + r0[d0] + r0[d1] + r0[d2] + r0[d3];
 			r1[c] = (sumR >= 5.0f) ? 1.0f : 0.0f;
 			const float avgG = (g0[d0] + g0[d1] + g0[d2] + g0[d3]) * 0.25f;
 			g1[c] = g0[c] * 0.6f + avgG * 0.4f;
 		}
-	}
-
-	std::vector<uint8_t> rgba(N * 4u);
-	for (int y = 0; y < H; ++y) {
+	};
+	auto pass10Row = [&](int y) {
+		const size_t y0 = static_cast<size_t>(y) * static_cast<size_t>(W);
+		const size_t ym = static_cast<size_t>(std::max(0, y - 1)) * static_cast<size_t>(W);
+		const size_t yp = static_cast<size_t>(std::min(H - 1, y + 1)) * static_cast<size_t>(W);
 		for (int x = 0; x < W; ++x) {
-			const size_t c = static_cast<size_t>(y) * W + x;
-			const size_t d0 = idxClamped(x + 1, y + 1);
-			const size_t d1 = idxClamped(x - 1, y + 1);
-			const size_t d2 = idxClamped(x - 1, y - 1);
-			const size_t d3 = idxClamped(x + 1, y - 1);
+			const int xm = std::max(0, x - 1);
+			const int xp = std::min(W - 1, x + 1);
+			const size_t c = y0 + static_cast<size_t>(x);
+			const size_t d0 = yp + static_cast<size_t>(xp);
+			const size_t d1 = yp + static_cast<size_t>(xm);
+			const size_t d2 = ym + static_cast<size_t>(xm);
+			const size_t d3 = ym + static_cast<size_t>(xp);
 			const float sumR1 = r1[c] + r1[d0] + r1[d1] + r1[d2] + r1[d3];
 			const float sumB  = bCh[c] + bCh[d0] + bCh[d1] + bCh[d2] + bCh[d3];
 			const float rFinal = (sumR1 == 5.0f) ? 1.0f : std::clamp(0.93f - sumB * 0.2f, 0.0f, 1.0f);
@@ -4800,14 +5041,34 @@ void CVkRenderer::SyncWaterCoastmap()
 			rgba[c * 4u + 2u] = static_cast<uint8_t>(std::clamp(bCh[c], 0.0f, 1.0f) * 255.0f + 0.5f);
 			rgba[c * 4u + 3u] = 255u;
 		}
+	};
+	if (useMt) {
+		for_mt(0, H, pass9Row);
+		for_mt(0, H, pass10Row);
+	} else {
+		for (int y = 0; y < H; ++y) pass9Row(y);
+		for (int y = 0; y < H; ++y) pass10Row(y);
 	}
 
-	waterCoastSlot = texCache.UploadRawTexture(
-		ctx, rgba.data(),
-		static_cast<uint32_t>(W), static_cast<uint32_t>(H),
-		4u, VK_FORMAT_R8G8B8A8_UNORM,
-		true, true, waterCoastSlot
-	);
+	const bool canInPlace = (waterCoastSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT
+		&& waterCoastSlot < texCache.slots.size()
+		&& texCache.slots[waterCoastSlot].inUse
+		&& texCache.slots[waterCoastSlot].image.format == VK_FORMAT_R8G8B8A8_UNORM
+		&& texCache.slots[waterCoastSlot].image.extent.width == static_cast<uint32_t>(W)
+		&& texCache.slots[waterCoastSlot].image.extent.height == static_cast<uint32_t>(H));
+	if (canInPlace) {
+		if (!texCache.QueueSubImageUpload(ctx, waterCoastSlot, 0u, 0u, static_cast<uint32_t>(W), static_cast<uint32_t>(H), 0u, rgba, 4u))
+			texCache.UploadSubImage2D(ctx, waterCoastSlot, 0u, 0u, static_cast<uint32_t>(W), static_cast<uint32_t>(H), 0u, rgba, 4u);
+		if (texCache.slots[waterCoastSlot].image.mipLevels > 1u)
+			texCache.QueueMipGen(waterCoastSlot);
+	} else {
+		waterCoastSlot = texCache.UploadRawTexture(
+			ctx, rgba,
+			static_cast<uint32_t>(W), static_cast<uint32_t>(H),
+			4u, VK_FORMAT_R8G8B8A8_UNORM,
+			true, true, waterCoastSlot
+		);
+	}
 }
 
 void CVkRenderer::SyncModelBuffers()
@@ -5050,6 +5311,12 @@ void CVkRenderer::GatherVisibleModels(
 	if (batchPackedBpose.size() < meshBatches.size())
 		batchPackedBpose.resize(meshBatches.size() + 128u, UINT32_MAX);
 
+	// Cache team colors once per frame (avoids repeated teamHandler lookups inside the per-unit hot loop)
+	float4 cachedTeamCols[MAX_TEAMS];
+	const int activeTeams = std::min<int>(teamHandler.ActiveTeams(), MAX_TEAMS);
+	for (int t = 0; t < activeTeams; ++t)
+		cachedTeamCols[t] = CModelDrawerHelper::GetTeamColor(t, 1.0f);
+
 	auto resolveNormalTex = [&](const auto* def, std::vector<uint32_t>& cache) -> uint32_t {
 		if (def == nullptr || def->id < 0)
 			return VkTextureCache::FALLBACK_NORMAL;
@@ -5176,7 +5443,9 @@ void CVkRenderer::GatherVisibleModels(
 		uint32_t tex1Slot = 0, tex2Slot = 0, ntcId = 0;
 		resolveModelTextures(model, tex1Slot, tex2Slot, ntcId);
 
-		const float4 teamCol = CModelDrawerHelper::GetTeamColor(obj->team, 1.0f);
+		const float4 teamCol = (obj->team >= 0 && obj->team < activeTeams)
+			? cachedTeamCols[obj->team]
+			: CModelDrawerHelper::GetTeamColor(obj->team, 1.0f);
 
 		VkModelInstance inst{};
 		inst.matOffset = packedMatOff;
@@ -5236,15 +5505,29 @@ void CVkRenderer::GatherVisibleModels(
 					model->indxStart, model->indxCount
 				);
 				if (pieceBlases != nullptr && !pieceBlases->empty()) {
+					// Read transforms from cached CPU RAM (never read back from uncached write-combined dstTra GPU memory!)
 					const float alpha = globalRendering->timeOffset;
-					const Transform worldTx = Transform::Lerp(dstTra[packedMatOff + 0u], dstTra[packedMatOff + 1u], alpha);
+					const Transform worldTx = inMainView
+						? Transform::Lerp(traDataRef[matOff + 0u], traDataRef[matOff + 1u], alpha)
+						: Transform::Lerp(obj->preFrameTra, Transform::FromMatrix(obj->GetTransformMatrix(true)), alpha);
+					const size_t pieceCnt = obj->localModel.pieces.size();
 					for (const auto& pb : *pieceBlases) {
 						if (pb.blas.deviceAddress == 0)
 							continue;
-						const size_t pOff = static_cast<size_t>(packedMatOff) + 2u * (1u + static_cast<size_t>(pb.pieceIdx));
-						if (pOff + 1u >= MAX_TRANSFORMS)
-							continue;
-						const Transform pieceTx = Transform::Lerp(dstTra[pOff + 0u], dstTra[pOff + 1u], alpha);
+						Transform pieceTx{};
+						if (inMainView) {
+							const size_t srcPOff = matOff + 2u * (1u + static_cast<size_t>(pb.pieceIdx));
+							if (srcPOff + 1u >= totalTraCount)
+								continue;
+							pieceTx = Transform::Lerp(traDataRef[srcPOff + 0u], traDataRef[srcPOff + 1u], alpha);
+						} else {
+							if (pb.pieceIdx >= pieceCnt)
+								continue;
+							const LocalModelPiece& lmp = obj->localModel.pieces[pb.pieceIdx];
+							if (!lmp.GetScriptVisible())
+								continue;
+							pieceTx = Transform::Lerp(lmp.GetEffectivePrevModelSpaceTransform(), lmp.GetModelSpaceTransform(), alpha);
+						}
 						if (pieceTx.s <= 0.0f)
 							continue; // Hidden piece (e.g. retracted pop-up turret)
 						const Transform fullTx = worldTx * pieceTx;
@@ -5423,8 +5706,10 @@ void CVkRenderer::WriteComputeSet(
 	ctx.fn.vkUpdateDescriptorSets(ctx.device, 10, writes, 0, nullptr);
 }
 
-uint32_t CVkRenderer::GatherDynamicLights(uint32_t frameIdx, bool includeUnitLights, bool highRecoilLights)
+uint32_t CVkRenderer::GatherDynamicLights(uint32_t frameIdx, bool includeUnitLights, bool highRecoilLights, uint32_t* outSpotCount)
 {
+	if (outSpotCount != nullptr)
+		*outSpotCount = 0u;
 	if (dynLightBufs[frameIdx].mapped == nullptr || camera == nullptr)
 		return 0u;
 
@@ -5663,6 +5948,19 @@ uint32_t CVkRenderer::GatherDynamicLights(uint32_t frameIdx, bool includeUnitLig
 		const float simSecs = (static_cast<float>(std::max(0, gs->frameNum)) + globalRendering->timeOffset) / static_cast<float>(GAME_SPEED);
 		const float headDistSq = highRecoilLights ? (2200.0f * 2200.0f) : (1650.0f * 1650.0f);
 
+		float3 lightTeamCols[MAX_TEAMS];
+		const int nTeams = std::min<int>(teamHandler.ActiveTeams(), MAX_TEAMS);
+		for (int t = 0; t < nTeams; ++t) {
+			float3 tc(0.35f, 0.78f, 1.0f);
+			if (const CTeam* tm = teamHandler.Team(t)) {
+				tc = float3(tm->color[0] / 255.0f, tm->color[1] / 255.0f, tm->color[2] / 255.0f);
+				const float peak = std::max(tc.x, std::max(tc.y, tc.z));
+				if (peak < 0.45f)
+					tc = tc * 0.6f + float3(0.28f, 0.55f, 0.85f);
+			}
+			lightTeamCols[t] = tc;
+		}
+
 		for (const CUnit* u : CUnitDrawer::GetUnsortedUnits()) {
 			if (u == nullptr || u->isDead)
 				continue;
@@ -5677,7 +5975,17 @@ uint32_t CVkRenderer::GatherDynamicLights(uint32_t frameIdx, bool includeUnitLig
 				ud = ud->decoyDef;
 			const bool hideDmg = isEnemy && ud->hideDamage;
 
-			const bool isCommander = (ud->customParams.find("iscommander") != ud->customParams.end());
+			bool isCommander = false;
+			if (ud->id >= 0) {
+				const size_t uid = static_cast<size_t>(ud->id);
+				if (uid >= unitDefIsCommander.size())
+					unitDefIsCommander.resize(uid + 128u, 2u);
+				if (unitDefIsCommander[uid] == 2u)
+					unitDefIsCommander[uid] = (ud->customParams.find("iscommander") != ud->customParams.end()) ? 1u : 0u;
+				isCommander = (unitDefIsCommander[uid] != 0u);
+			} else {
+				isCommander = (ud->customParams.find("iscommander") != ud->customParams.end());
+			}
 			if (!includeUnitLights && !isCommander)
 				continue;
 
@@ -5686,13 +5994,7 @@ uint32_t CVkRenderer::GatherDynamicLights(uint32_t frameIdx, bool includeUnitLig
 			const float3 upVec = (u->updir.SqLength() > 0.01f) ? float3(u->updir.x, u->updir.y, u->updir.z) : float3(0.0f, 1.0f, 0.0f);
 			const float3 fwdVec = (u->frontdir.SqLength() > 0.01f) ? float3(u->frontdir.x, u->frontdir.y, u->frontdir.z) : float3(0.0f, 0.0f, 1.0f);
 
-			float3 teamCol(0.35f, 0.78f, 1.0f);
-			if (const CTeam* tm = teamHandler.Team(u->team)) {
-				teamCol = float3(tm->color[0] / 255.0f, tm->color[1] / 255.0f, tm->color[2] / 255.0f);
-				const float peak = std::max(teamCol.x, std::max(teamCol.y, teamCol.z));
-				if (peak < 0.45f)
-					teamCol = teamCol * 0.6f + float3(0.28f, 0.55f, 0.85f);
-			}
+			const float3 teamCol = (u->team >= 0 && u->team < nTeams) ? lightTeamCols[u->team] : float3(0.35f, 0.78f, 1.0f);
 
 			if (isCommander) {
 				float3 spotPos = mid + upVec * (uRad * 0.55f) + fwdVec * (uRad * 0.50f);
@@ -5850,8 +6152,19 @@ uint32_t CVkRenderer::GatherDynamicLights(uint32_t frameIdx, bool includeUnitLig
 		candidates.resize(maxLights);
 	}
 
-	auto* dst = static_cast<VkDynamicLight*>(dynLightBufs[frameIdx].mapped);
+	// In raster mode (!includeUnitLights), only Commander spotlights are emitted, so partitioning them
+	// to the front gives O(spotCount) volumetric beam checks without displacing RecoilLights priority order.
 	const uint32_t count = static_cast<uint32_t>(candidates.size());
+	if (!includeUnitLights) {
+		const auto spotEnd = std::stable_partition(candidates.begin(), candidates.end(),
+			[](const RankedLight& rl) { return rl.light.dirSpot[3] > 1e-4f; });
+		if (outSpotCount != nullptr)
+			*outSpotCount = static_cast<uint32_t>(std::distance(candidates.begin(), spotEnd));
+	} else if (outSpotCount != nullptr) {
+		*outSpotCount = std::min(count, 64u);
+	}
+
+	auto* dst = static_cast<VkDynamicLight*>(dynLightBufs[frameIdx].mapped);
 	for (uint32_t i = 0; i < count; ++i) {
 		dst[i] = candidates[i].light;
 	}
@@ -6267,6 +6580,7 @@ bool CVkRenderer::RenderWorld()
 	size_t particleIndxCount = 0;
 	size_t nanoInstCount = 0;
 	uint32_t numDynLights = 0u;
+	uint32_t numSpotLights = 0u;
 
 	const size_t maxPVerts = std::min(static_cast<size_t>(MAX_PARTICLE_VERTS), qp.maxParticleVerts);
 	const size_t maxPIndcs = std::min(static_cast<size_t>(MAX_PARTICLE_INDCS), qp.maxParticleIndcs);
@@ -6286,13 +6600,17 @@ bool CVkRenderer::RenderWorld()
 				VkGLShim::GetLayerBindlessSlots(atlasGl, decalLayerSlots);
 		}
 	}
-	const bool runParallelGather  = ThreadPool::HasThreads() && !ThreadPool::IsInMultiThreadedSection()
-		&& (wantNanoParticles || anyRtx || wantDecals);
-
 	const bool needShadowCasters = needShadowMapPass || anyRtx;
 	const auto& allUnits = CUnitDrawer::GetUnsortedUnits();
 	const auto& allFeatures = CFeatureDrawer::GetUnsortedFeatures();
-	const bool useParallelModelCull = runParallelGather && (allUnits.size() + allFeatures.size() >= 256u);
+	const size_t totalSceneObjs = allUnits.size() + allFeatures.size();
+	const bool heavyDecals = wantDecals && (groundDecals->GetAllDecals().size() >= 128u);
+	// Avoid ThreadPool wakeup/futex latency on small scenes where sequential gather runs in <50 us;
+	// reserve parallel off-screen model culling for very large scenes (2048+ objects) so mid-size battles overlap
+	// dynamic lights/decals/nano via for_mt_background without paying an extra pre-cull barrier.
+	const bool runParallelGather = ThreadPool::HasThreads() && !ThreadPool::IsInMultiThreadedSection()
+		&& (anyRtx || totalSceneObjs >= 256u || heavyDecals);
+	const bool useParallelModelCull = runParallelGather && (totalSceneObjs >= 2048u);
 
 	if (useParallelModelCull) {
 		float cullPlanes[6][4];
@@ -6323,7 +6641,7 @@ bool CVkRenderer::RenderWorld()
 					nanoInstCount = NanoParticles::CollectForVulkan(nanoInstBufs[fi].mapped, maxNanos);
 				}
 			} else if (job == 1) {
-				numDynLights = GatherDynamicLights(fi, gatherUnitLights, highRecoilLights);
+				numDynLights = GatherDynamicLights(fi, gatherUnitLights, highRecoilLights, &numSpotLights);
 			} else if (job == 2) {
 				if (wantDecals && decalBaseSlot != UINT32_MAX) {
 					decalCount = GatherGroundDecals(fi, qp.maxDecals, decalBaseSlot, decalLayerSlots);
@@ -6418,7 +6736,7 @@ bool CVkRenderer::RenderWorld()
 			if (job == 0 && wantNanoParticles) {
 				nanoInstCount = NanoParticles::CollectForVulkan(nanoInstBufs[fi].mapped, maxNanos);
 			} else if (job == 1) {
-				numDynLights = GatherDynamicLights(fi, gatherUnitLights, highRecoilLights);
+				numDynLights = GatherDynamicLights(fi, gatherUnitLights, highRecoilLights, &numSpotLights);
 			} else if (job == 2 && wantDecals && decalBaseSlot != UINT32_MAX) {
 				decalCount = GatherGroundDecals(fi, qp.maxDecals, decalBaseSlot, decalLayerSlots);
 			}
@@ -6429,7 +6747,7 @@ bool CVkRenderer::RenderWorld()
 		GatherVisibleModels(fi, anyRtx, needShadowCasters);
 		if (wantDecals && decalBaseSlot != UINT32_MAX)
 			decalCount = GatherGroundDecals(fi, qp.maxDecals, decalBaseSlot, decalLayerSlots);
-		numDynLights = GatherDynamicLights(fi, gatherUnitLights, highRecoilLights);
+		numDynLights = GatherDynamicLights(fi, gatherUnitLights, highRecoilLights, &numSpotLights);
 		if (wantNanoParticles) {
 			nanoInstCount = NanoParticles::CollectForVulkan(nanoInstBufs[fi].mapped, maxNanos);
 		}
@@ -6899,7 +7217,8 @@ bool CVkRenderer::RenderWorld()
 	ubo.waterTexSlots[3]  = (waterCoastSlot != UINT32_MAX) ? waterCoastSlot : VkTextureCache::FALLBACK_BLACK;
 	ubo.waterTexSlots2[0] = curCausticSlot;
 	ubo.waterTexSlots2[1] = waterFlags;
-	ubo.waterTexSlots2[2] = (shMinPX & 0xFFu) | ((shMinPZ & 0xFFu) << 8u) | ((shCountX & 0xFFu) << 16u);
+	ubo.waterTexSlots2[2] = (shMinPX & 0xFFu) | ((shMinPZ & 0xFFu) << 8u) | ((shCountX & 0xFFu) << 16u)
+		| ((std::min(numSpotLights, 64u) & 0xFFu) << 24u);
 	ubo.waterTexSlots2[3] = mainTerrPacked;
 	const float hdrPeak = std::clamp(swapchain.hdrPeakNits, 300.0f, 4000.0f);
 	const float hdrUi   = std::clamp(swapchain.hdrUiNits, 80.0f, std::min(1000.0f, hdrPeak));
@@ -6907,8 +7226,6 @@ bool CVkRenderer::RenderWorld()
 	ubo.hdrParams[1] = hdrUi;
 	ubo.hdrParams[2] = hdrActive ? std::pow(std::max(1.0f, hdrPeak / hdrUi), 1.0f / 2.2f) : 1.0f;
 	ubo.hdrParams[3] = hdrActive ? static_cast<float>(swapchain.activeHdrMode) : 0.0f;
-
-	std::memcpy(uboBufs[fi].mapped, &ubo, sizeof(VkFrameUBO));
 
 	// Build planar reflection UBO (mirrored across y = 0 plane via viewMat * diag(1,-1,1,1))
 	const uint32_t activeReflSize = std::max(1u, curWaterReflSize);
@@ -7024,6 +7341,23 @@ bool CVkRenderer::RenderWorld()
 			VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 	}
 	if (anyRtx) {
+		if (terrainBlasBuilt && terrainBlasDirty
+		 && (frameCounter >= lastTerrainBlasFrame + 8u || frameCounter < lastTerrainBlasFrame)) {
+			const float* hm = readMap->GetCornerHeightMapUnsynced();
+			const int hmW = mapDims.mapxp1;
+			const int hmH = mapDims.mapyp1;
+			if (rt.RecordUpdateTerrainBlas(
+					ctx, cmd, fi, hm, hmW, hmH,
+					hasDirtyBlasRect, dirtyBlasX1, dirtyBlasZ1, dirtyBlasX2, dirtyBlasZ2)) {
+				terrainBlasDirty = false;
+				hasDirtyBlasRect = false;
+				lastTerrainBlasFrame = frameCounter;
+			} else {
+				hasDirtyBlasRect = false;
+				if (rt.terrainBlas.handle == VK_NULL_HANDLE)
+					terrainBlasBuilt = false;
+			}
+		}
 		rt.RecordBuildTlas(ctx, cmd, fi);
 	}
 
@@ -7114,54 +7448,86 @@ bool CVkRenderer::RenderWorld()
 
 	// === PASS 2: Unified Dynamic Rendering G-Buffer + Direct Lit HDR Pass (Sky + Terrain + Models) ===
 	const bool useFastSingleMrt = zeroGlMode && !needAuxGbuf;
+	const bool needFullGbuf = anyRtx || (activeDlss != DlssMode::Off) || effFrameGen;
 
-	// Wait on prior frame's reads/writes of shared single-instance G-buffer/depth targets before clearing
-	ctx.TransitionImage(cmd, hdrA.image, VK_IMAGE_ASPECT_COLOR_BIT,
-		VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-		VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-	if (!useFastSingleMrt) {
-		ctx.TransitionImage(cmd, gAlbedo.image, VK_IMAGE_ASPECT_COLOR_BIT,
-			VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-			VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+	// Batch Pass 2 start transitions into a single vkCmdPipelineBarrier2 with exact stage masks (no ALL_COMMANDS stall!)
+	{
+		VkImageMemoryBarrier2 p2Bars[5]{};
+		uint32_t bCnt = 0u;
+		auto pushBar = [&](VkImage img, VkImageAspectFlags aspect, VkImageLayout newLay,
+			VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
+			VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess)
+		{
+			VkImageMemoryBarrier2& b = p2Bars[bCnt++];
+			b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+			b.srcStageMask = srcStage;
+			b.srcAccessMask = srcAccess;
+			b.dstStageMask = dstStage;
+			b.dstAccessMask = dstAccess;
+			b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			b.newLayout = newLay;
+			b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			b.image = img;
+			b.subresourceRange = { aspect, 0u, 1u, 0u, 1u };
+		};
+
+		const VkPipelineStageFlags2 prevColorReadStages =
+			VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+			| VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+		const VkAccessFlags2 prevColorAccess =
+			VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+			| VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+
+		pushBar(hdrA.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+			prevColorReadStages, prevColorAccess,
 			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-		ctx.TransitionImage(cmd, gNormal.image, VK_IMAGE_ASPECT_COLOR_BIT,
-			VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-			VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-		ctx.TransitionImage(cmd, gMotion.image, VK_IMAGE_ASPECT_COLOR_BIT,
-			VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-			VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-	} else if (!auxGbufLayoutReady) {
-		ctx.TransitionImage(cmd, gAlbedo.image, VK_IMAGE_ASPECT_COLOR_BIT,
-			VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-			VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-			VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-		ctx.TransitionImage(cmd, gNormal.image, VK_IMAGE_ASPECT_COLOR_BIT,
-			VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-			VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-			VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-		ctx.TransitionImage(cmd, gMotion.image, VK_IMAGE_ASPECT_COLOR_BIT,
-			VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-			VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-			VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-		auxGbufLayoutReady = true;
+
+		if (!useFastSingleMrt) {
+			pushBar(gAlbedo.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+				prevColorReadStages, prevColorAccess,
+				VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+			pushBar(gNormal.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+				prevColorReadStages, prevColorAccess,
+				VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+			pushBar(gMotion.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+				prevColorReadStages, prevColorAccess,
+				VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+		} else if (!auxGbufLayoutReady) {
+			pushBar(gAlbedo.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+				VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+				VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+			pushBar(gNormal.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+				VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+				VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+			pushBar(gMotion.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+				VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+				VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+			auxGbufLayoutReady = true;
+		}
+		pushBar(gDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+			VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT
+			| VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+			VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+			| VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT,
+			VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+
+		VkDependencyInfo dep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+		dep.imageMemoryBarrierCount = bCnt;
+		dep.pImageMemoryBarriers = p2Bars;
+		ctx.fn.vkCmdPipelineBarrier2(cmd, &dep);
 	}
-	ctx.TransitionImage(cmd, gDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT,
-		VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-		VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-		VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 
 	VkRenderingAttachmentInfo colorAtts[4]{};
 	VkImageView gbufViews[4] = { hdrA.view, gAlbedo.view, gNormal.view, gMotion.view };
 	const uint32_t mainColorCount = useFastSingleMrt ? 1u : 4u;
 	for (uint32_t i = 0; i < mainColorCount; ++i) {
+		const bool attNeeded = (i == 0 || i == 2 || needFullGbuf);
 		colorAtts[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
 		colorAtts[i].imageView = gbufViews[i];
 		colorAtts[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-		colorAtts[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-		colorAtts[i].storeOp = (needAuxGbuf || i == 0 || (!zeroGlMode && i == 2)) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+		colorAtts[i].loadOp = attNeeded ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		colorAtts[i].storeOp = attNeeded ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
 	}
 	VkRenderingAttachmentInfo depthAtt{};
 	depthAtt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -7311,22 +7677,39 @@ bool CVkRenderer::RenderWorld()
 
 	// 2d. Exact BumpWater Pass: snapshot underwater scene HDR + Depth for distortion refraction & shallow fade!
 	if (drawWater) {
-		ctx.TransitionImage(cmd, hdrA.image, VK_IMAGE_ASPECT_COLOR_BIT,
-			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-			VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-		ctx.TransitionImage(cmd, waterRefractImg.image, VK_IMAGE_ASPECT_COLOR_BIT,
-			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-			VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-			VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-		ctx.TransitionImage(cmd, gDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT,
-			VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-			VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-			VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-		ctx.TransitionImage(cmd, waterDepthCopyImg.image, VK_IMAGE_ASPECT_DEPTH_BIT,
-			VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-			VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-			VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+		{
+			VkImageMemoryBarrier2 wPre[4]{};
+			for (int i = 0; i < 4; ++i) {
+				wPre[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+				wPre[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				wPre[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				wPre[i].dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+			}
+			wPre[0].image = hdrA.image; wPre[0].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+			wPre[0].oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL; wPre[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+			wPre[0].srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT; wPre[0].srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+			wPre[0].dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+
+			wPre[1].image = waterRefractImg.image; wPre[1].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+			wPre[1].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; wPre[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			wPre[1].srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT; wPre[1].srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+			wPre[1].dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+
+			wPre[2].image = gDepth.image; wPre[2].subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 };
+			wPre[2].oldLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL; wPre[2].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+			wPre[2].srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT; wPre[2].srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+			wPre[2].dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+
+			wPre[3].image = waterDepthCopyImg.image; wPre[3].subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 };
+			wPre[3].oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL; wPre[3].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			wPre[3].srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT; wPre[3].srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+			wPre[3].dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+
+			VkDependencyInfo dep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+			dep.imageMemoryBarrierCount = 4u;
+			dep.pImageMemoryBarriers = wPre;
+			ctx.fn.vkCmdPipelineBarrier2(cmd, &dep);
+		}
 
 		VkImageCopy colorCopy{};
 		colorCopy.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
@@ -7342,26 +7725,43 @@ bool CVkRenderer::RenderWorld()
 		ctx.fn.vkCmdCopyImage(cmd, gDepth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 			waterDepthCopyImg.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &depthCopyReg);
 
-		ctx.TransitionImage(cmd, hdrA.image, VK_IMAGE_ASPECT_COLOR_BIT,
-			VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-			VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
-			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-		ctx.TransitionImage(cmd, waterRefractImg.image, VK_IMAGE_ASPECT_COLOR_BIT,
-			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-			VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-			VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-		ctx.TransitionImage(cmd, gDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT,
-			VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-			VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
-			VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
-			VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-		ctx.TransitionImage(cmd, waterDepthCopyImg.image, VK_IMAGE_ASPECT_DEPTH_BIT,
-			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-			VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-			VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+		{
+			VkImageMemoryBarrier2 wPost[4]{};
+			for (int i = 0; i < 4; ++i) {
+				wPost[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+				wPost[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				wPost[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				wPost[i].srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+			}
+			wPost[0].image = hdrA.image; wPost[0].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+			wPost[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; wPost[0].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+			wPost[0].srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+			wPost[0].dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT; wPost[0].dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+
+			wPost[1].image = waterRefractImg.image; wPost[1].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+			wPost[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; wPost[1].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			wPost[1].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+			wPost[1].dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT; wPost[1].dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+
+			wPost[2].image = gDepth.image; wPost[2].subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 };
+			wPost[2].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; wPost[2].newLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+			wPost[2].srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+			wPost[2].dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT;
+			wPost[2].dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+
+			wPost[3].image = waterDepthCopyImg.image; wPost[3].subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 };
+			wPost[3].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; wPost[3].newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+			wPost[3].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+			wPost[3].dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT; wPost[3].dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+
+			VkDependencyInfo dep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+			dep.imageMemoryBarrierCount = 4u;
+			dep.pImageMemoryBarriers = wPost;
+			ctx.fn.vkCmdPipelineBarrier2(cmd, &dep);
+		}
 
 		for (uint32_t i = 0; i < mainColorCount; ++i)
-			colorAtts[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+			colorAtts[i].loadOp = (i == 0 || i == 2 || needFullGbuf) ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 		depthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
 
 		ctx.fn.vkCmdBeginRendering(cmd, &mainRend);
@@ -7374,31 +7774,54 @@ bool CVkRenderer::RenderWorld()
 		ctx.fn.vkCmdEndRendering(cmd);
 	}
 
-	// Transition G-buffer & HDR to SHADER_READ_ONLY_OPTIMAL for RTX / DLSS / Post compute passes
-	ctx.TransitionImage(cmd, hdrA.image, VK_IMAGE_ASPECT_COLOR_BIT,
-		VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-		VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-	if (!useFastSingleMrt) {
-		ctx.TransitionImage(cmd, gAlbedo.image, VK_IMAGE_ASPECT_COLOR_BIT,
+	// Batch G-buffer & HDR -> SHADER_READ_ONLY_OPTIMAL transitions into one barrier
+	{
+		VkImageMemoryBarrier2 gToRead[5]{};
+		uint32_t rCnt = 0u;
+		auto pushRead = [&](VkImage img, VkImageAspectFlags aspect, VkImageLayout oldLay, VkImageLayout newLay,
+			VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
+			VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess)
+		{
+			VkImageMemoryBarrier2& b = gToRead[rCnt++];
+			b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+			b.srcStageMask = srcStage; b.srcAccessMask = srcAccess;
+			b.dstStageMask = dstStage; b.dstAccessMask = dstAccess;
+			b.oldLayout = oldLay; b.newLayout = newLay;
+			b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			b.image = img;
+			b.subresourceRange = { aspect, 0u, 1u, 0u, 1u };
+		};
+		pushRead(hdrA.image, VK_IMAGE_ASPECT_COLOR_BIT,
 			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
 			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
 			VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-		ctx.TransitionImage(cmd, gNormal.image, VK_IMAGE_ASPECT_COLOR_BIT,
-			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-			VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-		ctx.TransitionImage(cmd, gMotion.image, VK_IMAGE_ASPECT_COLOR_BIT,
-			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-			VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-		auxGbufLayoutReady = true;
+		if (!useFastSingleMrt) {
+			pushRead(gAlbedo.image, VK_IMAGE_ASPECT_COLOR_BIT,
+				VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+				VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+				VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+			pushRead(gNormal.image, VK_IMAGE_ASPECT_COLOR_BIT,
+				VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+				VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+				VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+			pushRead(gMotion.image, VK_IMAGE_ASPECT_COLOR_BIT,
+				VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+				VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+				VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+			auxGbufLayoutReady = true;
+		}
+		pushRead(gDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+			VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+			VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+			VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+			VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
+
+		VkDependencyInfo dep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+		dep.imageMemoryBarrierCount = rCnt;
+		dep.pImageMemoryBarriers = gToRead;
+		ctx.fn.vkCmdPipelineBarrier2(cmd, &dep);
 	}
-	ctx.TransitionImage(cmd, gDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT,
-		VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-		VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-		VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-		VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
 
 	const uint32_t gxRender = (curRenderExtent.width + 7u) / 8u;
 	const uint32_t gyRender = (curRenderExtent.height + 7u) / 8u;
