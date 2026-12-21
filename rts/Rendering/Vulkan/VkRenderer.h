@@ -102,6 +102,7 @@ public:
 
 	// Called when explosions or terraforming deform the heightmap so Vulkan terrain & RT BLAS update live
 	void NotifyHeightMapChanged();
+	void NotifyHeightMapChanged(int x1, int z1, int x2, int z2);
 
 	// Called when Spring.SetMapSquareTexture binds or clears a Lua texture on a map square
 	void NotifyMapSquareTextureChanged(int texSquareX, int texSquareY, unsigned int glTexID);
@@ -399,9 +400,10 @@ private:
 	void RefreshSlotCachesIfReallocated();
 	bool infoTexSupported = false;
 
-	// O(1) unit/feature normal-map slot caches (indexed by unitDef->id / featureDef->id)
+	// O(1) unit/feature normal-map slot caches & commander flag cache (indexed by unitDef->id / featureDef->id)
 	std::vector<uint32_t> unitDefNormalSlots;
 	std::vector<uint32_t> featureDefNormalSlots;
+	std::vector<uint8_t> unitDefIsCommander;
 
 	// Mirrored projectile particle & groundFX atlas pages (bindless slots)
 	GLuint cachedParticleAtlasGlId = 0;
@@ -472,11 +474,30 @@ private:
 	bool fgHasTwoRealFrames = false;
 	bool fgNextIsGenerated = false;
 	bool heightMapDirty = false;
+	bool hasDirtyHmRect = false;
+	int dirtyHmX1 = 0, dirtyHmZ1 = 0, dirtyHmX2 = 0, dirtyHmZ2 = 0;
 	bool shadingTexDirty = false;
 	bool terrainBlasDirty = false;
+	bool hasDirtyBlasRect = false;
+	int dirtyBlasX1 = 0, dirtyBlasZ1 = 0, dirtyBlasX2 = 0, dirtyBlasZ2 = 0;
 	bool terrainBlasBuilt = false;
 	bool waterTexturesLoaded = false;
 	uint32_t lastTerrainBlasFrame = 0;
+	uint32_t lastWaterCoastFrame = 0;
+
+	// Reusable scratch buffers for zero-alloc heightmap/normal/coastmap/info-texture updates
+	std::vector<float> scratchHmPatch;
+	std::vector<uint16_t> scratchNormHalf;
+	std::vector<uint8_t> scratchShadRgba;
+	std::vector<float> scratchCoastR0;
+	std::vector<float> scratchCoastR1;
+	std::vector<float> scratchCoastB;
+	std::vector<float> scratchCoastDist;
+	std::vector<float> scratchCoastG0;
+	std::vector<float> scratchCoastG1;
+	std::vector<uint8_t> scratchCoastRgba;
+	std::vector<uint8_t> scratchInfoU8;
+	std::vector<float> scratchInfoF32;
 
 	bool EnsureInitialized();
 	bool CreateDescriptorLayoutsAndPools();
@@ -495,7 +516,7 @@ private:
 	void DestroyRenderTargets();
 
 	void SyncMapResources();
-	void SyncMapNormalsAndShading();
+	void SyncMapNormalsAndShading(bool partialRect = false, int x1 = 0, int z1 = 0, int x2 = 0, int z2 = 0);
 	void SyncInfoTextures();
 	void SyncWaterTextures();
 	void SyncWaterCoastmap();
@@ -509,7 +530,7 @@ private:
 		const std::vector<const CFeature*>* preCulledFeatures = nullptr,
 		uint32_t preCulledFeatureSlices = 0u
 	);
-	uint32_t GatherDynamicLights(uint32_t frameIdx, bool includeUnitLights, bool highRecoilLights = false);
+	uint32_t GatherDynamicLights(uint32_t frameIdx, bool includeUnitLights, bool highRecoilLights = false, uint32_t* outSpotCount = nullptr);
 	uint32_t GatherGroundDecals(
 		uint32_t frameIdx,
 		uint32_t maxDecals,

@@ -326,14 +326,30 @@ void main() {
 	if ((flags & VK_FLAG_RTX_PATHTRACING) == 0u || (flags & VK_FLAG_RECOILLIGHTS) == 0u) {
 		uint nLights = min(uint(ubo.nanoParams4.w + 0.5), 64u);
 		if (nLights > 0u) {
+			uint nSpots = min((ubo.waterTexSlots2.z >> 24u) & 0xFFu, nLights);
+			bool doVolSpot = ((flags & VK_FLAG_RTX_PATHTRACING) == 0u) && (nSpots > 0u);
 			vec3 dynAccum = vec3(0.0);
-			float camDist = length(inWorldPos - ubo.cameraPos.xyz);
-			vec3 rayDir = (inWorldPos - ubo.cameraPos.xyz) / max(camDist, 1e-4);
+			float camDist = 0.0;
+			vec3 rayDir = vec3(0.0);
+			if (doVolSpot) {
+				vec3 camToP = inWorldPos - ubo.cameraPos.xyz;
+				camDist = length(camToP);
+				rayDir = camToP / max(camDist, 1e-4);
+			}
 			for (uint li = 0u; li < nLights; ++li) {
-				vec3 lDiff, lSpec;
-				EvalDynamicLightAnalytic(dynamicLights[li], inWorldPos, N, V, roughness, lDiff, lSpec);
-				dynAccum += lDiff * albedoColor * (1.0 - metalness * 0.65) + lSpec * mix(vec3(0.25), F0, metalness);
-				if ((flags & VK_FLAG_RTX_PATHTRACING) == 0u && dynamicLights[li].dirSpot.w > 1e-4) {
+				vec4 pr = dynamicLights[li].posRadius;
+				vec4 ds = dynamicLights[li].dirSpot;
+				bool inRange = (ds.w < -1e-4);
+				if (!inRange) {
+					vec3 toL = pr.xyz - inWorldPos;
+					inRange = (dot(toL, toL) < pr.w * pr.w);
+				}
+				if (inRange) {
+					vec3 lDiff, lSpec;
+					EvalDynamicLightAnalytic(dynamicLights[li], inWorldPos, N, V, roughness, lDiff, lSpec);
+					dynAccum += lDiff * albedoColor * (1.0 - metalness * 0.65) + lSpec * mix(vec3(0.25), F0, metalness);
+				}
+				if (doVolSpot && li < nSpots && ds.w > 1e-4) {
 					spotVolBeam += EvalSpotConeVolumetric(dynamicLights[li], ubo.cameraPos.xyz, rayDir, camDist);
 				}
 			}

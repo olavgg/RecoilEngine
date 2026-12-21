@@ -1420,9 +1420,15 @@ bool VkTextureCache::UploadSubImage2D(
 				pendingLayoutInits.end()
 			);
 		}
+		VkPipelineStageFlags2 shaderReadStages = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
+			| VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+			| VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+		if (ctx.hasMeshShader)
+			shaderReadStages |= VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
+
 		VkImageMemoryBarrier2 toDst{};
 		toDst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-		toDst.srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+		toDst.srcStageMask = shaderReadStages;
 		toDst.srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
 		toDst.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
 		toDst.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
@@ -1447,7 +1453,7 @@ bool VkTextureCache::UploadSubImage2D(
 		VkImageMemoryBarrier2 toRead = toDst;
 		toRead.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
 		toRead.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-		toRead.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+		toRead.dstStageMask = shaderReadStages;
 		toRead.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
 		toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 		toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -2008,14 +2014,20 @@ void VkTextureCache::RecordPendingUploadsInternal(const VkContext& ctx, VkComman
 	}
 
 	if (!pendingUploads.empty() && uploadRingsInitialized) {
+		VkPipelineStageFlags2 shaderReadStages =
+			VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+			| VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+		if (ctx.hasMeshShader) {
+			shaderReadStages |= VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
+		}
 		// Fast zero-alloc path for the common 1-upload gameplay frame (e.g., single font glyph or icon update)
 		if (pendingUploads.size() == 1u) {
 			const auto& up = pendingUploads[0];
 			const VkBuffer ringBuf = uploadRings[up.ringFrame % MAX_FRAMES_IN_FLIGHT].buffer;
 			VkImageMemoryBarrier2 toDst{};
 			toDst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-			toDst.srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
-				| VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+			toDst.srcStageMask = shaderReadStages | VK_PIPELINE_STAGE_2_TRANSFER_BIT
+				| VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
 			toDst.srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT
 				| VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
 			toDst.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
@@ -2042,8 +2054,7 @@ void VkTextureCache::RecordPendingUploadsInternal(const VkContext& ctx, VkComman
 			VkImageMemoryBarrier2 toRead = toDst;
 			toRead.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
 			toRead.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-			toRead.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
-				| VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+			toRead.dstStageMask = shaderReadStages | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
 			toRead.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
 			toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 			toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -2073,8 +2084,8 @@ void VkTextureCache::RecordPendingUploadsInternal(const VkContext& ctx, VkComman
 
 				VkImageMemoryBarrier2 toDst{};
 				toDst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-				toDst.srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
-					| VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+				toDst.srcStageMask = shaderReadStages | VK_PIPELINE_STAGE_2_TRANSFER_BIT
+					| VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
 				toDst.srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT
 					| VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
 				toDst.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
@@ -2090,8 +2101,7 @@ void VkTextureCache::RecordPendingUploadsInternal(const VkContext& ctx, VkComman
 				VkImageMemoryBarrier2 toRead = toDst;
 				toRead.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
 				toRead.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-				toRead.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
-					| VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+				toRead.dstStageMask = shaderReadStages | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
 				toRead.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
 				toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 				toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;

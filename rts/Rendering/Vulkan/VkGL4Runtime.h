@@ -332,6 +332,11 @@ struct VkGL4Runtime {
 	PFN_vkCmdSetStencilReference cmdSetStencilReference = nullptr;
 	VkBufferObj ringBufs[MAX_FRAMES_IN_FLIGHT]{};
 	VkDescriptorPool frameDescPools[MAX_FRAMES_IN_FLIGHT]{};
+	VkDescriptorPool emptyDescPool = VK_NULL_HANDLE;
+	VkDescriptorSet emptyUboSet = VK_NULL_HANDLE;
+	VkDescriptorSet emptySsboSet = VK_NULL_HANDLE;
+	VkDescriptorSet emptySamplerSet = VK_NULL_HANDLE;
+	bool partialBindEnabled = false;
 
 	uint32_t activeFrame = 0;
 	VkDeviceSize ringCursor = 0;

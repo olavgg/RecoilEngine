@@ -269,13 +269,15 @@ void main() {
 		col *= mix(0.42, 1.0, clamp(losVal * 1.5, 0.0, 1.0));
 	}
 
-	// 10b. Standard Vulkan Commander volumetric spotlight beam cone over water
+	// 10b. Standard Vulkan Commander volumetric spotlight beam cone over water (spotlights are partitioned first)
 	if ((ubo.featureFlags.x & VK_FLAG_RTX_PATHTRACING) == 0u) {
 		uint nLights = min(uint(ubo.nanoParams4.w + 0.5), 64u);
-		if (nLights > 0u) {
-			float camDist = length(inWorldPos - ubo.cameraPos.xyz);
-			vec3 rayDir = (inWorldPos - ubo.cameraPos.xyz) / max(camDist, 1e-4);
-			for (uint li = 0u; li < nLights; ++li) {
+		uint nSpots = min((ubo.waterTexSlots2.z >> 24u) & 0xFFu, nLights);
+		if (nSpots > 0u) {
+			vec3 camToP = inWorldPos - ubo.cameraPos.xyz;
+			float camDist = length(camToP);
+			vec3 rayDir = camToP / max(camDist, 1e-4);
+			for (uint li = 0u; li < nSpots; ++li) {
 				if (dynamicLights[li].dirSpot.w > 1e-4) {
 					col += EvalSpotConeVolumetric(dynamicLights[li], ubo.cameraPos.xyz, rayDir, camDist);
 				}
