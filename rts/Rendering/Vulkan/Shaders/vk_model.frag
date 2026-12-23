@@ -147,6 +147,13 @@ vec3 PiecePosition(uint matOffset) {
 	return ApplyTransformPos(InvertTransformAffine(piece), ApplyTransformPos(InvertTransformAffine(world), inWorldPos));
 }
 
+// How OpenGL draws what gets no cus_gl4 material: ghosts with ModelFragProgGL4.glsl, projectiles and flying pieces with ModelFragProg.glsl
+vec3 EngineShading(vec3 albedo, vec2 emissiveAndReflective, vec3 environment, vec3 specular, float NdotL, float shadowMult) {
+	vec3 light = ubo.sunAmbientModel.rgb + ubo.sunDiffuseModel.rgb * (NdotL * shadowMult);
+	light = mix(light, environment, emissiveAndReflective.y) + emissiveAndReflective.x;
+	return albedo * light + specular * (4.0 * emissiveAndReflective.y * shadowMult);
+}
+
 void main() {
 	if (ONLY_BELOW_WATER && inWorldPos.y > 0.0)
 		discard;
@@ -286,6 +293,13 @@ void main() {
 		metalness = mix(metalness, 0.0, charAmount);
 	}
 
+	// With ray tracing the look of the materials is tuned to its lighting
+	bool likeOpenGL = (flags & (VK_FLAG_RTX_SHADOWS | VK_FLAG_RTX_GI | VK_FLAG_RTX_PATHTRACING)) == 0u;
+	bool isGhost = (instFlags & 8u) != 0u;
+	bool engineShading = !ONLY_SOLID_UNITS && (instFlags & 128u) != 0u && (likeOpenGL || isGhost);
+	if (engineShading)
+		roughness = 0.04; // reflects a sharp environment
+
 	// Tangent-space normal mapping (matching BAR cus_gl4!) + optional Neural Super-Detail normal sharpening
 	vec3 N = baseN;
 	if (hasTbn && normalTexSlot >= 4u) {
@@ -361,8 +375,6 @@ void main() {
 	vec3 maxSun = mix(ubo.sunSpecularModel.rgb, ubo.sunDiffuseModel.rgb,
 		step(dot(ubo.sunSpecularModel.rgb, LUMA), dot(ubo.sunDiffuseModel.rgb, LUMA)));
 
-	// With ray tracing the look of the materials is tuned to its lighting
-	bool likeOpenGL = (flags & (VK_FLAG_RTX_SHADOWS | VK_FLAG_RTX_GI | VK_FLAG_RTX_PATHTRACING)) == 0u;
 	vec3 dirContrib = vec3(0.0);
 	vec3 specular = vec3(0.0);
 	if (NdotL > 1e-4 || NdotV > 1e-4) {
@@ -378,8 +390,10 @@ void main() {
 	// Filament specular dominant direction + real mirrored map $reflection skybox cubemap (exact cus_gl4 IBL!)
 	Rv = mix(Rv, N, roughness4);
 	vec3 reflCol;
-	if (likeOpenGL) {
-		reflCol = EnvReflection(normalize(Rv), roughness);
+	vec3 environment = vec3(0.0);
+	if (likeOpenGL || engineShading) {
+		environment = EnvReflection(normalize(Rv), roughness);
+		reflCol = environment;
 		reflCol *= (1.0 + 0.4 * smoothstep(0.55, 1.0, dot(LUMA, reflCol))) * (1.0 - roughness);
 	} else {
 		vec3 envSky = max(EvalSkyRadiance(Rv, ubo.sunDir.xyz, ubo.skyColor.rgb, ubo.sunColor.rgb, ubo.fogColor.rgb), ubo.sunAmbientModel.rgb * 0.55);
@@ -426,6 +440,13 @@ void main() {
 		? (max(outColor - vec3(0.85), vec3(0.0)) * 0.55)
 		: vec3(0.0);
 	vec3 finalColor = CustomTM(max(outColor, vec3(0.0))) + hdrExtra;
+	if (engineShading) {
+		float RdotL = max(dot(-reflect(V, N), L), 0.0);
+		vec3 highlight = isGhost
+			? ubo.sunSpecularModel.rgb * min(pow(NdotH, 2.5 * ubo.sunSpecularMap.a) + 0.3 * pow(NdotH, 6.0), 1.0)
+			: ubo.sunSpecularModel.rgb * ubo.sunSpecularModel.rgb * min(pow(RdotL, ubo.sunSpecularMap.a) + 0.25 * pow(RdotL, 3.0), 1.0);
+		finalColor = EngineShading(albedoColor, texColor2.rg, environment, highlight, NdotL, shadowMult);
+	}
 
 	if (ubo.fogColor.a > 0.5 && ((flags & (VK_FLAG_RTX_SHADOWS | VK_FLAG_RTX_GI | VK_FLAG_RTX_PATHTRACING)) == 0u)) {
 		float dist = length(ubo.cameraPos.xyz - inWorldPos);
@@ -433,7 +454,8 @@ void main() {
 		finalColor = mix(ubo.fogColor.rgb, finalColor, fogFactor);
 	}
 
-	finalColor *= isFeature ? 1.3 : (likeOpenGL ? 1.5 : 1.48);
+	if (!engineShading)
+		finalColor *= isFeature ? 1.3 : (likeOpenGL ? 1.5 : 1.48);
 
 	// Exact BAR cus_gl4.frag.glsl:1185-1287 Under-Construction Wireframe-to-Solid Build Animation!
 	float buildAlpha = 1.0;
@@ -533,7 +555,7 @@ void main() {
 		normalMetaW = 2.0 + buildAlpha;
 	}
 
-	if ((instFlags & 8u) != 0u) {
+	if (isGhost) {
 		// Ghost models render directly into post-tonemap display target (no extra gamma pow)
 		vec3 x = max(finalColor, vec3(0.0)) * (((flags & VK_FLAG_HDR_OUTPUT) != 0u) ? 1.15 : 1.0);
 		float peak = max(x.r, max(x.g, x.b));
@@ -558,7 +580,7 @@ void main() {
 	if ((flags & VK_FLAG_WIDGET_GBUFFER) != 0u) {
 		// For vk_widget_gbuffer.frag: the emission buffer of cus_gl4, and in the free channels unitID + 1 as two bytes
 		uint outlineID = (wreck.w & 0xFFFFu) + 1u;
-		outAlbedoRough.rgb = isTree ? vec3(0.0) : clamp(albedoColor * emissiveness * 2.0 + CustomTM(specular) * 0.3, 0.0, 1.0);
+		outAlbedoRough.rgb = (isTree || engineShading) ? vec3(0.0) : clamp(albedoColor * emissiveness * 2.0 + CustomTM(specular) * 0.3, 0.0, 1.0);
 		outAlbedoRough.a = float(outlineID & 255u) / 255.0;
 		outNormalMetal = vec4(N, isFeature ? 1.2 : 0.05 + 0.95 * float(outlineID >> 8u) / 255.0);
 	}

@@ -2821,7 +2821,7 @@ void CVkRenderer::EnsureGhostPipeline(VkFormat colorFmt)
 	VkPipelineRasterizationStateCreateInfo rs{};
 	rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
 	rs.polygonMode = VK_POLYGON_MODE_FILL;
-	rs.cullMode = VK_CULL_MODE_BACK_BIT;
+	rs.cullMode = VK_CULL_MODE_NONE; // OpenGL also blends the back faces of ghosts
 	rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
 	rs.lineWidth = 1.0f;
 
@@ -2920,6 +2920,8 @@ void CVkRenderer::RecordDrawGhostModels(VkCommandBuffer cb, uint32_t fi, const R
 	const uint32_t ghostInstBase = MAX_INSTANCES - MAX_GHOSTS;
 	uint32_t traCursor = ghostTraBase;
 	uint32_t instCursor = ghostInstBase;
+	static spring::unordered_map<const S3DModel*, uint32_t> packedBposes;
+	packedBposes.clear();
 
 	VkRenderingAttachmentInfo colorAtt{};
 	colorAtt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -2980,9 +2982,12 @@ void CVkRenderer::RecordDrawGhostModels(VkCommandBuffer cb, uint32_t fi, const R
 		if (traCursor + nPieces + 1u > MAX_TRANSFORMS)
 			break;
 
-		const uint32_t packedBpose = traCursor;
-		std::memcpy(dstTra + traCursor, traDataRef.data() + bposeOff, nPieces * sizeof(Transform));
-		traCursor += static_cast<uint32_t>(nPieces);
+		const auto [bposeIt, isNewModel] = packedBposes.emplace(model, traCursor);
+		const uint32_t packedBpose = bposeIt->second;
+		if (isNewModel) {
+			std::memcpy(dstTra + traCursor, traDataRef.data() + bposeOff, nPieces * sizeof(Transform));
+			traCursor += static_cast<uint32_t>(nPieces);
+		}
 
 		CMatrix44f wm;
 		std::memcpy(wm.m, g.worldMat, sizeof(wm.m));
@@ -3017,7 +3022,7 @@ void CVkRenderer::RecordDrawGhostModels(VkCommandBuffer cb, uint32_t fi, const R
 		inst.teamColor[1] = teamCol.y;
 		inst.teamColor[2] = teamCol.z;
 		inst.teamColor[3] = std::max(1.0f, model->maxs.y);
-		inst.flags = 2u | 8u | (255u << 8u) | (255u << 16u); // isStatic | isGhost (unjittered + display gamma)
+		inst.flags = 2u | 8u | 128u | (255u << 8u) | (255u << 16u); // isStatic | isGhost (unjittered + display gamma) | engineShading
 		inst.buildProgress = -1.0f;
 		inst.normalTexSlot = VkTextureCache::FALLBACK_NORMAL;
 		inst.ntcMatId = ntcId;
@@ -6712,7 +6717,7 @@ int CVkRenderer::GatherVisibleModels(
 		const float4 teamCol = (teamID < teamColors.size()) ? teamColors[teamID] : float4(1.0f, 1.0f, 1.0f, 1.0f);
 		std::copy(&teamCol.x, &teamCol.x + 3, inst.teamColor);
 		inst.teamColor[3] = std::max(1.0f, model->maxs.y);
-		inst.flags = 2u | 4u | (255u << 8u) | (255u << 16u);
+		inst.flags = 2u | 4u | 128u | (255u << 8u) | (255u << 16u);
 		inst.buildProgress = -1.0f;
 		inst.normalTexSlot = VkTextureCache::FALLBACK_NORMAL;
 	};

@@ -277,6 +277,46 @@ bool CUnitDrawer::ShouldDrawUnitShadow(CUnit* u)
 /***********************************************************************/
 
 
+#ifndef HEADLESS
+void CUnitDrawer::QueueGhostedBuildings()
+{
+	RECOIL_DETAILED_TRACY_ZONE;
+	if (gu->spectatingFullView)
+		return;
+
+	// On maps with water OpenGL draws the alpha pass once for below its surface and once for above, both unclipped
+	const bool drawnTwice = globalRendering->drawWater && readMap->HasVisibleWater();
+	const auto queue = [drawnTwice](const S3DModel* model, const float3& pos, int facing, int team, float brightness, float alpha) {
+		if (model == nullptr || !camera->InView(pos, model->GetDrawRadius()))
+			return;
+
+		CMatrix44f worldMat;
+		worldMat.Translate(pos);
+		worldMat.RotateY(-facing * math::HALFPI);
+
+		alpha *= alpha; // ModelFragProgGL4.glsl multiplies that of the team colour and that of the colour multiplier
+		if (drawnTwice)
+			alpha = 1.0f - (1.0f - alpha) * (1.0f - alpha);
+		const float tint[4] = { brightness, brightness, brightness, alpha };
+		vkRenderer.QueueGhostModel(model, worldMat, tint, team);
+	};
+
+	for (int modelType = MODELTYPE_3DO; modelType < MODELTYPE_CNT; ++modelType) {
+		for (const GhostSolidObject* dgb : modelDrawerData->GetDeadGhostBuildings(gu->myAllyTeam, modelType)) {
+			queue(dgb->GetModel(), dgb->pos, dgb->facing, dgb->team, 0.6f, IModelDrawerState::alphaValues.y);
+		}
+		for (const auto& lgb : modelDrawerData->GetLiveGhostBuildings(gu->myAllyTeam, modelType)) {
+			const CUnit* u = lgb.unit;
+			const UnitDef* decoyDef = u->unitDef->decoyDef;
+			const S3DModel* model = (decoyDef == nullptr) ? u->model : decoyDef->LoadModel();
+			const bool contradar = (u->losStatus[gu->myAllyTeam] & LOS_CONTRADAR);
+
+			queue(model, u->pos, u->buildFacing, lgb.team, contradar ? 0.9f : 0.6f, contradar ? IModelDrawerState::alphaValues.z : IModelDrawerState::alphaValues.y);
+		}
+	}
+}
+#endif
+
 void CUnitDrawerBase::Update() const
 {
 	SCOPED_TIMER("CUnitDrawerBase::Update");
