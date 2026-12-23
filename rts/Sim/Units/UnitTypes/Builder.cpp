@@ -143,7 +143,7 @@ bool CBuilder::CanRepairUnit(const CUnit* u) const
 
 
 
-bool CBuilder::UpdateTerraform(const Command&)
+bool CBuilder::UpdateTerraform()
 {
 	RECOIL_DETAILED_TRACY_ZONE;
 	CUnit* curBuildee = curBuild;
@@ -274,7 +274,7 @@ bool CBuilder::UpdateTerraform(const Command&)
 	return true;
 }
 
-bool CBuilder::AssistTerraform(const Command&)
+bool CBuilder::AssistTerraform()
 {
 	RECOIL_DETAILED_TRACY_ZONE;
 	CBuilder* helpTerraformee = helpTerraform;
@@ -295,7 +295,7 @@ bool CBuilder::AssistTerraform(const Command&)
 	return true;
 }
 
-bool CBuilder::UpdateBuild(const Command& fCommand)
+bool CBuilder::UpdateBuild(int cmdID)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
 	CUnit* curBuildee = curBuild;
@@ -304,7 +304,7 @@ bool CBuilder::UpdateBuild(const Command& fCommand)
 	if (curBuildee == nullptr || !cai->IsInBuildRange(curBuildee))
 		return false;
 
-	if (fCommand.GetID() == CMD_WAIT) {
+	if (cmdID == CMD_WAIT) {
 		if (curBuildee->buildProgress < 1.0f) {
 			// prevent buildee from decaying (we cannot call StopBuild here)
 			curBuildee->AddBuildPower(this, 0.0f);
@@ -363,7 +363,7 @@ bool CBuilder::UpdateBuild(const Command& fCommand)
 	return true;
 }
 
-bool CBuilder::UpdateReclaim(const Command& fCommand)
+bool CBuilder::UpdateReclaim(int cmdID)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
 	// AddBuildPower can invoke StopBuild indirectly even if returns true
@@ -373,7 +373,7 @@ bool CBuilder::UpdateReclaim(const Command& fCommand)
 	if (curReclaimee == nullptr || f3SqDist(curReclaimee->pos, pos) >= Square(buildDistance + curReclaimee->buildeeRadius) || !inBuildStance)
 		return false;
 
-	if (fCommand.GetID() == CMD_WAIT) {
+	if (cmdID == CMD_WAIT) {
 		StopBuild();
 		return true;
 	}
@@ -387,7 +387,7 @@ bool CBuilder::UpdateReclaim(const Command& fCommand)
 	return true;
 }
 
-bool CBuilder::UpdateResurrect(const Command& fCommand)
+bool CBuilder::UpdateResurrect(int cmdID)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
 	CFeature* curResurrectee = curResurrect;
@@ -395,7 +395,7 @@ bool CBuilder::UpdateResurrect(const Command& fCommand)
 	if (curResurrectee == nullptr || f3SqDist(curResurrectee->pos, pos) >= Square(buildDistance + curResurrectee->buildeeRadius) || !inBuildStance)
 		return false;
 
-	if (fCommand.GetID() == CMD_WAIT) {
+	if (cmdID == CMD_WAIT) {
 		StopBuild();
 		return true;
 	}
@@ -482,7 +482,7 @@ bool CBuilder::UpdateResurrect(const Command& fCommand)
 	return true;
 }
 
-bool CBuilder::UpdateCapture(const Command& fCommand)
+bool CBuilder::UpdateCapture(int cmdID)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
 	CUnit* curCapturee = curCapture;
@@ -490,7 +490,7 @@ bool CBuilder::UpdateCapture(const Command& fCommand)
 	if (curCapturee == nullptr || f3SqDist(curCapturee->pos, pos) >= Square(buildDistance + curCapturee->buildeeRadius) || !inBuildStance)
 		return false;
 
-	if (fCommand.GetID() == CMD_WAIT) {
+	if (cmdID == CMD_WAIT) {
 		StopBuild();
 		return true;
 	}
@@ -540,22 +540,22 @@ bool CBuilder::UpdateCapture(const Command& fCommand)
 void CBuilder::Update()
 {
 	RECOIL_DETAILED_TRACY_ZONE;
-	const CBuilderCAI* cai = static_cast<CBuilderCAI*>(commandAI);
-
-	const CCommandQueue& cQueue = cai->commandQue;
-	const Command& fCommand = (!cQueue.empty())? cQueue.front(): Command(CMD_STOP);
-
-	bool updated = false;
-
 	nanoPieceCache.Update();
 
-	if (!beingBuilt && !IsStunned()) {
-		updated = updated || UpdateTerraform(fCommand);
-		updated = updated || AssistTerraform(fCommand);
-		updated = updated || UpdateBuild(fCommand);
-		updated = updated || UpdateReclaim(fCommand);
-		updated = updated || UpdateResurrect(fCommand);
-		updated = updated || UpdateCapture(fCommand);
+	const bool isWorking = (terraforming || helpTerraform != nullptr || curBuild != nullptr || curReclaim != nullptr || curResurrect != nullptr || curCapture != nullptr);
+
+	if (isWorking && !beingBuilt && !IsStunned()) {
+		const CCommandQueue& cQueue = commandAI->commandQue;
+		const int cmdID = cQueue.empty() ? CMD_STOP : cQueue.front().GetID();
+
+		bool updated = false;
+
+		updated = updated || UpdateTerraform();
+		updated = updated || AssistTerraform();
+		updated = updated || UpdateBuild(cmdID);
+		updated = updated || UpdateReclaim(cmdID);
+		updated = updated || UpdateResurrect(cmdID);
+		updated = updated || UpdateCapture(cmdID);
 	}
 
 	CUnit::Update();

@@ -212,6 +212,23 @@ void CCobThread::Stop()
 	cobFile = nullptr;
 }
 
+void CCobThread::PrefetchStacks() const
+{
+	__builtin_prefetch(callStack.data());
+	__builtin_prefetch(dataStack.data());
+	__builtin_prefetch(cobInst);
+	__builtin_prefetch(reinterpret_cast<const char*>(cobInst) + 64);
+	__builtin_prefetch(reinterpret_cast<const char*>(cobInst) + 128);
+}
+
+void CCobThread::PrefetchOwner() const
+{
+	__builtin_prefetch(cobFile->code.data() + pc);
+	__builtin_prefetch(cobFile->compactCode.data() + pc);
+	__builtin_prefetch(cobInst->staticVars.data());
+	cobInst->PrefetchAnims();
+}
+
 void CCobThread::ResetForReuse()
 {
 	Stop();

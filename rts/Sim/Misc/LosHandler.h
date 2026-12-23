@@ -76,6 +76,7 @@ public:
 	};
 	int status;
 
+	bool isUsed = false; // false between DeleteInstance and the next Init
 	bool isCached;
 	bool isQueuedForUpdate;
 	bool isQueuedForTerraform;

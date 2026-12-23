@@ -113,6 +113,12 @@ public:
 
 	bool IsBusy() const { return busy; }
 
+	void PrefetchAnims() const {
+		__builtin_prefetch(pieces.data());
+		__builtin_prefetch(anims.data());
+		__builtin_prefetch(reinterpret_cast<const char*>(anims.data()) + 64);
+	}
+
 	      CUnit* GetUnit()       { return unit; }
 	const CUnit* GetUnit() const { return unit; }
 

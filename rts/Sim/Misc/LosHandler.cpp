@@ -61,6 +61,7 @@ inline void SLosInstance::Init(int radius, int allyteam, int2 basePos, float bas
 	this->refCount = 0;
 	this->hashNum = hashNum;
 	this->status = NONE;
+	this->isUsed = true;
 	this->isCached = false;
 	this->isQueuedForUpdate = false;
 	this->isQueuedForTerraform = false;
@@ -402,6 +403,7 @@ inline void ILosType::DeleteInstance(SLosInstance* li)
 	}
 
 	li->squares.clear();
+	li->isUsed = false;
 	freeIDs.push_back(li->id);
 }
 
@@ -661,15 +663,13 @@ void ILosType::UpdateHeightMapSynced(SRectangle rect)
 	}
 
 	// relos used instances
-	for (auto& p: instanceHashes) {
-		for (SLosInstance* li: p.second) {
-			if (li->status & SLosInstance::TLosStatus::RECALC)
-				continue;
-			if (!CheckOverlap(li, rect))
-				continue;
+	for (SLosInstance& li: instances) {
+		if (!li.isUsed || (li.status & SLosInstance::TLosStatus::RECALC))
+			continue;
+		if (!CheckOverlap(&li, rect))
+			continue;
 
-			UpdateInstanceStatus(li, SLosInstance::TLosStatus::RECALC);
-		}
+		UpdateInstanceStatus(&li, SLosInstance::TLosStatus::RECALC);
 	}
 }
 
@@ -854,8 +854,18 @@ void CLosHandler::Update()
 		// all at once
 		{
 			ZoneScopedN("Sim::Los::UpdateLosTypeMT");
-			for (CUnit* u : activeUnits) {
-				lt->UpdateUnit(u, false);
+			for (size_t i = 0, n = activeUnits.size(); i < n; ++i) {
+				if (i + 10 < n) {
+					const CUnit* next = activeUnits[i + 10];
+					__builtin_prefetch(&next->los[lt->type]);
+					__builtin_prefetch(&next->midPos);
+					__builtin_prefetch(&next->allyteam);
+					next->PrefetchState();
+				}
+				if (i + 5 < n)
+					__builtin_prefetch(activeUnits[i + 5]->los[lt->type]);
+
+				lt->UpdateUnit(activeUnits[i], false);
 			}
 		}
 		#endif

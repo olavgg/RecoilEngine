@@ -117,6 +117,9 @@ public:
 	}
 
 	bool IsDead() const { return (state == Dead); }
+
+	void PrefetchStacks() const;
+	void PrefetchOwner() const;
 	bool IsGarbage() const { return (cobInst == nullptr); }
 	bool IsWaiting() const { return (waitAxis != -1); }
 

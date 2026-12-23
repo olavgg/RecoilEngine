@@ -135,10 +135,10 @@ bool AAirMoveType::UseSmoothMesh() const {
 
 	const CCommandAI* cai = owner->commandAI;
 	const CCommandQueue& cq = cai->commandQue;
-	const Command& fc = (cq.empty())? Command(CMD_STOP): cq.front();
+	const int cmdID = cq.empty() ? CMD_STOP : cq.front().GetID();
 
 	const bool closeGoalPos = (goalPos.SqDistance2D(owner->pos) < Square(landRadiusSq * 2.0f));
-	const bool transportCmd = ((fc.GetID() == CMD_LOAD_UNITS) || (fc.GetID() == CMD_UNLOAD_UNIT));
+	const bool transportCmd = ((cmdID == CMD_LOAD_UNITS) || (cmdID == CMD_UNLOAD_UNIT));
 	const bool forceDisable = ((transportCmd && closeGoalPos) || (aircraftState != AIRCRAFT_FLYING && aircraftState != AIRCRAFT_HOVERING));
 
 	return !forceDisable;

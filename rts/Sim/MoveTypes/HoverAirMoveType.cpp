@@ -89,12 +89,10 @@ static bool UnitIsBusy(const CCommandAI* cai) {
 
 static bool UnitHasLoadCmd(const CCommandAI* cai) {
 	const auto& que = cai->commandQue;
-	const auto& cmd = (que.empty())? Command(CMD_STOP): que.front();
-
 	// NOTE:
 	//   CMD_LOAD_ONTO is not tested here, HAMT is rarely a transport*ee*
 	//   and only transport*er*s can be given the CMD_LOAD_UNITS command
-	return (cmd.GetID() == CMD_LOAD_UNITS);
+	return (!que.empty() && que.front().GetID() == CMD_LOAD_UNITS);
 }
 
 static bool UnitIsBusy(const CUnit* u) { return (UnitIsBusy(u->commandAI)); }

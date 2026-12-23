@@ -244,7 +244,11 @@ void CUnitScript::TickAllAnims(int deltaTime)
 	doneAnims.clear();
 
 	bool anyDone = false;
-	for (auto& ai : anims) {
+	for (size_t i = 0, n = anims.size(); i < n; ++i) {
+		if (i + 3 < n)
+			pieces[anims[i + 3].piece]->PrefetchAnimated();
+
+		AnimInfo& ai = anims[i];
 		LocalModelPiece& lmp = *pieces[ai.piece];
 		bool finished = false;
 		switch (ai.animType) {

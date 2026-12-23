@@ -41,8 +41,13 @@ void GeneralMoveSystem::Update() {
         generalUnits.clear();
         view.each([](GeneralMoveType& unitId) {
             CUnit* u = unitHandler.GetUnit(unitId.value);
-            generalUnits.push_back({ u, u->moveType });
+            __builtin_prefetch(&u->moveType);
+            generalUnits.push_back({ u, nullptr });
         });
+        for (size_t i = 0, n = generalUnits.size(); i < n; ++i) {
+            GeneralUnitEntry& entry = generalUnits[i];
+            entry.moveType = entry.unit->moveType;
+        }
 
         // Parallel conservative broadphase for air unit QuadField collision & avoidance scans (100% deterministic!)
         if (generalUnits.size() >= 32u) {
@@ -98,7 +103,14 @@ void GeneralMoveSystem::Update() {
             }
         }
 
-        for (const GeneralUnitEntry& entry : generalUnits) {
+        for (size_t i = 0, n = generalUnits.size(); i < n; ++i) {
+            if (i + 6 < n) {
+                __builtin_prefetch(generalUnits[i + 6].moveType);
+                __builtin_prefetch(&generalUnits[i + 6].unit->moveType);
+                __builtin_prefetch(&generalUnits[i + 6].unit->pos);
+            }
+
+            const GeneralUnitEntry& entry = generalUnits[i];
             CUnit* unit = entry.unit;
             AMoveType* moveType = unit->moveType;
             // Skip if an earlier unit's MoveCtrlNotify switched this unit's moveType out of GeneralMoveType.

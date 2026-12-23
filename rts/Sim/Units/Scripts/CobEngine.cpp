@@ -208,6 +208,30 @@ void CCobEngine::TickThread(CCobThread* thread)
 	curThread = nullptr;
 }
 
+void CCobEngine::PrefetchThread(uint32_t slot, int step) const
+{
+	if (slot >= threadPool.size())
+		return;
+
+	const CCobThread& t = threadPool[slot];
+
+	switch (step) {
+		case 0: {
+			__builtin_prefetch(&t);
+			__builtin_prefetch(reinterpret_cast<const char*>(&t) + 64);
+			__builtin_prefetch(reinterpret_cast<const char*>(&t) + sizeof(CCobThread) - 1);
+		} break;
+		case 1: {
+			t.PrefetchStacks();
+		} break;
+		default: {
+			// the owner of a dead thread can be gone already
+			if (t.GetState() == CCobThread::Sleep)
+				t.PrefetchOwner();
+		} break;
+	}
+}
+
 void CCobEngine::WakeSleepingThreads()
 {
 	ZoneScoped;
@@ -266,6 +290,12 @@ void CCobEngine::WakeSleepingThreads()
 			}
 		} else {
 			next = waking[idx++];
+		}
+
+		for (int step = 0; step < 3; ++step) {
+			const size_t ahead = idx + 5 - step * 2;
+			if (ahead < waking.size())
+				PrefetchThread(waking[ahead].slot, step);
 		}
 
 		CCobThread* zzzThread = GetThreadFast(next.id, next.slot);

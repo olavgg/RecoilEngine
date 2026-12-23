@@ -33,6 +33,20 @@ CR_REG_METADATA(CGroundBlockingObjectMap, (
 
 
 
+// The rows of a footprint are far apart in memory, request all of them before the first is needed
+void CGroundBlockingObjectMap::PrefetchCells(int xmin, int zmin, int xmax, int zmax) const
+{
+	for (int z = zmin; z < zmax; ++z) {
+		const char* rowBeg = reinterpret_cast<const char*>(arrCells.data() + z * mapDims.mapx + xmin);
+		const char* rowEnd = reinterpret_cast<const char*>(arrCells.data() + z * mapDims.mapx + xmax);
+
+		for (const char* p = rowBeg; p < rowEnd; p += 64)
+			__builtin_prefetch(p, 1);
+
+		__builtin_prefetch(rowEnd - 1, 1);
+	}
+}
+
 void CGroundBlockingObjectMap::AddGroundBlockingObject(CSolidObject* object)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
@@ -50,6 +64,8 @@ void CGroundBlockingObjectMap::AddGroundBlockingObject(CSolidObject* object)
 	const int bz = object->mapPos.y, sz = object->zsize;
 	const int xminSqr = bx, xmaxSqr = bx + sx;
 	const int zminSqr = bz, zmaxSqr = bz + sz;
+
+	PrefetchCells(xminSqr, zminSqr, xmaxSqr, zmaxSqr);
 
 	for (int zSqr = zminSqr; zSqr < zmaxSqr; zSqr++) {
 		for (int xSqr = xminSqr; xSqr < xmaxSqr; xSqr++) {
@@ -125,6 +141,8 @@ void CGroundBlockingObjectMap::RemoveGroundBlockingObject(CSolidObject* object)
 	object->ClearPhysicalStateBit(CSolidObject::PSTATE_BIT_BLOCKING);
 
 	if (object->GetBlockMap() == nullptr) {
+		PrefetchCells(bx, bz, bx + sx, bz + sz);
+
 		for (int z = bz; z < bz + sz; ++z) {
 			const int row = z * mapDims.mapx;
 			for (int x = bx; x < bx + sx; ++x) {
@@ -175,6 +193,8 @@ void CGroundBlockingObjectMap::ReblockSamePos(CSolidObject* object)
 	const int bz = object->mapPos.y;
 	const int sx = object->xsize;
 	const int sz = object->zsize;
+
+	PrefetchCells(bx, bz, bx + sx, bz + sz);
 
 	for (int z = bz; z < bz + sz; ++z) {
 		const int row = z * mapDims.mapx;

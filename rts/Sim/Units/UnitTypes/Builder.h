@@ -35,12 +35,12 @@ public:
 	void SlowUpdate();
 	void DependentDied(CObject* o);
 
-	bool UpdateTerraform(const Command& fCommand);
-	bool AssistTerraform(const Command& fCommand);
-	bool UpdateBuild(const Command& fCommand);
-	bool UpdateReclaim(const Command& fCommand);
-	bool UpdateResurrect(const Command& fCommand);
-	bool UpdateCapture(const Command& fCommand);
+	bool UpdateTerraform();
+	bool AssistTerraform();
+	bool UpdateBuild(int cmdID);
+	bool UpdateReclaim(int cmdID);
+	bool UpdateResurrect(int cmdID);
+	bool UpdateCapture(int cmdID);
 
 	bool StartBuild(BuildInfo& buildInfo, CFeature*& feature, bool& inWaitStance, bool& limitReached);
 	float CalculateBuildTerraformCost(BuildInfo& buildInfo);

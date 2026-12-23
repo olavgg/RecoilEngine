@@ -164,6 +164,11 @@ public:
 	bool IsNeutral() const { return neutral; }
 	bool IsCloaked() const { return isCloaked; }
 	bool IsStunned() const { return stunned; }
+	// for loops over many units
+	void PrefetchState() const {
+		__builtin_prefetch(&isDead);
+		__builtin_prefetch(&stunned);
+	}
 	bool IsIdle() const;
 
 	bool HaveTarget() const { return (curTarget.type != Target_None); }

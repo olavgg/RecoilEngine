@@ -188,6 +188,13 @@ public:
 
 	void CondUpdatePrevTransform();
 	void UpdatePrevFrameTransform();
+	void PrefetchPrevFrameTransform() const {
+		__builtin_prefetch(&pos);
+		__builtin_prefetch(&frontdir);
+		__builtin_prefetch(&localModel);
+		__builtin_prefetch(&localModel.pieces);
+		__builtin_prefetch(&cachedPrevTraPos, 1);
+	}
 
 	CMatrix44f ComposeMatrix(const float3& p) const { return (CMatrix44f(p, -rightdir, updir, frontdir)); }
 	virtual CMatrix44f GetTransformMatrix(bool synced = false, bool fullread = false) const = 0;

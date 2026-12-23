@@ -449,6 +449,31 @@ void CUnitHandler::UpdateUnitLosStates()
 }
 
 
+// The data of a weapon is three steps away: unit, weapon list, weapon. Loops over all units
+// spend most of their time waiting for it, unless each step is requested some units ahead.
+static inline void PrefetchUnitWeapons(const std::vector<CUnit*>& units, size_t idx)
+{
+	if (idx + 12 < units.size()) {
+		const CUnit* unit = units[idx + 12];
+		__builtin_prefetch(&unit->weapons);
+		__builtin_prefetch(&unit->curTarget);
+		unit->PrefetchState();
+	}
+	if (idx + 8 < units.size())
+		__builtin_prefetch(units[idx + 8]->weapons.data());
+
+	if (idx + 4 < units.size()) {
+		const auto& weapons = units[idx + 4]->weapons;
+
+		for (size_t i = 0, n = std::min<size_t>(weapons.size(), 3); i < n; ++i) {
+			__builtin_prefetch(weapons[i]);
+			__builtin_prefetch(&weapons[i]->weaponDef);
+			__builtin_prefetch(&weapons[i]->salvoLeft);
+			__builtin_prefetch(&weapons[i]->GetCurrentTarget());
+		}
+	}
+}
+
 void CUnitHandler::SlowUpdateUnits()
 {
 	SCOPED_TIMER("Sim::Unit::SlowUpdate");
@@ -510,6 +535,14 @@ void CUnitHandler::SlowUpdateUnits()
 			quadField.BeginColMutationTracking();
 
 		for (size_t i = idxBeg; i < idxEnd; ++i) {
+			if (i + 4 < idxEnd) {
+				const CUnit* next = activeUnits[i + 4];
+				__builtin_prefetch(next->commandAI);
+				__builtin_prefetch(next->moveType);
+				__builtin_prefetch(&next->resourcesCondUse);
+				__builtin_prefetch(&next->resourcesUncondUse);
+			}
+
 			CUnit* unit = activeUnits[i];
 
 			const float prevHealth = unit->health;
@@ -550,6 +583,8 @@ void CUnitHandler::SlowUpdateUnits()
 		bool hasBatchTargetCallback = eventHandler.HasAllowWeaponTargetCheckWatcher();
 		if (!hasBatchTargetCallback && indCnt >= 16) {
 			for (size_t i = idxBeg; i < idxEnd && !hasBatchTargetCallback; ++i) {
+				PrefetchUnitWeapons(activeUnits, i);
+
 				const CUnit* unit = activeUnits[i];
 				if (!unit->CanUpdateWeapons())
 					continue;
@@ -599,6 +634,8 @@ void CUnitHandler::SlowUpdateUnits()
 			}
 		} else {
 			for (size_t i = idxBeg; i < idxEnd; ++i) {
+				PrefetchUnitWeapons(activeUnits, i);
+
 				CUnit* unit = activeUnits[i];
 
 				if (unit->CanUpdateWeapons()) {
@@ -667,6 +704,14 @@ void CUnitHandler::UpdateUnits()
 	// units created during the loop get their first update next frame
 	const size_t activeUnitCount = activeUnits.size();
 	for (size_t i = 0; i < activeUnitCount; ++i) {
+		if (i + 6 < activeUnitCount) {
+			const CUnit* next = activeUnits[i + 6];
+			__builtin_prefetch(next);
+			__builtin_prefetch(&next->id);
+			__builtin_prefetch(&next->selfDTargetFrame);
+			__builtin_prefetch(next + 1); // the first members of the derived classes
+		}
+
 		CUnit* unit = activeUnits[i];
 
 		unit->SanityCheck();
@@ -728,6 +773,8 @@ void CUnitHandler::UpdateUnitWeapons()
 
 	const size_t initialUnitCount = activeUnits.size();
 	for (size_t ui = 0; ui < initialUnitCount; ++ui) {
+		PrefetchUnitWeapons(activeUnits, ui);
+
 		CUnit* unit = activeUnits[ui];
 		if (!unit->CanUpdateWeapons())
 			continue;
@@ -768,6 +815,8 @@ void CUnitHandler::UpdateUnitWeapons()
 		while (preIdx < weaponPrecomputes.size() && weaponPrecomputes[preIdx].unitIdx < activeUpdateUnit)
 			++preIdx;
 
+		PrefetchUnitWeapons(activeUnits, activeUpdateUnit);
+
 		CUnit* unit = activeUnits[activeUpdateUnit];
 		if (!unit->CanUpdateWeapons())
 			continue;
@@ -805,6 +854,9 @@ void CUnitHandler::UpdatePreFrame()
 		}
 	} else {
 		for_mt_chunk(0, activeUnits.size(), [this](const int idx) {
+			if (static_cast<size_t>(idx) + 6 < activeUnits.size())
+				activeUnits[idx + 6]->PrefetchPrevFrameTransform();
+
 			activeUnits[idx]->UpdatePrevFrameTransform();
 		}, 1, 64);
 	}

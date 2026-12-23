@@ -108,6 +108,12 @@ struct LocalModelPiece
 	bool SavePrevModelSpaceTransformIfChanged();
 	Transform GetEffectivePrevModelSpaceTransform() const;
 
+	// for loops that move many pieces
+	void PrefetchAnimated() const {
+		__builtin_prefetch(&pieceSpaceTra, 1);
+		__builtin_prefetch(&pos, 1);
+	}
+
 	void PostLoad();
 private:
 	mutable CMatrix44f modelSpaceMat; // transform relative to root LMP (SYNCED), chained pieceSpaceMat's

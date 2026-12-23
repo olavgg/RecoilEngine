@@ -121,6 +121,9 @@ public:
 	}
 	const CCobThread& GetThreadBySlot(uint32_t slot) const { return threadPool[slot]; }
 
+	// requests the data that ticking a thread needs first, in three steps because each leads to the next
+	void PrefetchThread(uint32_t slot, int step) const;
+
 	bool RemoveThread(int threadID);
 	int AddThread(CCobThread&& thread);
 	int EmplaceStartedThread(CCobInstance* inst, int funcId, int sigMask, unsigned int argCount, CCobThread* caller);
