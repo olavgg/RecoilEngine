@@ -38,6 +38,7 @@ struct VkImageObj {
 	VkDeviceSize allocSize = 0;
 	uint32_t mipLevels = 1;
 	uint32_t layerCount = 1;
+	uint32_t depth = 1; // more than 1 for 3D textures
 	bool exportable = false;
 };
 
@@ -68,7 +69,9 @@ bool CreateImage2D(
 	VkImageAspectFlags aspect,
 	VkImageObj& outImg,
 	bool exportOpaqueFd = false,
-	uint32_t mipLevels = 1
+	uint32_t mipLevels = 1,
+	bool cube = false, // six layers, viewed as a cube map
+	uint32_t depth = 1 // more than 1 makes it a 3D texture
 );
 
 bool UploadTexture2D(

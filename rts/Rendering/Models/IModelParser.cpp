@@ -12,6 +12,7 @@
 #include "3DModel.hpp"
 #include "3DModelVAO.hpp"
 #include "ModelsLock.h"
+#include "ModelUtils.h"
 #include "Game/GlobalUnsynced.h"
 #include "Rendering/Textures/S3OTextureHandler.h"
 #include "Net/Protocol/NetProtocol.h" // NETLOG
@@ -462,6 +463,7 @@ void CModelLoader::PostProcessGeometry(S3DModel* model)
 		auto* p = model->pieceObjects[i];
 		p->PostProcessGeometry(static_cast<uint32_t>(i));
 		p->CreateShatterPieces();
+		ModelUtils::OptimizeVertexCache(p->GetIndicesVec(), p->GetVerticesVec().size());
 	}
 	{
 		auto lock = CModelsLock::GetScopedLock(); // working with S3DModelVAO needs locking

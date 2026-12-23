@@ -31,6 +31,11 @@ public:
 
 	virtual std::string GetName() const = 0;
 
+	// GL texture the sky is drawn from, 0 if it is procedural
+	virtual uint32_t GetSkyBoxTexture() const { return 0; }
+	// true: GetSkyBoxTexture() is an equirectangular 2D texture, false: a cube map
+	virtual bool IsSkyBoxFlat() const { return false; }
+
 	void IncreaseCloudDensity() { cloudDensity *= 1.05f; }
 	void DecreaseCloudDensity() { cloudDensity *= 0.95f; }
 	float GetCloudDensity() const { return cloudDensity; }

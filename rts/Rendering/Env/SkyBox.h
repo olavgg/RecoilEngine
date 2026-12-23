@@ -31,6 +31,9 @@ public:
 
 	std::string GetName() const override { return "SkyBox"; }
 
+	uint32_t GetSkyBoxTexture() const override { return valid ? skyTex.GetID() : 0; }
+	bool IsSkyBoxFlat() const override { return isFlat && !skyTex.HasLuaTex(); }
+
 	void SetLuaTexture(const MapTextureData& td) override
 	{
 		skyTex.SetLuaTexture(td);
@@ -41,5 +44,6 @@ private:
 	Shader::IProgramObject* shader;
 	MapTexture skyTex;
 	bool valid = false;
+	bool isFlat = false;
 	bool ownsTexture = true; // false: skyTex holds a borrowed id that must not be deleted
 };

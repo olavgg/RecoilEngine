@@ -303,6 +303,15 @@ bool VkContext::Init(bool enableValidation)
 		if ((memProps.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0)
 			deviceLocalVramKB += memProps.memoryHeaps[h].size / 1024ull;
 	}
+	// Without resizable BAR only a window of 256 MB is host-visible, which the driver needs for itself
+	hasHostVisibleVram = false;
+	for (uint32_t t = 0; t < memProps.memoryTypeCount; ++t) {
+		constexpr VkMemoryPropertyFlags wanted = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+		const VkDeviceSize heapSize = memProps.memoryHeaps[memProps.memoryTypes[t].heapIndex].size;
+		if ((memProps.memoryTypes[t].propertyFlags & wanted) == wanted && heapSize >= (4ull << 30u))
+			hasHostVisibleVram = true;
+	}
+	LOG("[Vulkan] CPU-writable video memory: %s", hasHostVisibleVram ? "yes" : "no");
 
 	// Query supported features
 	VkPhysicalDeviceFeatures2 supportedFeatures{};
@@ -336,6 +345,10 @@ bool VkContext::Init(bool enableValidation)
 	const bool extRQ = HasDeviceExtension(fn, physicalDevice, VK_KHR_RAY_QUERY_EXTENSION_NAME);
 	const bool extMS = HasDeviceExtension(fn, physicalDevice, VK_EXT_MESH_SHADER_EXTENSION_NAME);
 
+	VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT unusedAttachments{};
+	unusedAttachments.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT;
+	const bool extUnusedAttachments = HasDeviceExtension(fn, physicalDevice, VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME);
+
 	void** tail = &supported12.pNext;
 	if (useCore13) {
 		*tail = &supported13;
@@ -349,6 +362,7 @@ bool VkContext::Init(bool enableValidation)
 	if (extAS) { *tail = &supportedAS; tail = &supportedAS.pNext; }
 	if (extRQ) { *tail = &supportedRQ; tail = &supportedRQ.pNext; }
 	if (extMS) { *tail = &supportedMS; tail = &supportedMS.pNext; }
+	if (extUnusedAttachments) { *tail = &unusedAttachments; tail = &unusedAttachments.pNext; }
 
 	fn.vkGetPhysicalDeviceFeatures2(physicalDevice, &supportedFeatures);
 
@@ -393,6 +407,7 @@ bool VkContext::Init(bool enableValidation)
 	hasRayQuery = hasAccelStruct && extRQ && supportedRQ.rayQuery;
 	hasMeshShader = extMS && supportedMS.taskShader && supportedMS.meshShader;
 	hasTessellation = (supportedFeatures.features.tessellationShader == VK_TRUE);
+	hasUnusedAttachments = extUnusedAttachments && unusedAttachments.dynamicRenderingUnusedAttachments;
 
 	if (hasAccelStruct) {
 		devExts.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
@@ -402,6 +417,8 @@ bool VkContext::Init(bool enableValidation)
 		devExts.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
 	if (hasMeshShader)
 		devExts.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+	if (hasUnusedAttachments)
+		devExts.push_back(VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME);
 
 	if (hasSurface && HasDeviceExtension(fn, physicalDevice, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
 		devExts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
@@ -479,6 +496,8 @@ bool VkContext::Init(bool enableValidation)
 	enabledFeatures.features.logicOp = hasLogicOp ? VK_TRUE : VK_FALSE;
 	enabledFeatures.features.shaderClipDistance = hasShaderClipDistance ? VK_TRUE : VK_FALSE;
 	enabledFeatures.features.independentBlend = supportedFeatures.features.independentBlend;
+	enabledFeatures.features.dualSrcBlend = supportedFeatures.features.dualSrcBlend;
+	enabledFeatures.features.largePoints = supportedFeatures.features.largePoints;
 	enabledFeatures.features.vertexPipelineStoresAndAtomics = supportedFeatures.features.vertexPipelineStoresAndAtomics;
 	enabledFeatures.features.fragmentStoresAndAtomics = supportedFeatures.features.fragmentStoresAndAtomics;
 
@@ -489,6 +508,8 @@ bool VkContext::Init(bool enableValidation)
 	VkPhysicalDeviceVulkan12Features enabled12{};
 	enabled12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
 	enabled12.bufferDeviceAddress = supported12.bufferDeviceAddress;
+	enabled12.separateDepthStencilLayouts = supported12.separateDepthStencilLayouts;
+	hasSeparateDepthStencilLayouts = (supported12.separateDepthStencilLayouts == VK_TRUE);
 	if (hasBindless) {
 		enabled12.descriptorIndexing = VK_TRUE;
 		enabled12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
@@ -503,6 +524,8 @@ bool VkContext::Init(bool enableValidation)
 	enabled13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
 	enabled13.dynamicRendering = VK_TRUE;
 	enabled13.synchronization2 = VK_TRUE;
+	enabled13.shaderDemoteToHelperInvocation = supported13.shaderDemoteToHelperInvocation; // what discard compiles to
+	enabled13.maintenance4 = supported13.maintenance4;
 
 	VkPhysicalDeviceDynamicRenderingFeaturesKHR enabledDynRendKHR{};
 	enabledDynRendKHR.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR;
@@ -537,6 +560,8 @@ bool VkContext::Init(bool enableValidation)
 	if (hasAccelStruct) { *enTail = &enabledAS; enTail = &enabledAS.pNext; }
 	if (hasRayQuery)    { *enTail = &enabledRQ; enTail = &enabledRQ.pNext; }
 	if (hasMeshShader)  { *enTail = &enabledMS; enTail = &enabledMS.pNext; }
+	unusedAttachments.pNext = nullptr;
+	if (hasUnusedAttachments) { *enTail = &unusedAttachments; enTail = &unusedAttachments.pNext; }
 
 	float qPrio = 1.0f;
 	VkDeviceQueueCreateInfo qCi{};
@@ -599,11 +624,12 @@ bool VkContext::Init(bool enableValidation)
 		allocCi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
 		allocCi.commandPool = frames[i].cmdPool;
 		allocCi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-		allocCi.commandBufferCount = 1;
-		if (fn.vkAllocateCommandBuffers(device, &allocCi, &frames[i].cmdBuf) != VK_SUCCESS) {
+		allocCi.commandBufferCount = VkFrameSlot::MAX_CMD_BUFS;
+		if (fn.vkAllocateCommandBuffers(device, &allocCi, frames[i].cmdBufs) != VK_SUCCESS) {
 			Destroy();
 			return false;
 		}
+		frames[i].cmdBuf = frames[i].cmdBufs[0];
 		if (fn.vkCreateFence(device, &fenceCi, nullptr, &frames[i].inFlight) != VK_SUCCESS) {
 			Destroy();
 			return false;

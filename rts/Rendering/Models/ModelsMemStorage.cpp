@@ -120,8 +120,12 @@ size_t TransformsMemStorage::Allocate(size_t numElems)
 {
 	auto lock = CModelsLock::GetScopedLock();
 
-	auto res = storage.Allocate(numElems);
-	updateList.Resize(storage.GetSize());
+	const size_t oldSize = updateList.Size();
+	const size_t res = storage.Allocate(numElems);
+	updateList.Extend(storage.GetSize());
+
+	if (res != INVALID_INDEX && res < oldSize)
+		updateList.SetUpdate(res, numElems);
 
 	return res;
 }

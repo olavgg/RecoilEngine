@@ -897,7 +897,8 @@ void VkRayTracing::AddInstance(
 	uint32_t tex1Slot,
 	uint32_t tex2Slot,
 	uint32_t vertAttrBase,
-	uint32_t normalTexSlot
+	uint32_t normalTexSlot,
+	bool cutout
 )
 {
 	if (!supported || blasAddr == 0 || cpuInstances.size() >= MAX_TLAS_INSTANCES)
@@ -912,6 +913,8 @@ void VkRayTracing::AddInstance(
 	inst.instanceShaderBindingTableRecordOffset = 0;
 	// Disable back-face culling on model/piece instances so thin wind turbine blades & CW-wound S3O turrets cast complete RT shadows!
 	inst.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+	if (cutout)
+		inst.flags |= VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR; // see vk_sun_ray.glsl
 	inst.accelerationStructureReference = blasAddr;
 	cpuInstances.push_back(inst);
 

@@ -53,6 +53,9 @@ namespace ModelUtils {
 	// Calculate missing tangents
 	void CalculateTangents(std::vector<SVertexData>& verts, const std::vector<uint32_t>& indcs);
 
+	// Reorder the triangles so that the GPU transforms fewer vertices more than once
+	void OptimizeVertexCache(std::vector<uint32_t>& indcs, size_t numVerts);
+
 	static constexpr uint32_t INVALID_INDEX = uint32_t(-1);
 }
 

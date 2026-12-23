@@ -7,10 +7,14 @@
 layout(set = 0, binding = 0) uniform sampler2D uBindlessTex[];
 layout(set = 1, binding = 0) uniform FrameUBOBinding { FrameUBOData ubo; };
 layout(set = 1, binding = 4) uniform sampler2D uShadowMap;
+layout(set = 1, binding = 7) uniform sampler2D uSceneDepth;
 layout(set = 1, binding = 8) uniform sampler2D uWaterRefract;
 layout(set = 1, binding = 9) uniform sampler2D uWaterReflect;
 layout(set = 1, binding = 10) uniform sampler2D uWaterDepthCopy;
 layout(std430, set = 1, binding = 12) readonly buffer DynLightBuf { DynamicLight dynamicLights[]; };
+
+// Only draws into the scene's colour: not into its depth, which therefore needs no copy, nor into the G-buffer
+layout(constant_id = 0) const bool COLOR_ONLY = false;
 
 layout(location = 0) in vec3 inWorldPos;
 layout(location = 1) in vec4 inCurrClip;
@@ -28,6 +32,10 @@ layout(location = 3) out vec2 outMotion;
 
 const float CausticDepth = 0.5;
 const float CausticRange = 0.45;
+
+float SampleDepthBelowWater(vec2 uv) {
+	return COLOR_ONLY ? texture(uSceneDepth, uv).r : texture(uWaterDepthCopy, uv).r;
+}
 
 // Exact Vulkan [0,1] clip-space depth to right-handed linear eye Z (negative in front of camera)
 float ConvertDepthToEyeZ(float d) {
@@ -51,23 +59,13 @@ vec4 waveIntensity(const vec4 v) {
 	return front;
 }
 
-float SampleWaterShadow(vec3 worldPos) {
+vec3 SampleWaterShadow(vec3 worldPos) {
 	if ((ubo.featureFlags.x & VK_FLAG_USE_SHADOWMAP) == 0u)
-		return 1.0;
-	vec4 sc = ubo.shadowViewProj * vec4(worldPos, 1.0);
-	vec3 proj = sc.xyz / max(sc.w, 1e-5);
-	vec2 uv = proj.xy * 0.5 + 0.5;
-	if (uv.x <= 0.002 || uv.x >= 0.998 || uv.y <= 0.002 || uv.y >= 0.998 || proj.z <= 0.0 || proj.z >= 1.0)
-		return 1.0;
-	float bias = 0.0005;
-	vec2 texel = 1.0 / vec2(textureSize(uShadowMap, 0));
-	float vis = 0.0;
-	vis += float(proj.z - bias <= texture(uShadowMap, uv).r);
-	vis += float(proj.z - bias <= texture(uShadowMap, uv + vec2( texel.x,  texel.y)).r);
-	vis += float(proj.z - bias <= texture(uShadowMap, uv + vec2(-texel.x,  texel.y)).r);
-	vis += float(proj.z - bias <= texture(uShadowMap, uv + vec2( texel.x, -texel.y)).r);
-	vis += float(proj.z - bias <= texture(uShadowMap, uv + vec2(-texel.x, -texel.y)).r);
-	return mix(1.0, vis * 0.2, ubo.sunDiffuseMap.a);
+		return vec3(1.0);
+	vec3 smokeShadow = vec3(1.0);
+	if (ubo.smokeShadow.x != 0u)
+		smokeShadow = SampleSmokeShadow(uBindlessTex[nonuniformEXT(ubo.smokeShadow.x)], ubo.shadowViewProj, worldPos);
+	return mix(1.0, SampleShadowMap(uShadowMap, ubo.shadowViewProj, worldPos, 1.0), ubo.sunDiffuseMap.a) * smokeShadow;
 }
 
 vec3 GetInfoTex(vec2 clampedWorldPos, float outside) {
@@ -198,7 +196,7 @@ void main() {
 	float waterdepth = 1.0 - invwaterdepth;
 
 	// Exact depth-buffer shallowScale (abs(texZ - fragZ) * 0.333 clamped to [0, 1])
-	float sceneDepth = texture(uWaterDepthCopy, screencoord).r;
+	float sceneDepth = SampleDepthBelowWater(screencoord);
 	float texZ  = ConvertDepthToEyeZ(sceneDepth);
 	float fragZ = ConvertDepthToEyeZ(gl_FragCoord.z);
 	float shallowScale = clamp(abs(texZ - fragZ) * 0.333, 0.0, 1.0);
@@ -214,7 +212,7 @@ void main() {
 	float angle = 1.0 - abs(eyeNormalCos);
 
 	// 3. Shadow occlusion on water surface & shorewaves
-	float shadowOcc = SampleWaterShadow(inWorldPos + vec3(normal.x, 0.0, normal.z) * 10.0);
+	vec3 shadowOcc = SampleWaterShadow(inWorldPos + vec3(normal.x, 0.0, normal.z) * 10.0);
 
 	// 4. Exact BumpWater ambient, diffuse, specular
 	vec3 reflectDir = reflect(-ligVec, normal);
@@ -230,17 +228,21 @@ void main() {
 
 	// 5. Screen-space distorted underwater refraction with anti-above-water-bleed depth check
 	vec3 col;
+	float seafloorTransmittance;
 	if (hasRefr) {
 		vec2 refrUV = clamp(screencoord + normal.xz * refractDistortion * invRender, vec2(0.001), vec2(0.999));
 		vec3 refrColor = texture(uWaterRefract, refrUV).rgb;
-		float refrTexZ = ConvertDepthToEyeZ(texture(uWaterDepthCopy, refrUV).r);
+		float refrTexZ = ConvertDepthToEyeZ(SampleDepthBelowWater(refrUV));
 		float mixback = clamp(refrTexZ - fragZ, 0.0, 1.0);
 		vec3 origRefrColor = texture(uWaterRefract, screencoord).rgb;
 		refrColor = mix(refrColor, origRefrColor, mixback);
-		col = mix(refrColor, waterSurface, 0.1 + surfaceMix * 0.100);
+		float surfaceBlend = 0.1 + surfaceMix * 0.100;
+		col = mix(refrColor, waterSurface, surfaceBlend);
+		seafloorTransmittance = 1.0 - clamp(surfaceBlend, 0.0, 1.0);
 	} else {
 		vec3 origRefrColor = texture(uWaterRefract, screencoord).rgb;
 		col = mix(origRefrColor, waterSurface, clamp(surfaceMix, 0.0, 1.0));
+		seafloorTransmittance = 1.0 - clamp(surfaceMix, 0.0, 1.0);
 	}
 
 	// 6. Animated underwater sun caustics
@@ -258,18 +260,12 @@ void main() {
 	float fresnel = 0.0;
 	vec3 reflColor = GetReflection(screencoord, invRender, angle, normal, hasRefl, blurRefl, fresnel);
 	col = mix(col, reflColor, fresnel * shallowScale);
+	seafloorTransmittance *= 1.0 - clamp(fresnel * shallowScale, 0.0, 1.0);
 
 	// 9. Sun specular
 	col += shadowOcc * specular * ubo.waterSpecParams.rgb;
 
-	// 10. Live LOS darkening so Fog of War visibly darkens water just like terrain
-	if ((ubo.featureFlags.x & VK_FLAG_HAS_LOS_TEX) != 0u && ubo.mapTexSlots1.z >= 4u) {
-		vec2 losUV = clampedWorldPos * ubo.infoTexParams.xy;
-		float losVal = texture(uBindlessTex[nonuniformEXT(ubo.mapTexSlots1.z)], losUV).r;
-		col *= mix(0.42, 1.0, clamp(losVal * 1.5, 0.0, 1.0));
-	}
-
-	// 10b. Standard Vulkan Commander volumetric spotlight beam cone over water (spotlights are partitioned first)
+	// 10. Standard Vulkan Commander volumetric spotlight beam cone over water (spotlights are partitioned first)
 	if ((ubo.featureFlags.x & VK_FLAG_RTX_PATHTRACING) == 0u) {
 		uint nLights = min(uint(ubo.nanoParams4.w + 0.5), 64u);
 		uint nSpots = min((ubo.waterTexSlots2.z >> 24u) & 0xFFu, nLights);
@@ -290,15 +286,26 @@ void main() {
 		float dist = length(ubo.cameraPos.xyz - inWorldPos);
 		float fogFactor = clamp((ubo.fogParams.y - dist) * ubo.fogParams.z, 0.0, 1.0);
 		col = mix(ubo.fogColor.rgb, col, fogFactor);
+		seafloorTransmittance *= fogFactor;
 	}
+
+	outHdr = vec4(col, 1.0);
+	if (COLOR_ONLY)
+		return;
 
 	// Compute real water depth in elmos for Quality Path Tracing Snell refraction
 	float terrainH = (outside < 0.5) ? texture(uBindlessTex[nonuniformEXT(ubo.featureFlags.z)], inTex0.st).r : -60.0;
 	float depthElmos = max(0.0, -terrainH);
 
-	// Encode shoreFoam in outAlbedoRough.rgb and normalized depth in .a; tag -3.0 in outNormalMetal.w for Quality PT!
-	outHdr = vec4(col, 1.0);
+	// Models cover the overlays on the seafloor, so nothing of the overlays may show through where one stands
+	vec3 floorPos = ubo.cameraPos.xyz + (inWorldPos - ubo.cameraPos.xyz) * (texZ / fragZ);
+	float floorH = texture(uBindlessTex[nonuniformEXT(ubo.featureFlags.z)], floorPos.xz * ubo.waterTexGenPlane.xy).r;
+	if (floorPos.y - floorH > 5.0 + 0.002 * distance(ubo.cameraPos.xyz, floorPos)) // tolerance for the terrain's level of detail
+		seafloorTransmittance = 0.0;
+
+	// Encode shoreFoam in outAlbedoRough.rgb and normalized depth in .a; tag outNormalMetal.w as water for Quality PT:
+	// -3.0 minus the seafloor transmittance, which vk_covered_overlay.frag reads back
 	outAlbedoRough = vec4(shoreFoam, clamp(depthElmos / 120.0, 0.0, 1.0));
-	outNormalMetal = vec4(normal, -3.0);
+	outNormalMetal = vec4(normal, -3.0 - seafloorTransmittance);
 	outMotion = ComputeMotionVector(inCurrClip, inPrevClip);
 }

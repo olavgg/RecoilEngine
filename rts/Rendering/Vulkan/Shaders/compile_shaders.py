@@ -27,19 +27,28 @@ SHADERS = [
     ("kVkShadowVertSpv",        "vk_shadow.vert"),
     ("kVkTerrainShadowVertSpv", "vk_terrain_shadow.vert"),
     ("kVkShadowFragSpv",        "vk_shadow.frag"),
+    ("kVkShadowCutoutFragSpv",  "vk_shadow_cutout.frag"),
+    ("kVkModelDepthFragSpv",    "vk_model_depth.frag"),
     ("kVkSkyVertSpv",         "vk_sky.vert"),
     ("kVkSkyFragSpv",         "vk_sky.frag"),
     ("kVkTerrainVertSpv",       "vk_terrain.vert"),
     ("kVkTerrainTaskSpv",       "vk_terrain.task"),
     ("kVkTerrainMeshSpv",       "vk_terrain.mesh"),
     ("kVkTerrainTessVertSpv",   "vk_terrain_tess.vert"),
-    ("kVkTerrainFragSpv",       "vk_terrain.frag"),
-    ("kVkModelVertSpv",       "vk_model.vert"),
-    ("kVkModelFragSpv",       "vk_model.frag"),
+    ("kVkTerrainFragSpv",       "vk_terrain.frag", "MOTION_VECTORS"),
+    ("kVkTerrainPlainFragSpv",  "vk_terrain.frag", "PLAIN_SURFACE"),
+    ("kVkMapBorderVertSpv",     "vk_map_border.vert"),
+    ("kVkMapBorderFragSpv",     "vk_map_border.frag"),
+    ("kVkModelVertSpv",       "vk_model.vert", "MOTION_VECTORS"),
+    ("kVkModelFragSpv",       "vk_model.frag", "MOTION_VECTORS"),
+    ("kVkModelPlainVertSpv",  "vk_model.vert"),
+    ("kVkModelPlainFragSpv",  "vk_model.frag", "PLAIN_SURFACE"),
     ("kVkWaterVertSpv",       "vk_water.vert"),
     ("kVkWaterFragSpv",       "vk_water.frag"),
     ("kVkParticleVertSpv",    "vk_particle.vert"),
     ("kVkParticleFragSpv",    "vk_particle.frag"),
+    ("kVkSmokeShadowVertSpv", "vk_particle.vert", "SHADOW_PASS"),
+    ("kVkSmokeShadowFragSpv", "vk_particle.frag", "SHADOW_PASS"),
     ("kVkNanoVertSpv",        "vk_nanoparticle.vert"),
     ("kVkNanoFragSpv",        "vk_nanoparticle.frag"),
     ("kVkRtxShadowsCompSpv",       "vk_rtx_shadows.comp"),
@@ -58,6 +67,10 @@ SHADERS = [
     ("kVkDecalVertSpv",       "vk_decal.vert"),
     ("kVkDecalFragSpv",       "vk_decal.frag"),
     ("kVkDepthResolveFragSpv","vk_depth_resolve.frag"),
+    ("kVkDepthCopyFragSpv",   "vk_depth_copy.frag"),
+    ("kVkCoveredOverlayFragSpv","vk_covered_overlay.frag"),
+    ("kVkParticleLayerFragSpv","vk_particle_layer.frag"),
+    ("kVkWidgetGbufferFragSpv","vk_widget_gbuffer.frag"),
     ("kVkHdrPresentFragSpv",  "vk_hdr_present.frag"),
 ]
 
@@ -72,10 +85,10 @@ out_lines = [
     "",
 ]
 
-for sym, filename in SHADERS:
+for sym, filename, *defines in SHADERS:
     src = os.path.join(SHADER_DIR, filename)
     spv = src + ".spv"
-    cmd = [GLSLC, "--target-env=vulkan1.4", "-O", "-I", SHADER_DIR, src, "-o", spv]
+    cmd = [GLSLC, "--target-env=vulkan1.4", "-O", "-I", SHADER_DIR, *("-D" + d for d in defines), src, "-o", spv]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         print(f"ERROR compiling {filename}:\n{res.stderr}", file=sys.stderr)

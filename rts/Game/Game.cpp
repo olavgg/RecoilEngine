@@ -1610,15 +1610,17 @@ bool CGame::Draw() {
 	{
 		SCOPED_TIMER("Draw::Screen");
 		SCOPED_GL_DEBUGGROUP("Draw::Screen");
-#ifndef HEADLESS
-		if (vkRenderer.IsZeroGLMode())
-			vkRenderer.GetOverlayRenderer().MarkScreenUiPhase();
-#endif
 		if (CUnitDrawer::UseScreenIcons())
 			unitDrawer->DrawUnitIconsScreen();
 
 		eventHandler.DrawScreenEffects();
 		sceneTarget.Present(CSceneTarget::Boundary::AfterScreenEffects);
+
+#ifndef HEADLESS
+		// Screen effects redraw the whole view from a copy of it, so they and the icons must share the world's HDR layer
+		if (vkRenderer.IsZeroGLMode())
+			vkRenderer.GetOverlayRenderer().MarkScreenUiPhase();
+#endif
 
 		hudDrawer->Draw((gu->GetMyPlayer())->fpsController.GetControllee());
 		debugDrawerAI->Draw();

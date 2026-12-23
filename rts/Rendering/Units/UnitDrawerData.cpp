@@ -234,7 +234,7 @@ void CUnitDrawerData::Update()
 	frameDrawReflPass = !vkActive && IWater::GetWater()->CanDrawReflectionPass();
 	frameDrawShadowPass = !vkActive && ((shadowHandler.shadowGenBits & CShadowHandler::SHADOWGEN_BIT_MODEL) != 0);
 
-	const auto updateBody = [this](CUnit* u) {
+	const auto updateBody = [this, vkActive](CUnit* u) {
 		UpdateDrawPos(u);
 
 		if (useScreenIcons)
@@ -242,7 +242,11 @@ void CUnitDrawerData::Update()
 		else
 			UpdateUnitIconState(u);
 
-		UpdateCommon(u);
+		ModelUniformData& uni = UpdateCommon(u);
+
+		// BAR's cus_gl4.lua writes this for the units it draws, which are none here; the health bars read it
+		if (vkActive && (gu->spectatingFullView || u->IsInLosForAllyTeam(gu->myAllyTeam)))
+			uni.userDefined[0] = u->beingBuilt ? u->buildProgress : -1.0f;
 	};
 
 	if (mtModelDrawer) {

@@ -13,7 +13,7 @@
  *    5. Init / Destroy / BeginFrame / NotifyBufferDeleted
  *    6. PreprocessGLSL / CompileGLSLToSpv (with disk cache) / LinkProgram
  *    7. Uniform reflection & updates (GetActiveUniform*, SetUniform*,
- *       SetCompatMvp)
+ *       SetCompatState)
  *    8. Per-frame ring buffer & persistent static buffer management
  *    9. QueueDraw (state snapshot), GetOrCreatePipeline, and RecordDraw
  *
@@ -36,6 +36,7 @@
 #include <atomic>
 #include <cstdio>
 #include "System/Log/ILog.h"
+#include "System/Matrix44f.h"
 #include "System/FileSystem/DataDirsAccess.h"
 #include "System/FileSystem/FileQueryFlags.h"
 #include "System/FileSystem/FileSystem.h"
@@ -355,6 +356,15 @@ struct LooseUniformDecl {
 	std::string initExpr;
 };
 
+// Compatibility-profile varyings shared by the vertex and fragment stage of one program
+struct CompatVaryings {
+	uint32_t numTexCoords = 0; // size of gl_TexCoord[], 0 = unused
+	bool frontColor = false;   // gl_FrontColor -> gl_Color
+};
+
+static constexpr uint32_t COMPAT_TEXCOORD_LOC = 16u; // above anything the shaders declare themselves
+static constexpr uint32_t COMPAT_COLOR_LOC = COMPAT_TEXCOORD_LOC + VkGL4Runtime::MAX_COMPAT_TEXCOORDS;
+
 struct StageRewriteCtx {
 	std::vector<LooseUniformDecl>& looseUniforms;
 	std::unordered_map<std::string, size_t>& looseUniformIndex;
@@ -368,6 +378,10 @@ struct StageRewriteCtx {
 	std::unordered_map<std::string, uint32_t>& outLocMap;
 	uint32_t& outNextLoc;
 	std::string& unsupportedSamplerType;
+	std::unordered_map<std::string, int32_t>& attribLocs; // in: glBindAttribLocation, out: every vertex input
+	const CompatVaryings& compat;
+	uint32_t& compatInputs;
+	int glslVersion;
 };
 
 static bool ExtractLayoutAndBinding(const std::string& stmt, size_t& outLayoutStart, size_t& outLayoutEnd, std::string& outInside)
@@ -532,6 +546,89 @@ static bool HasIdentToken(const std::string& code, const char* ident)
 	return false;
 }
 
+// func(sampler, coord) -> newFunc(sampler, coord); calls with a bias argument stay as they are
+static void ReplaceShadowLookups(std::string& code, const std::string& func, const std::string& sampler, const std::string& newFunc)
+{
+	size_t pos = 0;
+	while ((pos = code.find(func, pos)) != std::string::npos) {
+		const size_t start = pos;
+		pos += func.size();
+		if (start > 0 && IsIdentChar(code[start - 1]))
+			continue;
+		size_t p = code.find_first_not_of(" \t\r\n", pos);
+		if (p == std::string::npos || code[p] != '(')
+			continue;
+		p = code.find_first_not_of(" \t\r\n", p + 1u);
+		if (p == std::string::npos || code.compare(p, sampler.size(), sampler) != 0)
+			continue;
+		size_t end = p + sampler.size();
+		if (end >= code.size() || IsIdentChar(code[end]))
+			continue;
+		int depth = 0;
+		int numCommas = 0;
+		for (; end < code.size() && depth >= 0; ++end) {
+			const char c = code[end];
+			depth += (c == '(' || c == '[') - (c == ')' || c == ']');
+			numCommas += (c == ',' && depth == 0);
+		}
+		if (numCommas != 1)
+			continue;
+		code.replace(start, func.size(), newFunc);
+		pos = start + newFunc.size();
+	}
+}
+
+// Highest literal index used on a built-in array + 1, or fallback when it is indexed by an expression
+static uint32_t MaxLiteralIndex(const std::string& code, const char* ident, uint32_t fallback)
+{
+	const size_t len = std::strlen(ident);
+	uint32_t count = 0;
+	for (size_t pos = code.find(ident); pos != std::string::npos; pos = code.find(ident, pos + len)) {
+		if ((pos != 0 && IsIdentChar(code[pos - 1])) || (pos + len < code.size() && IsIdentChar(code[pos + len])))
+			continue;
+		size_t p = pos + len;
+		while (p < code.size() && std::isspace(static_cast<unsigned char>(code[p]))) ++p;
+		if (p >= code.size() || code[p] != '[')
+			return fallback;
+		const size_t close = code.find(']', p);
+		const std::string idx = (close != std::string::npos) ? Trim(code.substr(p + 1, close - p - 1)) : "";
+		if (idx.empty() || !std::all_of(idx.begin(), idx.end(), [](unsigned char c) { return std::isdigit(c) != 0; }))
+			return fallback;
+		count = std::max(count, static_cast<uint32_t>(std::atoi(idx.c_str())) + 1u);
+	}
+	return count;
+}
+
+// Inserts code at the top of main()
+static void InsertMainPrologue(std::string& code, const std::string& prologue)
+{
+	if (prologue.empty())
+		return;
+	for (size_t mp = code.find("main"); mp != std::string::npos; mp = code.find("main", mp + 4)) {
+		if ((mp != 0 && IsIdentChar(code[mp - 1])) || (mp + 4 < code.size() && IsIdentChar(code[mp + 4])))
+			continue;
+		size_t p = mp + 4;
+		while (p < code.size() && std::isspace(static_cast<unsigned char>(code[p]))) ++p;
+		if (p >= code.size() || code[p] != '(')
+			continue;
+		p = code.find(')', p);
+		if (p == std::string::npos)
+			return;
+		++p;
+		while (p < code.size() && std::isspace(static_cast<unsigned char>(code[p]))) ++p;
+		if (p < code.size() && code[p] == '{') {
+			code.insert(p + 1, prologue);
+			return;
+		}
+	}
+}
+
+static int ParseGlslVersion(const std::string& src)
+{
+	const size_t pos = src.find("#version");
+	return (pos != std::string::npos) ? std::atoi(src.c_str() + pos + 8) : 110;
+}
+
 static bool RewriteFragCoordRefs(std::string& code)
 {
 	bool replaced = false;
@@ -560,8 +657,9 @@ static bool RewriteFragCoordRefs(std::string& code)
  *      set 1, bindings 0..15  : SSBO blocks
  *      set 2, bindings 0..15  : combined image samplers
  *    Also assigns matching layout(location = N) numbers to unnumbered
- *    varyings, translates legacy varying/gl_Vertex/gl_FragColor/
- *    gl_ModelViewProjectionMatrix, flips gl_FragCoord.y when needed, and
+ *    varyings, translates compatibility-profile GLSL (varying, gl_Vertex,
+ *    gl_TexCoord, gl_FragColor, gl_ModelViewMatrix, texture2D, ...),
+ *    flips gl_FragCoord.y when needed, and
  *    saves/restores all geometry shader outputs around EmitVertex()
  *    because SPIR-V leaves outputs undefined after emitting a vertex.
  */
@@ -643,7 +741,9 @@ static std::string RewritePreprocessedStage(
 	}
 
 	uint32_t fsOutLoc = 0;
+	uint32_t vsUsedLocs = 0; // vertex input locations already taken
 	bool usesFragCoord = false;
+	std::string fsColorOutput; // the vec4 at location 0
 	struct GsOutVar {
 		std::string type;
 		std::string expr;
@@ -672,6 +772,16 @@ static std::string RewritePreprocessedStage(
 			rctx.inNextLoc = std::max(rctx.inNextLoc, static_cast<uint32_t>(expLoc) + 4u);
 		if (isOut && stageKind == SHADERC_KIND_FRAGMENT)
 			fsOutLoc = std::max(fsOutLoc, static_cast<uint32_t>(expLoc) + 1u);
+		if (isIn && stageKind == SHADERC_KIND_VERTEX)
+			vsUsedLocs |= (expLoc < 16) ? (1u << expLoc) : 0u;
+	}
+	if (stageKind == SHADERC_KIND_VERTEX) {
+		for (const auto& [name, loc] : rctx.attribLocs) {
+			if (loc >= 0 && loc < 16 && HasIdentToken(preSrc, name.c_str()))
+				vsUsedLocs |= 1u << loc;
+		}
+		if (HasIdentToken(preSrc, "gl_Vertex"))
+			vsUsedLocs |= 1u << VkGL4Runtime::COMPAT_LOC_VERTEX;
 	}
 
 	auto processDecl = [&](std::string stmt) -> std::string {
@@ -683,7 +793,7 @@ static std::string RewritePreprocessedStage(
 			if (stageKind == SHADERC_KIND_FRAGMENT && RewriteFragCoordRefs(stmt)) {
 				usesFragCoord = true;
 			}
-			if (isFinalPreRastStage && stageKind == SHADERC_KIND_VERTEX) {
+			if ((isFinalPreRastStage && stageKind == SHADERC_KIND_VERTEX) || stageKind == SHADERC_KIND_FRAGMENT) {
 				// Rename `void main(...)` to `void _vk_gl4_main()`
 				size_t mp = stmt.find("main");
 				while (mp != std::string::npos) {
@@ -740,7 +850,7 @@ static std::string RewritePreprocessedStage(
 		// Find storage qualifier among prefix tokens
 		int storageIdx = -1;
 		std::string storage;
-		bool isLegacyVarying = false;
+		const char* legacyQualifier = nullptr; // varying/attribute, to be replaced by in/out
 		for (size_t i = 0; i < toks.size(); ++i) {
 			// A '(' before any storage qualifier (layout(...) was already stripped) is a function prototype.
 			if (toks[i] == "(")
@@ -753,11 +863,28 @@ static std::string RewritePreprocessedStage(
 			if (toks[i] == "varying" && (stageKind == SHADERC_KIND_VERTEX || stageKind == SHADERC_KIND_FRAGMENT)) {
 				storageIdx = static_cast<int>(i);
 				storage = (stageKind == SHADERC_KIND_VERTEX) ? "out" : "in";
-				isLegacyVarying = true;
+				legacyQualifier = "varying";
+				break;
+			}
+			if (toks[i] == "attribute" && stageKind == SHADERC_KIND_VERTEX) {
+				storageIdx = static_cast<int>(i);
+				storage = "in";
+				legacyQualifier = "attribute";
 				break;
 			}
 		}
 		if (storageIdx < 0) return stmt;
+
+		if (stageKind == SHADERC_KIND_FRAGMENT && storage == "out" && bracePos == std::string::npos) {
+			int64_t loc = fsOutLoc;
+			if (hasLayout) ExtractNamedIntFromLayout(layInside, "location", loc);
+			size_t typeIdx = static_cast<size_t>(storageIdx) + 1u;
+			while (typeIdx < toks.size() && IsQualifierToken(toks[typeIdx])) ++typeIdx;
+			if (loc == 0 && typeIdx + 1u < toks.size() && toks[typeIdx] == "vec4") {
+				const bool isArray = (typeIdx + 2u < toks.size() && toks[typeIdx + 2u] == "[");
+				fsColorOutput = toks[typeIdx + 1u] + (isArray ? "[0]" : "");
+			}
+		}
 
 		// 1. UBO block: `layout(...) uniform BlockName { ... } [inst];`
 		if (storage == "uniform" && bracePos != std::string::npos) {
@@ -789,6 +916,7 @@ static std::string RewritePreprocessedStage(
 			if (IsOpaqueSamplerOrImageType(typeStr)) {
 				if (typeStr != "sampler2D"
 				 && typeStr != "sampler2DShadow"
+				 && typeStr != "sampler3D"
 				 && typeStr != "isampler2D"
 				 && typeStr != "usampler2D")
 				{
@@ -813,6 +941,7 @@ static std::string RewritePreprocessedStage(
 						sb.texUnit = static_cast<uint32_t>(std::clamp<int64_t>(defUnit, 0, 15));
 						if (typeStr.find("Array") != std::string::npos) sb.dim = 1;
 						else if (typeStr.find("Cube") != std::string::npos) sb.dim = 2;
+						else if (typeStr.find("3D") != std::string::npos) sb.dim = 3;
 						else sb.dim = 0;
 						sb.isShadow = (typeStr.find("Shadow") != std::string::npos);
 						rctx.samplerIndex[sampName] = rctx.samplers.size();
@@ -983,16 +1112,17 @@ static std::string RewritePreprocessedStage(
 
 			auto addLocation = [&](uint32_t loc) -> std::string {
 				std::string emitAfter = afterLayout;
-				if (isLegacyVarying) {
-					size_t vp = emitAfter.find("varying");
+				if (legacyQualifier != nullptr) {
+					const size_t qLen = std::strlen(legacyQualifier);
+					size_t vp = emitAfter.find(legacyQualifier);
 					while (vp != std::string::npos) {
 						const bool lOk = (vp == 0 || !IsIdentChar(emitAfter[vp - 1]));
-						const bool rOk = (vp + 7u >= emitAfter.size() || !IsIdentChar(emitAfter[vp + 7u]));
+						const bool rOk = (vp + qLen >= emitAfter.size() || !IsIdentChar(emitAfter[vp + qLen]));
 						if (lOk && rOk) {
-							emitAfter.replace(vp, 7u, storage);
+							emitAfter.replace(vp, qLen, storage);
 							break;
 						}
-						vp = emitAfter.find("varying", vp + 7u);
+						vp = emitAfter.find(legacyQualifier, vp + qLen);
 					}
 				}
 				if (hasLayout) {
@@ -1007,9 +1137,26 @@ static std::string RewritePreprocessedStage(
 				return addLocation(loc);
 			}
 
-			// VS input (`in vec4 pos;`) without location -> leave for shaderc auto_map_locations
-			if (stageKind == SHADERC_KIND_VERTEX && storage == "in")
-				return stmt;
+			// VS input (`in vec4 pos;`) without location -> glBindAttribLocation, else the next free one
+			if (stageKind == SHADERC_KIND_VERTEX && storage == "in") {
+				size_t typeIdx = static_cast<size_t>(storageIdx) + 1u;
+				while (typeIdx < toks.size() && IsQualifierToken(toks[typeIdx])) ++typeIdx;
+				if (typeIdx + 1u >= toks.size()) return stmt;
+				const GlslTypeInfo ti = ClassifyGlslType(toks[typeIdx]);
+				const uint32_t slots = ti.valid ? std::max(1u, ti.locationSlots) : 1u;
+				const std::string& varName = toks[typeIdx + 1u];
+				const auto bit = rctx.attribLocs.find(varName);
+				uint32_t loc = 0u;
+				if (bit != rctx.attribLocs.end() && bit->second >= 0) {
+					loc = static_cast<uint32_t>(bit->second);
+				} else {
+					const uint32_t need = (1u << slots) - 1u;
+					while (loc + slots < 16u && (vsUsedLocs & (need << loc)) != 0u) ++loc;
+				}
+				vsUsedLocs |= ((1u << slots) - 1u) << loc;
+				rctx.attribLocs[varName] = static_cast<int32_t>(loc);
+				return addLocation(loc);
+			}
 
 			// Interface block (`in/out BlockName { ... } [inst];`)
 			if (bracePos != std::string::npos) {
@@ -1114,18 +1261,110 @@ static std::string RewritePreprocessedStage(
 			ep = bodyStr.find("EmitVertex", ep + 10);
 		}
 	}
-	const bool usesCompatVertex = (stageKind == SHADERC_KIND_VERTEX) && HasIdentToken(bodyStr, "gl_Vertex");
-	const bool usesCompatMvp = (stageKind == SHADERC_KIND_VERTEX || stageKind == SHADERC_KIND_FRAGMENT)
-		&& HasIdentToken(bodyStr, "gl_ModelViewProjectionMatrix");
-	if (usesCompatMvp) {
-		static constexpr char kMvpName[] = "_vk_gl_ModelViewProjectionMatrix";
-		outUsesDefaultUniforms = true;
-		rctx.uboMask |= (1u << 16u);
-		if (rctx.looseUniformIndex.find(kMvpName) == rctx.looseUniformIndex.end()) {
-			rctx.looseUniformIndex[kMvpName] = rctx.looseUniforms.size();
-			rctx.looseUniforms.push_back({ "mat4", kMvpName, 1u, "" });
+	// Compatibility-profile built-ins become ordinary inputs, varyings and uniforms
+	std::ostringstream compatOss;
+	std::string mainPrologue;
+	const bool isVS = (stageKind == SHADERC_KIND_VERTEX);
+	const bool isFS = (stageKind == SHADERC_KIND_FRAGMENT);
+	if (isVS) {
+		struct CompatInput { const char* name; const char* repl; uint32_t loc; };
+		static constexpr CompatInput kInputs[] = {
+			{ "gl_Vertex",         "_vk_gl_Vertex",         VkGL4Runtime::COMPAT_LOC_VERTEX },
+			{ "gl_Color",          "_vk_gl_VertColor",      VkGL4Runtime::COMPAT_LOC_COLOR },
+			{ "gl_MultiTexCoord0", "_vk_gl_MultiTexCoord0", VkGL4Runtime::COMPAT_LOC_TEXCOORD0 },
+			{ "gl_MultiTexCoord1", "_vk_gl_MultiTexCoord1", VkGL4Runtime::COMPAT_LOC_TEXCOORD1 },
+		};
+		if (HasIdentToken(bodyStr, "ftransform"))
+			compatOss << "#define ftransform() (gl_ModelViewProjectionMatrix * gl_Vertex)\n";
+		for (const auto& ci : kInputs) {
+			if (!HasIdentToken(bodyStr, ci.name) && !(ci.loc == VkGL4Runtime::COMPAT_LOC_VERTEX && HasIdentToken(bodyStr, "ftransform")))
+				continue;
+			compatOss << "layout(location = " << ci.loc << ") in vec4 " << ci.repl << ";\n#define " << ci.name << " " << ci.repl << "\n";
+			rctx.compatInputs |= 1u << ci.loc;
+		}
+		if (HasIdentToken(bodyStr, "gl_ClipVertex"))
+			compatOss << "vec4 _vk_gl_ClipVertex;\n#define gl_ClipVertex _vk_gl_ClipVertex\n";
+	}
+	if (rctx.compat.numTexCoords > 0u && (isVS || isFS)) {
+		const uint32_t n = rctx.compat.numTexCoords;
+		compatOss << "layout(location = " << COMPAT_TEXCOORD_LOC << ") " << (isVS ? "out" : "in") << " vec4 _vk_v_TexCoord[" << n << "];\n";
+		if (isVS) {
+			compatOss << "#define gl_TexCoord _vk_v_TexCoord\n";
+			for (uint32_t i = 0; i < n; ++i)
+				mainPrologue += " _vk_v_TexCoord[" + std::to_string(i) + "] = vec4(0.0, 0.0, 0.0, 1.0);";
+		} else {
+			// Copied, because GL_COORD_REPLACE overrides them for point sprites
+			compatOss << "vec4 _vk_gl_TexCoord[" << n << "];\n#define gl_TexCoord _vk_gl_TexCoord\n";
+			mainPrologue += " _vk_gl_TexCoord = _vk_v_TexCoord;"
+				" if (_vk_gl_PointSprite > 0.5) _vk_gl_TexCoord[0] = vec4(gl_PointCoord, 0.0, 1.0);";
 		}
 	}
+	if (rctx.compat.frontColor && isVS) {
+		compatOss << "layout(location = " << COMPAT_COLOR_LOC << ") out vec4 _vk_v_Color;\n#define gl_FrontColor _vk_v_Color\n";
+		mainPrologue += " _vk_v_Color = vec4(1.0);";
+	} else if (rctx.compat.frontColor && isFS) {
+		compatOss << "layout(location = " << COMPAT_COLOR_LOC << ") in vec4 _vk_v_Color;\n#define gl_Color _vk_v_Color\n";
+	}
+	if (isVS && rctx.compatInputs != 0u && !HasIdentToken(bodyStr, "gl_PointSize"))
+		mainPrologue += " gl_PointSize = 1.0;";
+
+	const auto addLooseUniform = [&](const char* type, const char* name) {
+		outUsesDefaultUniforms = true;
+		rctx.uboMask |= (1u << 16u);
+		if (rctx.looseUniformIndex.find(name) == rctx.looseUniformIndex.end()) {
+			rctx.looseUniformIndex[name] = rctx.looseUniforms.size();
+			rctx.looseUniforms.push_back({ type, name, 1u, "" });
+		}
+	};
+	if (isFS && rctx.compat.numTexCoords > 0u)
+		addLooseUniform("float", VkGL4Runtime::COMPAT_POINT_SPRITE);
+	for (const auto& cm : VkGL4Runtime::COMPAT_MATRICES) {
+		const bool viaFtransform = isVS && std::strcmp(cm.glName, "gl_ModelViewProjectionMatrix") == 0 && HasIdentToken(bodyStr, "ftransform");
+		if (!HasIdentToken(bodyStr, cm.glName) && !viaFtransform)
+			continue;
+		addLooseUniform("mat4", cm.uniform);
+		compatOss << "#define " << cm.glName << " " << cm.uniform << "\n";
+	}
+	if (HasIdentToken(bodyStr, "gl_TextureMatrix")) {
+		addLooseUniform("mat4", VkGL4Runtime::COMPAT_TEXTURE_MATRIX);
+		compatOss << "mat4 _vk_texMat(int i) { return (i == 0) ? " << VkGL4Runtime::COMPAT_TEXTURE_MATRIX << " : mat4(1.0); }\n";
+		for (size_t pos = bodyStr.find("gl_TextureMatrix"); pos != std::string::npos; pos = bodyStr.find("gl_TextureMatrix", pos)) {
+			const size_t lb = bodyStr.find('[', pos);
+			const size_t rb = (lb != std::string::npos) ? bodyStr.find(']', lb) : std::string::npos;
+			if (rb == std::string::npos) break;
+			bodyStr.replace(pos, rb - pos + 1u, "_vk_texMat(" + bodyStr.substr(lb + 1u, rb - lb - 1u) + ")");
+		}
+	}
+
+	// Sampling functions that GLSL 4.60 core renamed
+	static constexpr const char* kRenamedFuncs[][2] = {
+		{ "texture2D", "texture" }, { "texture2DLod", "textureLod" }, { "texture2DProj", "textureProj" },
+		{ "texture2DGrad", "textureGrad" }, { "texture2DGradARB", "textureGrad" }, { "texture2DLodEXT", "textureLod" },
+		{ "textureQueryLOD", "textureQueryLod" },
+	};
+	for (const auto& rf : kRenamedFuncs) {
+		if (HasIdentToken(bodyStr, rf[0]))
+			compatOss << "#define " << rf[0] << " " << rf[1] << "\n";
+	}
+	// GL clamps the reference value of lookups in its fixed-point shadow map, so whatever lies beyond the map's depth
+	// range is lit. Vulkan's map is floating-point, which is compared without clamping.
+	if (std::any_of(rctx.samplers.begin(), rctx.samplers.end(), [](const VkGL4SamplerBinding& sb) { return sb.isShadow; })) {
+		compatOss << "float _vk_shadowTex(sampler2DShadow s, vec3 c) { return texture(s, vec3(c.xy, clamp(c.z, 0.0, 1.0))); }\n"
+		          << "float _vk_shadowProj(sampler2DShadow s, vec4 c) { return _vk_shadowTex(s, c.xyz / c.w); }\n";
+		for (const VkGL4SamplerBinding& sb : rctx.samplers) {
+			if (!sb.isShadow)
+				continue;
+			ReplaceShadowLookups(bodyStr, "texture", sb.name, "_vk_shadowTex");
+			ReplaceShadowLookups(bodyStr, "textureProj", sb.name, "_vk_shadowProj");
+		}
+		compatOss << "#define shadow2D(s, c) vec4(_vk_shadowTex(s, c))\n"
+		          << "#define shadow2DProj(s, c) vec4(_vk_shadowProj(s, c))\n";
+	}
+	if (rctx.glslVersion < 400 && HasIdentToken(bodyStr, "sample"))
+		compatOss << "#define sample _vk_id_sample\n"; // a keyword since GLSL 4.00
+	if (!isFS)
+		InsertMainPrologue(bodyStr, mainPrologue);
+
 	std::ostringstream finalOss;
 	finalOss << versionLine;
 	if (stageKind == SHADERC_KIND_VERTEX) {
@@ -1134,12 +1373,6 @@ static std::string RewritePreprocessedStage(
 			finalOss << "#define gl_InstanceID (gl_InstanceIndex - gl_BaseInstance)\n";
 		else
 			finalOss << "#define gl_InstanceID gl_InstanceIndex\n";
-		if (usesCompatVertex) {
-			finalOss << "layout(location = 0) in vec4 _vk_gl_Vertex;\n#define gl_Vertex _vk_gl_Vertex\n";
-		}
-	}
-	if (usesCompatMvp) {
-		finalOss << "#define gl_ModelViewProjectionMatrix _vk_gl_ModelViewProjectionMatrix\n";
 	}
 	if (stageKind == SHADERC_KIND_FRAGMENT && usesFragCoord) {
 		finalOss << "layout(push_constant) uniform _VkGL4FragPC { float _vk_fragCoordFlipH; };\n"
@@ -1147,14 +1380,28 @@ static std::string RewritePreprocessedStage(
 	}
 	if (stageKind == SHADERC_KIND_FRAGMENT && bodyStr.find("gl_FragColor") != std::string::npos) {
 		finalOss << "layout(location = 0) out vec4 _vk_gl_FragColor;\n#define gl_FragColor _vk_gl_FragColor\n";
+		fsColorOutput = "_vk_gl_FragColor";
+	} else if (stageKind == SHADERC_KIND_FRAGMENT && HasIdentToken(bodyStr, "gl_FragData")) {
+		const uint32_t n = std::max(1u, MaxLiteralIndex(bodyStr, "gl_FragData", 1u));
+		finalOss << "layout(location = 0) out vec4 _vk_gl_FragData[" << n << "];\n#define gl_FragData _vk_gl_FragData\n";
+		fsColorOutput = "_vk_gl_FragData[0]";
 	}
 	finalOss << "//__VK_DEFAULT_UNIFORMS_BLOCK__\n";
+	finalOss << compatOss.str();
 	finalOss << bodyStr;
 	if (isFinalPreRastStage && stageKind == SHADERC_KIND_VERTEX) {
 		finalOss << "\nvoid main() {\n"
 		         << "\t_vk_gl4_main();\n"
 		         << "\tgl_Position.z = (gl_Position.z + gl_Position.w) * 0.5;\n"
 		         << "}\n";
+	}
+	if (isFS) {
+		finalOss << "\nlayout(constant_id = 0) const bool _vk_clampOutput = false;\n"
+		         << "void main() {" << mainPrologue << "\n"
+		         << "\t_vk_gl4_main();\n";
+		if (!fsColorOutput.empty())
+			finalOss << "\tif (_vk_clampOutput) " << fsColorOutput << " = clamp(" << fsColorOutput << ", 0.0, 1.0);\n";
+		finalOss << "}\n";
 	}
 	return finalOss.str();
 }
@@ -1200,6 +1447,10 @@ static VkBlendFactor MapGLBlendFactor(GLenum f)
 		case GL_DST_ALPHA:                return VK_BLEND_FACTOR_DST_ALPHA;
 		case GL_ONE_MINUS_DST_ALPHA:      return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
 		case GL_SRC_ALPHA_SATURATE:       return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+		case GL_SRC1_COLOR:               return VK_BLEND_FACTOR_SRC1_COLOR;
+		case GL_ONE_MINUS_SRC1_COLOR:     return VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
+		case GL_SRC1_ALPHA:               return VK_BLEND_FACTOR_SRC1_ALPHA;
+		case GL_ONE_MINUS_SRC1_ALPHA:     return VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
 		default:                          return VK_BLEND_FACTOR_ONE;
 	}
 }
@@ -1562,7 +1813,7 @@ bool VkGL4Runtime::Init(const VkContext& ctx)
 
 	// 1x1 D32_SFLOAT depth=1.0 + comparison sampler so sampler2DShadow bindings stay valid without sampling screen depth
 	if (CreateImage2D(ctx, { 1u, 1u }, VK_FORMAT_D32_SFLOAT,
-		VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+		VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
 		VK_IMAGE_ASPECT_DEPTH_BIT, dummyDepthOneImg))
 	{
 		auto cmdClearDepthStencil = ctx.fn.vkGetDeviceProcAddr
@@ -1597,9 +1848,11 @@ bool VkGL4Runtime::Init(const VkContext& ctx)
 		sci.magFilter = VK_FILTER_LINEAR;
 		sci.minFilter = VK_FILTER_LINEAR;
 		sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-		sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-		sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-		sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+		// Outside the shadow map everything is lit, as in ShadowHandler.cpp
+		sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+		sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+		sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+		sci.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
 		sci.compareEnable = VK_TRUE;
 		sci.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
 		sci.maxLod = 1.0f;
@@ -1670,6 +1923,7 @@ void VkGL4Runtime::Destroy(const VkContext& ctx)
 			if (kv.second.fragMod != VK_NULL_HANDLE) ctx.fn.vkDestroyShaderModule(ctx.device, kv.second.fragMod, nullptr);
 		}
 		programs.clear();
+		retiredPrograms.clear();
 
 		for (auto& sb : staticBufs) {
 			DestroyBuffer(ctx, sb.second.buf);
@@ -1684,7 +1938,7 @@ void VkGL4Runtime::Destroy(const VkContext& ctx)
 				if (m != VK_NULL_HANDLE) ctx.fn.vkDestroyShaderModule(ctx.device, m, nullptr);
 			deferredModules[f].clear();
 			for (auto& b : deferredBuffers[f])
-				DestroyBuffer(ctx, b);
+				DestroyBuffer(ctx, b.buf);
 			deferredBuffers[f].clear();
 
 			if (frameDescPools[f] != VK_NULL_HANDLE) {
@@ -1702,7 +1956,7 @@ void VkGL4Runtime::Destroy(const VkContext& ctx)
 		emptySamplerSet = VK_NULL_HANDLE;
 		partialBindEnabled = false;
 		for (auto& b : freeLargeBufs)
-			DestroyBuffer(ctx, b);
+			DestroyBuffer(ctx, b.buf);
 		freeLargeBufs.clear();
 		DestroyBuffer(ctx, dummyBuf);
 		if (shadowFallbackSampler != VK_NULL_HANDLE) {
@@ -1744,6 +1998,7 @@ void VkGL4Runtime::BeginFrame(const VkContext& ctx, uint32_t frameIdx)
 	if (frameDescPools[activeFrame] != VK_NULL_HANDLE && ctx.fn.vkResetDescriptorPool != nullptr) {
 		ctx.fn.vkResetDescriptorPool(ctx.device, frameDescPools[activeFrame], 0);
 	}
+	++frameNumber;
 	// Retire deleted program objects from MAX_FRAMES_IN_FLIGHT frames ago
 	for (VkPipeline p : deferredPipelines[activeFrame]) {
 		if (p != VK_NULL_HANDLE) ctx.fn.vkDestroyPipeline(ctx.device, p, nullptr);
@@ -1754,21 +2009,25 @@ void VkGL4Runtime::BeginFrame(const VkContext& ctx, uint32_t frameIdx)
 	}
 	deferredModules[activeFrame].clear();
 	for (auto& b : deferredBuffers[activeFrame]) {
-		if (b.buffer != VK_NULL_HANDLE && b.size >= 512u * 1024u && freeLargeBufs.size() < 8u) {
+		if (b.buf.buffer != VK_NULL_HANDLE && b.buf.size >= VkGL4BufferRef::LARGE_SIZE && freeLargeBufs.size() < 8u) {
 			freeLargeBufs.push_back(b);
 		} else {
-			DestroyBuffer(ctx, b);
+			DestroyBuffer(ctx, b.buf);
 		}
 	}
 	deferredBuffers[activeFrame].clear();
+	for (uint32_t retiredId : retiredPrograms)
+		DeleteProgram(ctx, retiredId);
+	retiredPrograms.clear();
 }
 
 void VkGL4Runtime::NotifyBufferDeleted(uint32_t glBufId)
 {
+	bufferVersions.erase(glBufId);
 	auto it = staticBufs.find(glBufId);
 	if (it != staticBufs.end()) {
 		if (it->second.buf.buffer != VK_NULL_HANDLE)
-			deferredBuffers[activeFrame].push_back(it->second.buf);
+			deferredBuffers[activeFrame].push_back(it->second);
 		staticBufs.erase(it);
 	}
 }
@@ -1903,9 +2162,10 @@ bool VkGL4Runtime::CompileGLSLToSpv(const std::string& glsl, int shadercKind, co
 bool VkGL4Runtime::LinkProgram(
 	const VkContext& ctx,
 	uint32_t progId,
-	const std::string& vertSrc,
+	const std::string& origVertSrc,
 	const std::string& geomSrc,
 	const std::string& fragSrc,
+	std::unordered_map<std::string, int32_t>& attribLocs,
 	std::string& outLog
 )
 {
@@ -1914,10 +2174,20 @@ bool VkGL4Runtime::LinkProgram(
 		outLog = "VkGL4Runtime shaderc unavailable";
 		return false;
 	}
-	if (vertSrc.empty() || fragSrc.empty()) {
-		outLog = "Missing vertex or fragment stage";
+	if (fragSrc.empty()) {
+		outLog = "Missing fragment stage";
 		return false;
 	}
+	// What OpenGL's fixed-function vertex stage does for programs without a vertex shader
+	static const std::string kFixedFuncVert =
+		"#version 150 compatibility\n"
+		"void main() {\n"
+		"	gl_TexCoord[0] = gl_TextureMatrix[0] * gl_MultiTexCoord0;\n"
+		"	gl_TexCoord[1] = gl_MultiTexCoord1;\n"
+		"	gl_FrontColor = gl_Color;\n"
+		"	gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex;\n"
+		"}\n";
+	const std::string& vertSrc = origVertSrc.empty() ? kFixedFuncVert : origVertSrc;
 	const bool hasGeom = !geomSrc.empty();
 	if (hasGeom && !ctx.hasGeometryShader) {
 		outLog = "GPU lacks Vulkan geometryShader feature";
@@ -1958,10 +2228,20 @@ bool VkGL4Runtime::LinkProgram(
 	const bool needZRemap = (globalRendering != nullptr && !globalRendering->supportClipSpaceControl);
 	bool vsUsesDef = false, gsUsesDef = false, fsUsesDef = false;
 	std::string unsupportedSamplerType;
+	CompatVaryings compat;
+	compat.numTexCoords = std::max(
+		MaxLiteralIndex(preVert, "gl_TexCoord", MAX_COMPAT_TEXCOORDS),
+		MaxLiteralIndex(preFrag, "gl_TexCoord", MAX_COMPAT_TEXCOORDS));
+	compat.frontColor = HasIdentToken(preVert, "gl_FrontColor") || HasIdentToken(preFrag, "gl_Color");
+	if (compat.numTexCoords > MAX_COMPAT_TEXCOORDS || (hasGeom && (compat.numTexCoords > 0u || compat.frontColor))) {
+		outLog = "Unsupported use of compatibility-profile varyings";
+		return false;
+	}
 	StageRewriteCtx vsCtx{
 		looseUniforms, looseUniformIndex, prog.samplers, samplerIndex,
 		prog.uboMask, prog.ssboMask, prog.samplerMask,
-		emptyMap, dummyLoc, vsOutMap, vsOutNext, unsupportedSamplerType
+		emptyMap, dummyLoc, vsOutMap, vsOutNext, unsupportedSamplerType,
+		attribLocs, compat, prog.compatInputs, ParseGlslVersion(vertSrc)
 	};
 	std::string vkVert = RewritePreprocessedStage(preVert, SHADERC_KIND_VERTEX, needZRemap && !hasGeom, ctx.hasShaderDrawParameters, vsCtx, vsUsesDef);
 
@@ -1970,7 +2250,8 @@ bool VkGL4Runtime::LinkProgram(
 		StageRewriteCtx gsCtx{
 			looseUniforms, looseUniformIndex, prog.samplers, samplerIndex,
 			prog.uboMask, prog.ssboMask, prog.samplerMask,
-			vsOutMap, vsOutNext, gsOutMap, gsOutNext, unsupportedSamplerType
+			vsOutMap, vsOutNext, gsOutMap, gsOutNext, unsupportedSamplerType,
+			attribLocs, compat, prog.compatInputs, ParseGlslVersion(geomSrc)
 		};
 		vkGeom = RewritePreprocessedStage(preGeom, SHADERC_KIND_GEOMETRY, needZRemap, ctx.hasShaderDrawParameters, gsCtx, gsUsesDef);
 	}
@@ -1979,7 +2260,8 @@ bool VkGL4Runtime::LinkProgram(
 		looseUniforms, looseUniformIndex, prog.samplers, samplerIndex,
 		prog.uboMask, prog.ssboMask, prog.samplerMask,
 		hasGeom ? gsOutMap : vsOutMap, hasGeom ? gsOutNext : vsOutNext,
-		emptyMap, dummyLoc, unsupportedSamplerType
+		emptyMap, dummyLoc, unsupportedSamplerType,
+		attribLocs, compat, prog.compatInputs, ParseGlslVersion(fragSrc)
 	};
 	std::string vkFrag = RewritePreprocessedStage(preFrag, SHADERC_KIND_FRAGMENT, false, ctx.hasShaderDrawParameters, fsCtx, fsUsesDef);
 
@@ -1987,21 +2269,6 @@ bool VkGL4Runtime::LinkProgram(
 		outLog = "Unsupported non-2D sampler/image type in Zero-GL Vulkan: " + unsupportedSamplerType;
 		return false;
 	}
-	auto hasSampler = [&](const char* name) -> bool {
-		for (const auto& sb : prog.samplers) {
-			if (sb.name == name)
-				return true;
-		}
-		return false;
-	};
-	if ((hasSampler("mapNormals") && hasSampler("mapDiffuse"))
-	 || hasSampler("viewNormalTex")
-	 || hasSampler("modelNormalTex"))
-	{
-		outLog = "OpenGL deferred G-buffer color/normal attachments unavailable in Zero-GL Vulkan";
-		return false;
-	}
-
 	// Step 3: Build shared _VkDefaultUniforms std140 block (set=0, binding=16) and inject into all stages
 	std::string defBlockStr;
 	if (!looseUniforms.empty()) {
@@ -2090,6 +2357,15 @@ bool VkGL4Runtime::LinkProgram(
 		return false;
 	}
 
+	const auto findUniform = [&](const char* name) -> int32_t {
+		const auto uit = prog.uniformLocMap.find(name);
+		return (uit != prog.uniformLocMap.end()) ? uit->second : -1;
+	};
+	for (size_t i = 0; i < std::size(COMPAT_MATRICES); ++i)
+		prog.compatMatrixLocs[i] = findUniform(COMPAT_MATRICES[i].uniform);
+	prog.compatTexMatrixLoc = findUniform(COMPAT_TEXTURE_MATRIX);
+	prog.compatPointSpriteLoc = findUniform(COMPAT_POINT_SPRITE);
+
 	prog.valid = true;
 	programs[progId] = std::move(prog);
 	return true;
@@ -2099,6 +2375,24 @@ void VkGL4Runtime::DeleteProgram(const VkContext& ctx, uint32_t progId)
 {
 	auto it = programs.find(progId);
 	if (it == programs.end()) return;
+
+	// Draws queued with the program still need it, so it lives on under another id until they are recorded
+	uint32_t retiredId = 0u;
+	for (QueuedDraw& qd : queuedDraws) {
+		if (qd.progId != progId)
+			continue;
+		if (retiredId == 0u)
+			retiredId = 0x80000000u | static_cast<uint32_t>(retiredPrograms.size());
+		qd.progId = retiredId;
+	}
+	if (retiredId != 0u) {
+		Program prog = std::move(it->second);
+		programs.erase(it);
+		programs.emplace(retiredId, std::move(prog));
+		retiredPrograms.push_back(retiredId);
+		return;
+	}
+
 	for (auto& pk : it->second.pipelines) {
 		if (pk.second != VK_NULL_HANDLE)
 			deferredPipelines[activeFrame].push_back(pk.second);
@@ -2166,6 +2460,7 @@ static GLenum SamplerDimToGLType(uint8_t dim, bool isShadow)
 	switch (dim) {
 		case 1:  return GL_SAMPLER_2D_ARRAY;
 		case 2:  return GL_SAMPLER_CUBE;
+		case 3:  return GL_SAMPLER_3D;
 		default: return GL_SAMPLER_2D;
 	}
 }
@@ -2195,6 +2490,17 @@ int32_t VkGL4Runtime::GetUniformLocation(uint32_t progId, const char* name) cons
 		return static_cast<int32_t>((elemIdx << 16u) | (static_cast<uint32_t>(uit->second) & 0xFFFFu));
 	}
 	return -1;
+}
+
+uint32_t VkGL4Runtime::GetSampledUnits(uint32_t progId) const
+{
+	const auto it = programs.find(progId);
+	uint32_t units = 0u;
+	if (it != programs.end()) {
+		for (const VkGL4SamplerBinding& sb : it->second.samplers)
+			units |= 1u << std::min(sb.texUnit, 15u);
+	}
+	return units;
 }
 
 uint32_t VkGL4Runtime::GetActiveUniformCount(uint32_t progId) const
@@ -2362,20 +2668,41 @@ void VkGL4Runtime::SetUniformMatrix(uint32_t progId, int32_t loc, int dim, int c
 	}
 }
 
-/*
- * SetCompatMvp
- *    Updates the synthetic _vk_gl_ModelViewProjectionMatrix uniform used
- *    by compatibility-profile shaders (such as gui_easyFacing.lua) that
- *    reference gl_ModelViewProjectionMatrix.
- */
-void VkGL4Runtime::SetCompatMvp(uint32_t progId, const float* mvp16)
+uint32_t VkGL4Runtime::GetCompatInputs(uint32_t progId) const
 {
-	if (!mvp16) return;
-	auto it = programs.find(progId);
+	const auto it = programs.find(progId);
+	return (it != programs.end() && it->second.valid) ? it->second.compatInputs : 0u;
+}
+
+/*
+ * SetCompatState
+ *    Updates the synthetic uniforms behind gl_ModelViewMatrix & co. for
+ *    compatibility-profile shaders from OpenGL's matrix stacks.
+ */
+void VkGL4Runtime::SetCompatState(uint32_t progId, const float* modelView, const float* projection, const float* texture, bool pointSprite)
+{
+	const auto it = programs.find(progId);
 	if (it == programs.end() || !it->second.valid) return;
-	auto uit = it->second.uniformLocMap.find("_vk_gl_ModelViewProjectionMatrix");
-	if (uit != it->second.uniformLocMap.end()) {
-		SetUniformMatrix(progId, uit->second, 4, 1, false, mvp16);
+	const Program& prog = it->second;
+	const auto toMatrix = [](const float* src) {
+		CMatrix44f m;
+		std::memcpy(m.m, src, sizeof(m.m));
+		return m;
+	};
+	for (size_t i = 0; i < std::size(COMPAT_MATRICES); ++i) {
+		if (prog.compatMatrixLocs[i] < 0) continue;
+		const CompatMatrix& cm = COMPAT_MATRICES[i];
+		CMatrix44f m;
+		if (cm.projection) m = toMatrix(projection);
+		if (cm.modelView) m = m * toMatrix(modelView);
+		if (cm.inverse) m = m.Invert();
+		SetUniformMatrix(progId, prog.compatMatrixLocs[i], 4, 1, false, m.m);
+	}
+	if (prog.compatTexMatrixLoc >= 0)
+		SetUniformMatrix(progId, prog.compatTexMatrixLoc, 4, 1, false, texture);
+	if (prog.compatPointSpriteLoc >= 0) {
+		const float on = pointSprite ? 1.0f : 0.0f;
+		SetUniformFloat(progId, prog.compatPointSpriteLoc, 1, 1, &on);
 	}
 }
 
@@ -2395,38 +2722,59 @@ VkDeviceSize VkGL4Runtime::AllocRing(VkDeviceSize size, VkDeviceSize align)
 	return off;
 }
 
+bool VkGL4Runtime::IsUnchangedForLong(const VkGL4BufferRef& ref)
+{
+	constexpr uint32_t MIN_SIZE = 4096u;
+	constexpr uint64_t MIN_FRAMES = 16u;
+	if (ref.cpuSize < MIN_SIZE)
+		return false;
+	auto& [version, firstFrame] = bufferVersions[ref.glBufId];
+	if (version != ref.version) {
+		version = ref.version;
+		firstFrame = frameNumber;
+	}
+	return (frameNumber - firstFrame) >= MIN_FRAMES;
+}
+
 /*
  * UploadOrReuseBuffer
  *    Returns a GPU-visible VkBuffer slice holding ref's bytes.  Large
- *    static buffers (>= 512 KB, e.g. S3DModelVAO) get persistent buffers
- *    re-copied only when ref.version changes; smaller or mapped buffers
- *    are copied once per (glBufId, version) into this frame's ring buffer.
+ *    static buffers (>= 512 KB, e.g. S3DModelVAO) and those that have not
+ *    changed for a while get persistent buffers re-copied only when
+ *    ref.version changes; other or mapped buffers are copied once per
+ *    (glBufId, version) into this frame's ring buffer.
  */
 VkGL4Runtime::RingSlice VkGL4Runtime::UploadOrReuseBuffer(const VkContext& ctx, const VkGL4BufferRef& ref, VkDeviceSize align)
 {
 	if (ref.cpuData == nullptr || ref.cpuSize == 0)
 		return { VK_NULL_HANDLE, UINT64_MAX, 0 };
 
-	// Large buffers (>= 512 KB, e.g. S3DModelVAO 153 MB + transforms SSBO 2 MB) get dedicated VkBufferObjs.
+	// Large buffers (>= 512 KB, e.g. S3DModelVAO 153 MB + transforms SSBO 2 MB) and those that rarely change get dedicated VkBufferObjs.
 	// On any version change, retire the old buffer via deferredBuffers[activeFrame] and rotate to an idle
 	// recycled or newly allocated VkBuffer so earlier in-flight frames never observe torn in-place writes.
-	if (ref.glBufId != 0 && ref.cpuSize >= 512u * 1024u) {
+	if (ref.glBufId != 0 && (ref.cpuSize >= VkGL4BufferRef::LARGE_SIZE || IsUnchangedForLong(ref))) {
 		auto& ent = staticBufs[ref.glBufId];
 		if (ent.buf.buffer == VK_NULL_HANDLE || ent.size < ref.cpuSize || ent.version != ref.version) {
 			if (ent.buf.buffer != VK_NULL_HANDLE)
-				deferredBuffers[activeFrame].push_back(ent.buf);
-			ent.buf = {};
-			bool reused = false;
-			for (size_t i = 0; i < freeLargeBufs.size(); ++i) {
-				if (freeLargeBufs[i].size >= ref.cpuSize && freeLargeBufs[i].size <= static_cast<VkDeviceSize>(ref.cpuSize) * 2u) {
-					ent.buf = freeLargeBufs[i];
-					freeLargeBufs[i] = freeLargeBufs.back();
-					freeLargeBufs.pop_back();
-					reused = true;
+				deferredBuffers[activeFrame].push_back(ent);
+			ent = {};
+			// Best is a buffer with an older version of the same contents, where only the chunks that changed since are copied
+			auto reusable = freeLargeBufs.end();
+			for (auto it = freeLargeBufs.begin(); it != freeLargeBufs.end(); ++it) {
+				if (it->buf.size < ref.cpuSize || it->buf.size > static_cast<VkDeviceSize>(ref.cpuSize) * 2u)
+					continue;
+				if (it->glBufId == ref.glBufId) {
+					reusable = it;
 					break;
 				}
+				if (reusable == freeLargeBufs.end())
+					reusable = it;
 			}
-			if (!reused) {
+			if (reusable != freeLargeBufs.end()) {
+				ent = *reusable;
+				*reusable = freeLargeBufs.back();
+				freeLargeBufs.pop_back();
+			} else {
 				const VkBufferUsageFlags usage =
 					VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
 					| VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
@@ -2435,7 +2783,24 @@ VkGL4Runtime::RingSlice VkGL4Runtime::UploadOrReuseBuffer(const VkContext& ctx, 
 				if (!CreateBuffer(ctx, ref.cpuSize, usage, hostMem, true, ent.buf))
 					return { VK_NULL_HANDLE, UINT64_MAX, 0 };
 			}
-			std::memcpy(ent.buf.mapped, ref.cpuData, ref.cpuSize);
+			const uint64_t heldVersion = (ent.glBufId == ref.glBufId && ref.chunkVersions != nullptr) ? ent.version : 0u;
+			if (heldVersion == 0u) {
+				std::memcpy(ent.buf.mapped, ref.cpuData, ref.cpuSize);
+			} else {
+				constexpr size_t CHUNK = VkGL4BufferRef::CHUNK_SIZE;
+				const size_t numChunks = (ref.cpuSize + CHUNK - 1u) / CHUNK;
+				for (size_t c = 0; c < numChunks; ++c) {
+					if (ref.chunkVersions[c] <= heldVersion)
+						continue;
+					const size_t first = c;
+					while (c + 1u < numChunks && ref.chunkVersions[c + 1u] > heldVersion)
+						++c;
+					const size_t begin = first * CHUNK;
+					const size_t end = std::min<size_t>((c + 1u) * CHUNK, ref.cpuSize);
+					std::memcpy(static_cast<uint8_t*>(ent.buf.mapped) + begin, static_cast<const uint8_t*>(ref.cpuData) + begin, end - begin);
+				}
+			}
+			ent.glBufId = ref.glBufId;
 			ent.size = static_cast<uint32_t>(ent.buf.size);
 			ent.version = ref.version;
 		}
@@ -2540,7 +2905,9 @@ int32_t VkGL4Runtime::QueueDraw(
 					std::memcpy(dstIdx, s32, static_cast<size_t>(in.count) * sizeof(uint32_t));
 				}
 			}
-			dstIdx[in.count] = dstIdx[0];
+			const uint32_t firstIdx = (elemSz == 1u) ? src[0]
+				: ((elemSz == 2u) ? reinterpret_cast<const uint16_t*>(src)[0] : reinterpret_cast<const uint32_t*>(src)[0]);
+			dstIdx[in.count] = (wantRestart && firstIdx == in.primitiveRestartIndex) ? 0xFFFFFFFFu : firstIdx;
 		} else {
 			for (uint32_t k = 0; k < in.count; ++k)
 				dstIdx[k] = in.firstVertexOrIndex + k;
@@ -2750,16 +3117,20 @@ int32_t VkGL4Runtime::QueueDraw(
 				} else if ((in.depthUnitMask & (1u << unit)) != 0u && in.depthCopyView != VK_NULL_HANDLE) {
 					VkSampler depthSamp = texCache.nearestClampSampler ? texCache.nearestClampSampler : fallbackSamp;
 					imgInfos[i] = { depthSamp, in.depthCopyView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL };
+				} else if ((in.mapDepthUnitMask & (1u << unit)) != 0u && in.mapDepthView != VK_NULL_HANDLE) {
+					VkSampler depthSamp = texCache.nearestClampSampler ? texCache.nearestClampSampler : fallbackSamp;
+					imgInfos[i] = { depthSamp, in.mapDepthView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL };
 				} else {
-					const uint32_t slot = in.texUnitSlots[unit];
-					if (slot < texCache.slots.size() && texCache.slots[slot].inUse && texCache.slots[slot].image.view != VK_NULL_HANDLE) {
+					const bool volume = (prog.samplers[i].dim == 3u);
+					const uint32_t slot = volume ? in.texUnitVolumeSlots[unit] : in.texUnitSlots[unit];
+					const VkImageView view = (slot >= texCache.slots.size()) ? VK_NULL_HANDLE
+						: (texCache.slots[slot].image.view != VK_NULL_HANDLE) ? texCache.slots[slot].image.view : texCache.slots[slot].externalView;
+					if (view != VK_NULL_HANDLE && texCache.slots[slot].inUse
+					 && (texCache.slots[slot].image.layerCount == 6u) == (prog.samplers[i].dim == 2u)
+					 && (texCache.slots[slot].image.depth > 1u) == volume) {
 						const auto& ent = texCache.slots[slot];
-						VkSampler samp = ent.nearest
-							? (ent.clampEdge ? texCache.nearestClampSampler : texCache.nearestRepeatSampler)
-							: (ent.useMipmaps
-								? (ent.clampEdge ? texCache.linearClampSampler : texCache.linearRepeatSampler)
-								: (ent.clampEdge ? texCache.linearClampNoMipSampler : texCache.linearRepeatNoMipSampler));
-						imgInfos[i] = { samp ? samp : fallbackSamp, ent.image.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+						const VkSampler samp = texCache.SamplerForGLDraw(ent);
+						imgInfos[i] = { samp ? samp : fallbackSamp, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 					}
 				}
 			}
@@ -2868,6 +3239,10 @@ VkPipeline VkGL4Runtime::GetOrCreatePipeline(const VkContext& ctx, Program& prog
 	stages[stageCount].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
 	stages[stageCount].module = prog.fragMod;
 	stages[stageCount].pName = "main";
+	const VkBool32 clampOutput = (key.clampOutput != 0u) ? VK_TRUE : VK_FALSE;
+	const VkSpecializationMapEntry clampEntry{ 0u, 0u, sizeof(clampOutput) };
+	const VkSpecializationInfo clampSpec{ 1u, &clampEntry, sizeof(clampOutput), &clampOutput };
+	stages[stageCount].pSpecializationInfo = &clampSpec;
 	++stageCount;
 
 	VkVertexInputBindingDescription vBinds[4]{};
@@ -2942,6 +3317,8 @@ VkPipeline VkGL4Runtime::GetOrCreatePipeline(const VkContext& ctx, Program& prog
 	cbAtt.dstAlphaBlendFactor = static_cast<VkBlendFactor>(key.dstAlphaBlend);
 	cbAtt.alphaBlendOp        = static_cast<VkBlendOp>(key.blendOpAlpha);
 	cbAtt.colorWriteMask      = static_cast<VkColorComponentFlags>(key.colorWriteMask);
+	if (key.screenTarget != 0u)
+		TrackUiCoverage(cbAtt);
 
 	VkPipelineColorBlendStateCreateInfo cb{ VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
 	cb.attachmentCount = 1;
@@ -3003,7 +3380,8 @@ void VkGL4Runtime::RecordDraw(
 	VkFormat colorFormat,
 	VkFormat depthFormat,
 	VkExtent2D targetExtent,
-	bool isOffscreenFbo
+	bool isOffscreenFbo,
+	bool clampOutput
 )
 {
 	if (!initialized || drawIdx < 0 || static_cast<size_t>(drawIdx) >= queuedDraws.size())
@@ -3016,6 +3394,7 @@ void VkGL4Runtime::RecordDraw(
 	VkGL4PipelineKey key = qd.pipeKey;
 	key.colorFormat = static_cast<uint32_t>(colorFormat);
 	key.depthFormat = static_cast<uint32_t>(depthFormat);
+	key.clampOutput = clampOutput ? 1u : 0u;
 	if (isOffscreenFbo) {
 		// Positive-height Vulkan offscreen FBO viewport inverts winding vs OpenGL
 		if (key.cullMode != static_cast<uint8_t>(VK_CULL_MODE_NONE)) {
@@ -3027,6 +3406,7 @@ void VkGL4Runtime::RecordDraw(
 		}
 	} else {
 		// Screen pass uses negative-height Vulkan viewport (VK_KHR_maintenance1), which preserves GL winding!
+		key.screenTarget = 1u;
 	}
 
 	VkPipeline pipe = GetOrCreatePipeline(ctx, pit->second, key);

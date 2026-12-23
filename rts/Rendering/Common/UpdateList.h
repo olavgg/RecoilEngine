@@ -5,6 +5,7 @@
 #include <optional>
 #include <vector>
 #include <algorithm>
+#include <cstring>
 
 #include "System/SafeUtil.h"
 #include "System/creg/creg_cond.h"
@@ -33,7 +34,7 @@ public:
 		SetTrueValue();
 	}
 
-	void SetTrueValue(ValueT val = ValueT{ 1 }) { TypedTrue = val; }
+	void SetTrueValue(ValueT val = ValueT{ 1 });
 
 	size_t Size() const { return updateList.size(); }
 	size_t Capacity() const { return updateList.capacity(); }
@@ -41,6 +42,7 @@ public:
 
 	void Trim(size_t newLessThanOrEqualSize);
 	void Resize(size_t newSize) { updateList.resize(newSize); SetNeedUpdateAll(); }
+	void Extend(size_t newSize); // only the added elements need an update
 	void Reserve(size_t reservedSize) { updateList.reserve(reservedSize); }
 	void Clear() { *this = std::move(UpdateList()); }
 
@@ -66,6 +68,23 @@ public:
 	std::optional<IteratorPair> GetNext(const std::optional<IteratorPair>& prev = std::nullopt);
 	std::pair<size_t, size_t> GetOffsetAndSize(const ConstIteratorPair& it) const;
 	std::pair<size_t, size_t> GetOffsetAndSize(const IteratorPair& it);
+
+	// Calls func(first, count) for the elements that were set to update and not decremented yet
+	template<typename TFunc>
+	void ForEachUpdated(TFunc&& func) const {
+		if (!changed)
+			return;
+		const ValueT* const begin = updateList.data();
+		const ValueT* const end = begin + updateList.size();
+		const auto findNext = [&](const ValueT* from) {
+			return (from != end) ? static_cast<const ValueT*>(std::memchr(from, TypedTrue, end - from)) : nullptr;
+		};
+		for (const ValueT* first = findNext(begin); first != nullptr; ) {
+			const ValueT* last = std::find_if(first, end, [this](ValueT v) { return v != TypedTrue; });
+			func(static_cast<size_t>(first - begin), static_cast<size_t>(last - first));
+			first = findNext(last);
+		}
+	}
 private:
 	ValueT TypedTrue;
 	static constexpr ValueT TypedFalse = ValueT{ 0 };

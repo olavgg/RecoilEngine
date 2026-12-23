@@ -28,46 +28,21 @@ layout(set = 1, binding = 0) uniform FrameUBOBinding { FrameUBOData ubo; };
 layout(std430, set = 1, binding = 3) readonly buffer TerrainSquareBuf { uint squareTexSlots[]; };
 layout(set = 1, binding = 4) uniform sampler2D uShadowMap;
 layout(std430, set = 1, binding = 12) readonly buffer DynLightBuf { DynamicLight dynamicLights[]; };
+#ifndef PLAIN_SURFACE
 #include "vk_ntc_eval.glsl"
+#endif
 
 layout(location = 0) in vec3 inWorldPos;
-layout(location = 1) in vec2 inMapUV;
-layout(location = 2) in vec4 inCurrClip;
-layout(location = 3) in vec4 inPrevClip;
-layout(location = 4) in vec3 inNormal;
+layout(location = 1) in vec3 inNormal;
 
 layout(location = 0) out vec4 outHdr;
 layout(location = 1) out vec4 outAlbedoRough;
 layout(location = 2) out vec4 outNormalMetal;
+#ifdef MOTION_VECTORS
 layout(location = 3) out vec2 outMotion;
+#endif
 
 const float SMF_INTENSITY_MULT = 210.0 / 255.0;
-
-float SampleShadowMapPCF(vec3 wp, float NdotL) {
-	vec4 sc = ubo.shadowViewProj * vec4(wp, 1.0);
-	vec3 proj = sc.xyz / max(sc.w, 1e-6);
-	vec2 uv = proj.xy * 0.5 + 0.5;
-	if (uv.x <= 0.001 || uv.x >= 0.999 || uv.y <= 0.001 || uv.y >= 0.999 || proj.z <= 0.0 || proj.z >= 1.0)
-		return 1.0;
-
-	// Fast 4-tap rotated Poisson PCF (2.25x fewer shadow fetches than 9-tap with smooth penumbra!)
-	float bias = max(0.00022, 0.00110 * (1.0 - NdotL));
-	vec2 texelSize = 1.0 / vec2(textureSize(uShadowMap, 0));
-	float ang = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
-	float sA = sin(ang), cA = cos(ang);
-	mat2 rot = mat2(cA, -sA, sA, cA);
-
-	const vec2 poisson4[4] = vec2[4](
-		vec2(-0.62, -0.45), vec2( 0.58, -0.52),
-		vec2(-0.48,  0.64), vec2( 0.65,  0.42)
-	);
-	float sum = 0.0;
-	for (int i = 0; i < 4; ++i) {
-		vec2 off = (rot * poisson4[i]) * (texelSize * 1.35);
-		sum += (proj.z - bias <= texture(uShadowMap, uv + off).r) ? 1.0 : 0.0;
-	}
-	return sum * 0.25;
-}
 
 // Compute crisp full-resolution per-pixel heightmap normal aligned to Spring's exact (mapx+1 x mapy+1) texel centers
 vec3 ComputeHeightmapNormal(vec2 mapUV) {
@@ -84,15 +59,27 @@ vec3 ComputeHeightmapNormal(vec2 mapUV) {
 	return normalize(vec3((hL - hR) / max(dx, 1.0), 1.0, (hD - hU) / max(dz, 1.0)));
 }
 
+// Maps with holes (voidGround, voidWater) use their own pipelines, so that the others keep early depth writes
+layout(constant_id = 0) const bool TERRAIN_HAS_HOLES = false;
+layout(constant_id = 2) const bool WATER_CLIP = true; // for the views that have a waterClipPlane
+
 void main() {
-	if (ubo.waterClipPlane.y > 0.5 && dot(vec4(inWorldPos, 1.0), ubo.waterClipPlane) < 0.0)
+	if (WATER_CLIP && ubo.waterClipPlane.y > 0.5 && dot(vec4(inWorldPos, 1.0), ubo.waterClipPlane) < 0.0)
 		discard;
 
-	uint flags = ubo.featureFlags.x;
+	uint flags = ubo.featureFlags.x & ~FLAGS_LEFT_OUT;
 
 	// 1. Reuse vertex-interpolated heightmap normal (saves 4 R32F fetches per 1080p terrain pixel = 8M fetches/frame!)
-	vec2 mapUV = inMapUV;
+	vec2 mapUV = inWorldPos.xz / ubo.mapSize.xy;
 	vec3 N = normalize(inNormal);
+	// Patches may drop vertices from 1500 elmos on (vk_terrain.task), and with them the normals, which would make
+	// slope lighting jump on every LOD switch while zooming. SMFFragProg.glsl reads them from this texture, too.
+	float lodNormalW = smoothstep(1100.0, 1400.0, length(inWorldPos - ubo.cameraPos.xyz));
+	if (lodNormalW > 0.0 && ubo.mapTexSlots0.x >= 4u && ubo.waterClipPlane.y < 0.5) {
+		vec2 numQuads = ubo.mapSize.xy * 0.125;
+		vec2 texNormal = textureLod(uBindlessTex[nonuniformEXT(ubo.mapTexSlots0.x)], (mapUV * numQuads + 0.5) / (numQuads + 1.0), 0.0).rg;
+		N = normalize(mix(N, vec3(texNormal.x, sqrt(max(1.0 - dot(texNormal, texNormal), 0.0)), texNormal.y), lodNormalW));
+	}
 	vec3 tTangent = normalize(cross(N, vec3(-1.0, 0.0, 0.0)));
 	vec3 sTangent = cross(N, tTangent);
 	mat3 stnMatrix = mat3(sTangent, tTangent, N);
@@ -142,11 +129,23 @@ void main() {
 	uint flatIdx = sqIdx.y * uint(nX) + sqIdx.x;
 
 	uint diffuseEntry = (flatIdx < ubo.mapTexSlots1.w) ? squareTexSlots[flatIdx] : ubo.featureFlags.w;
-	vec3 diffuseCol;
-	if ((diffuseEntry & 0x80000000u) != 0u) {
-		diffuseCol = EvalNeuralTextureGrad(diffuseEntry & 0x7FFFFFFFu, localUV, sqDdx, sqDdy).rgb;
-	} else {
-		diffuseCol = textureGrad(uBindlessTex[nonuniformEXT(diffuseEntry)], localUV, sqDdx, sqDdy).rgb;
+#ifdef PLAIN_SURFACE
+	vec4 diffuseTexel = textureGrad(uBindlessTex[nonuniformEXT(diffuseEntry)], localUV, sqDdx, sqDdy);
+#else
+	vec4 diffuseTexel = ((diffuseEntry & 0x80000000u) != 0u)
+		? EvalNeuralTextureGrad(diffuseEntry & 0x7FFFFFFFu, localUV, sqDdx, sqDdy)
+		: textureGrad(uBindlessTex[nonuniformEXT(diffuseEntry)], localUV, sqDdx, sqDdy);
+#endif
+	if (TERRAIN_HAS_HOLES) {
+		// voidGround takes precedence, as in SMFFragProg.glsl; the water reflection pass keeps the seabed
+		bool isHole = (ubo.voidParams.x > 0.5)
+			? (diffuseTexel.a <= ubo.voidParams.z)
+			: (ubo.voidParams.y > 0.5 && inWorldPos.y < 0.0 && ubo.waterClipPlane.y == 0.0);
+		if (isHole)
+			discard;
+	}
+	vec3 diffuseCol = diffuseTexel.rgb;
+	if ((diffuseEntry & 0x80000000u) == 0u) {
 		if ((flags & VK_FLAG_NEURAL_SUPERDET) != 0u) {
 			vec2 texSz = vec2(textureSize(uBindlessTex[nonuniformEXT(diffuseEntry)], 0));
 			vec2 invTex = 1.0 / max(texSz, vec2(1.0));
@@ -178,7 +177,6 @@ void main() {
 	}
 
 	// 4. SSMF 4-channel Detail Normal Splatting OR legacy monochrome detail splat (exact SMFFragProg.glsl!)
-	float detailMipBias = mipBias - 0.65;
 	vec2 edgeDist = min(canonXZ, max(ubo.mapSize.xy - canonXZ, vec2(0.0)));
 	float borderDetailFade = smoothstep(0.0, 24.0, min(edgeDist.x, edgeDist.y));
 	vec3 detailMod = vec3(0.0);
@@ -188,13 +186,13 @@ void main() {
 
 		vec4 sn = vec4(0.0);
 		if (splatCofac.r > 0.001)
-			sn += (texture(uBindlessTex[nonuniformEXT(ubo.mapTexSlots2.x)], canonXZ * ubo.splatScales.x, detailMipBias) * 2.0 - 1.0) * splatCofac.r;
+			sn += (texture(uBindlessTex[nonuniformEXT(ubo.mapTexSlots2.x)], canonXZ * ubo.splatScales.x, mipBias) * 2.0 - 1.0) * splatCofac.r;
 		if (splatCofac.g > 0.001)
-			sn += (texture(uBindlessTex[nonuniformEXT(ubo.mapTexSlots2.y)], canonXZ * ubo.splatScales.y, detailMipBias) * 2.0 - 1.0) * splatCofac.g;
+			sn += (texture(uBindlessTex[nonuniformEXT(ubo.mapTexSlots2.y)], canonXZ * ubo.splatScales.y, mipBias) * 2.0 - 1.0) * splatCofac.g;
 		if (splatCofac.b > 0.001)
-			sn += (texture(uBindlessTex[nonuniformEXT(ubo.mapTexSlots2.z)], canonXZ * ubo.splatScales.z, detailMipBias) * 2.0 - 1.0) * splatCofac.b;
+			sn += (texture(uBindlessTex[nonuniformEXT(ubo.mapTexSlots2.z)], canonXZ * ubo.splatScales.z, mipBias) * 2.0 - 1.0) * splatCofac.b;
 		if (splatCofac.a > 0.001)
-			sn += (texture(uBindlessTex[nonuniformEXT(ubo.mapTexSlots2.w)], canonXZ * ubo.splatScales.w, detailMipBias) * 2.0 - 1.0) * splatCofac.a;
+			sn += (texture(uBindlessTex[nonuniformEXT(ubo.mapTexSlots2.w)], canonXZ * ubo.splatScales.w, mipBias) * 2.0 - 1.0) * splatCofac.a;
 
 		sn.xy *= 1.35;
 		sn.y = max(sn.y, 0.01);
@@ -207,13 +205,13 @@ void main() {
 	} else if ((flags & VK_FLAG_HAS_SPLAT) != 0u) {
 		vec4 splatDistr = texture(uBindlessTex[nonuniformEXT(ubo.mapTexSlots1.x)], mapUV);
 		uint splatSlot = ubo.mapTexSlots1.y;
-		float d0 = texture(uBindlessTex[nonuniformEXT(splatSlot)], canonXZ * ubo.splatScales.x, detailMipBias).r * 2.0 - 1.0;
-		float d1 = texture(uBindlessTex[nonuniformEXT(splatSlot)], canonXZ * ubo.splatScales.y, detailMipBias).g * 2.0 - 1.0;
-		float d2 = texture(uBindlessTex[nonuniformEXT(splatSlot)], canonXZ * ubo.splatScales.z, detailMipBias).b * 2.0 - 1.0;
-		float d3 = texture(uBindlessTex[nonuniformEXT(splatSlot)], canonXZ * ubo.splatScales.w, detailMipBias).a * 2.0 - 1.0;
+		float d0 = texture(uBindlessTex[nonuniformEXT(splatSlot)], canonXZ * ubo.splatScales.x, mipBias).r * 2.0 - 1.0;
+		float d1 = texture(uBindlessTex[nonuniformEXT(splatSlot)], canonXZ * ubo.splatScales.y, mipBias).g * 2.0 - 1.0;
+		float d2 = texture(uBindlessTex[nonuniformEXT(splatSlot)], canonXZ * ubo.splatScales.z, mipBias).b * 2.0 - 1.0;
+		float d3 = texture(uBindlessTex[nonuniformEXT(splatSlot)], canonXZ * ubo.splatScales.w, mipBias).a * 2.0 - 1.0;
 		detailMod = vec3(clamp(dot(vec4(d0, d1, d2, d3) * ubo.splatMults, splatDistr) * 1.35, -1.0, 1.0));
 	} else if (ubo.mapTexSlots0.y >= 4u) {
-		vec3 det = texture(uBindlessTex[nonuniformEXT(ubo.mapTexSlots0.y)], canonXZ * 0.02, detailMipBias).rgb;
+		vec3 det = texture(uBindlessTex[nonuniformEXT(ubo.mapTexSlots0.y)], canonXZ * 0.02, mipBias).rgb;
 		detailMod = clamp((det * 2.0 - 1.0) * 1.35, vec3(-1.0), vec3(1.0));
 	}
 
@@ -244,15 +242,15 @@ void main() {
 	float NdotL = clamp(dot(N, L), 0.0, 1.0);
 	float HdotN = clamp(dot(N, H), 0.001, 1.0);
 
-	// 8. Crisp 4096x4096 9-tap PCF shadows (terrain + units!) + High POM crevice self-shadowing
-	// Offset along unperturbed geometric heightmap normal to prevent grazing-cliff shadow acne
+	// 8. Shadows. The terrain casts its own with an offset, so that it doesn't need a bias here.
 	float shadow = 1.0;
+	vec3 smokeShadow = vec3(1.0);
 	if ((flags & VK_FLAG_USE_SHADOWMAP) != 0u) {
-		float geomNdotL = clamp(dot(geomN, L), 0.0, 1.0);
-		float nOff = mix(5.0, 1.4, geomNdotL);
-		shadow = SampleShadowMapPCF(inWorldPos + geomN * nOff, geomNdotL);
+		shadow = SampleShadowMap(uShadowMap, ubo.shadowViewProj, inWorldPos, 0.0);
+		if (ubo.smokeShadow.x != 0u)
+			smokeShadow = SampleSmokeShadow(uBindlessTex[nonuniformEXT(ubo.smokeShadow.x)], ubo.shadowViewProj, inWorldPos);
 	}
-	float shadowMult = mix(1.0, shadow, ubo.sunDiffuseMap.a);
+	vec3 shadowMult = mix(vec3(1.0), shadow * smokeShadow, ubo.sunDiffuseMap.a);
 
 	// Exact SMFFragProg.glsl lighting (including SMF_INTENSITY_MULT = 210/255 & exact underwater absorption!)
 	vec3 directLight = (ubo.sunAmbientMap.rgb + ubo.sunDiffuseMap.rgb * (NdotL * shadowMult)) * SMF_INTENSITY_MULT;
@@ -289,42 +287,19 @@ void main() {
 		litColor += specInt;
 	}
 
-	// Standard Vulkan dynamic lights (Commander spotlight & volumetric beam cone) when PT+RecoilLights is inactive
-	vec3 spotVolBeam = vec3(0.0);
-	if ((flags & VK_FLAG_RTX_PATHTRACING) == 0u || (flags & VK_FLAG_RECOILLIGHTS) == 0u) {
+	// Lights for path tracing without RecoilLights. Without path tracing gfx_deferred_rendering_GL4.lua draws them.
+	if ((flags & (VK_FLAG_RTX_PATHTRACING | VK_FLAG_RECOILLIGHTS)) == VK_FLAG_RTX_PATHTRACING) {
 		uint nLights = min(uint(ubo.nanoParams4.w + 0.5), 64u);
-		if (nLights > 0u) {
-			uint nSpots = min((ubo.waterTexSlots2.z >> 24u) & 0xFFu, nLights);
-			bool doVolSpot = ((flags & VK_FLAG_RTX_PATHTRACING) == 0u) && (nSpots > 0u);
-			vec3 dynAccum = vec3(0.0);
-			float camDist = 0.0;
-			vec3 rayDir = vec3(0.0);
-			if (doVolSpot) {
-				vec3 camToP = inWorldPos - ubo.cameraPos.xyz;
-				camDist = length(camToP);
-				rayDir = camToP / max(camDist, 1e-4);
+		for (uint li = 0u; li < nLights; ++li) {
+			vec4 pr = dynamicLights[li].posRadius;
+			vec3 toL = pr.xyz - inWorldPos;
+			if (dynamicLights[li].dirSpot.w < -1e-4 || dot(toL, toL) < pr.w * pr.w) {
+				vec3 lDiff, lSpec;
+				EvalDynamicLightAnalytic(dynamicLights[li], inWorldPos, N, V, roughness, lDiff, lSpec);
+				litColor += albedo * lDiff + lSpec * (1.0 - roughness) * 0.15;
 			}
-			for (uint li = 0u; li < nLights; ++li) {
-				vec4 pr = dynamicLights[li].posRadius;
-				vec4 ds = dynamicLights[li].dirSpot;
-				bool inRange = (ds.w < -1e-4);
-				if (!inRange) {
-					vec3 toL = pr.xyz - inWorldPos;
-					inRange = (dot(toL, toL) < pr.w * pr.w);
-				}
-				if (inRange) {
-					vec3 lDiff, lSpec;
-					EvalDynamicLightAnalytic(dynamicLights[li], inWorldPos, N, V, roughness, lDiff, lSpec);
-					dynAccum += albedo * lDiff + lSpec * (1.0 - roughness) * 0.15;
-				}
-				if (doVolSpot && li < nSpots && ds.w > 1e-4) {
-					spotVolBeam += EvalSpotConeVolumetric(dynamicLights[li], ubo.cameraPos.xyz, rayDir, camDist);
-				}
-			}
-			litColor += dynAccum;
 		}
 	}
-	litColor += spotVolBeam;
 
 	// Distance fog (applied after RTX passes when RTX is active, or inline when raster-only)
 	if (ubo.fogColor.a > 0.5 && ((flags & (VK_FLAG_RTX_SHADOWS | VK_FLAG_RTX_GI | VK_FLAG_RTX_PATHTRACING)) == 0u)) {
@@ -337,5 +312,7 @@ void main() {
 	outAlbedoRough = vec4(albedo, roughness);
 	// Negative w (< -0.5) marks terrain AND carries exact ShadowMap sun visibility for ground/explosion decals!
 	outNormalMetal = vec4(N, -1.0 - clamp(shadow, 0.0, 1.0));
-	outMotion = ComputeMotionVector(inCurrClip, inPrevClip);
+#ifdef MOTION_VECTORS
+	outMotion = ComputeMotionVector(ubo.unjitteredViewProj * vec4(inWorldPos, 1.0), ubo.prevViewProj * vec4(inWorldPos, 1.0));
+#endif
 }

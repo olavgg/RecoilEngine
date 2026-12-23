@@ -47,7 +47,9 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -73,9 +75,24 @@ struct VkGL4SamplerBinding {
 	std::string name;
 	uint32_t binding = 0; // set=2, binding=0..15
 	uint32_t texUnit = 0; // GL texture unit assigned via glUniform1i
-	uint8_t dim = 0;      // 0=2D, 1=2DArray, 2=Cube
+	uint8_t dim = 0;      // 0=2D, 1=2DArray, 2=Cube, 3=3D
 	bool isShadow = false;
 };
+
+// Makes the alpha written to the on-screen UI layer track how much of the world the UI hides, which the HDR
+// composite relies on. OpenGL's usual blend functions store alpha squared, and count additive glow as cover.
+inline void TrackUiCoverage(VkPipelineColorBlendAttachmentState& att) {
+	if (att.blendEnable == VK_FALSE || att.colorBlendOp != VK_BLEND_OP_ADD || att.alphaBlendOp != VK_BLEND_OP_ADD)
+		return;
+	const bool srcScaled = (att.srcColorBlendFactor == VK_BLEND_FACTOR_SRC_ALPHA);
+	if (att.dstColorBlendFactor == VK_BLEND_FACTOR_ONE && (srcScaled || att.srcColorBlendFactor == VK_BLEND_FACTOR_ONE)) {
+		att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+		att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+	} else if (srcScaled && att.dstColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
+			&& att.srcAlphaBlendFactor == VK_BLEND_FACTOR_SRC_ALPHA && att.dstAlphaBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA) {
+		att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+	}
+}
 
 struct VkGL4VertexAttrKey {
 	uint8_t location = 0;
@@ -117,11 +134,15 @@ struct VkGL4PipelineKey {
 	uint8_t numBindings = 0;
 	uint8_t numAttribs = 0;
 	uint8_t primitiveRestartEnable = 0;
+	uint8_t screenTarget = 0; // 1 = draws into the on-screen UI layer
+	uint8_t clampOutput = 0;  // 1 = floating-point target that has to behave like OpenGL's fixed-point one
+	uint8_t pad[2]{};         // keys are compared bytewise, no implicit padding allowed
 	uint16_t bindingStride[4]{};
 	uint8_t bindingRate[4]{};
 	VkGL4VertexAttrKey attribs[16]{};
 
 	bool operator==(const VkGL4PipelineKey& o) const {
+		static_assert(std::has_unique_object_representations_v<VkGL4PipelineKey>);
 		return std::memcmp(this, &o, sizeof(VkGL4PipelineKey)) == 0;
 	}
 };
@@ -139,8 +160,12 @@ struct VkGL4PipelineKeyHash {
 };
 
 struct VkGL4BufferRef {
+	static constexpr size_t LARGE_SIZE = 512u * 1024u; // from here on a buffer keeps its own VkBuffer between frames
+	static constexpr size_t CHUNK_SIZE = 16u * 1024u;
+
 	uint32_t glBufId = 0;
 	uint64_t version = 0;
+	const uint64_t* chunkVersions = nullptr; // the version that last wrote to each chunk, for large buffers
 	const void* cpuData = nullptr;
 	uint32_t cpuSize = 0;
 	uint32_t rangeOffset = 0;
@@ -175,10 +200,15 @@ struct VkGL4DrawInput {
 
 	// Texture bindless slots for GL texture units 0..15
 	uint32_t texUnitSlots[16]{};
+	uint32_t texUnitVolumeSlots[16]{}; // GL_TEXTURE_3D bindings of the same units
 
 	// Depth buffer snapshot view & bitmask of GL texture units binding depth textures
 	VkImageView depthCopyView = VK_NULL_HANDLE;
 	uint16_t depthUnitMask = 0;
+
+	// Same for units binding $map_gbuffer_zvaltex, which must not contain models
+	VkImageView mapDepthView = VK_NULL_HANDLE;
+	uint16_t mapDepthUnitMask = 0;
 
 	// Shadow map view & bitmask of GL texture units binding $shadow
 	VkImageView shadowMapView = VK_NULL_HANDLE;
@@ -238,6 +268,29 @@ struct VkGL4Runtime {
 	static constexpr uint32_t MAX_DESC_SETS_PER_FRAME = 6144u;
 	static constexpr int32_t SAMPLER_LOC_BASE = 10000;
 
+	// Vertex inputs of compatibility-profile shaders, at the generic locations NVIDIA's OpenGL driver aliases them to
+	static constexpr uint32_t COMPAT_LOC_VERTEX = 0u;
+	static constexpr uint32_t COMPAT_LOC_COLOR = 3u;
+	static constexpr uint32_t COMPAT_LOC_TEXCOORD0 = 8u;
+	static constexpr uint32_t COMPAT_LOC_TEXCOORD1 = 9u;
+	static constexpr uint32_t MAX_COMPAT_TEXCOORDS = 8u;
+
+	struct CompatMatrix {
+		const char* glName;
+		const char* uniform;
+		bool projection, modelView, inverse;
+	};
+	static constexpr CompatMatrix COMPAT_MATRICES[] = {
+		{ "gl_ModelViewProjectionMatrix",        "_vk_gl_ModelViewProjectionMatrix",        true,  true,  false },
+		{ "gl_ModelViewMatrix",                  "_vk_gl_ModelViewMatrix",                  false, true,  false },
+		{ "gl_ProjectionMatrix",                 "_vk_gl_ProjectionMatrix",                 true,  false, false },
+		{ "gl_ModelViewProjectionMatrixInverse", "_vk_gl_ModelViewProjectionMatrixInverse", true,  true,  true },
+		{ "gl_ModelViewMatrixInverse",           "_vk_gl_ModelViewMatrixInverse",           false, true,  true },
+		{ "gl_ProjectionMatrixInverse",          "_vk_gl_ProjectionMatrixInverse",          true,  false, true },
+	};
+	static constexpr const char* COMPAT_TEXTURE_MATRIX = "_vk_gl_TextureMatrix0";
+	static constexpr const char* COMPAT_POINT_SPRITE = "_vk_gl_PointSprite";
+
 	struct Program {
 		uint32_t id = 0;
 		VkShaderModule vertMod = VK_NULL_HANDLE;
@@ -259,6 +312,11 @@ struct VkGL4Runtime {
 		uint32_t ssboMask = 0;
 		uint32_t samplerMask = 0;
 
+		uint32_t compatInputs = 0; // bitmask of COMPAT_LOC_* inputs the vertex stage reads
+		int32_t compatMatrixLocs[std::size(COMPAT_MATRICES)]{};
+		int32_t compatTexMatrixLoc = -1;
+		int32_t compatPointSpriteLoc = -1;
+
 		std::unordered_map<VkGL4PipelineKey, VkPipeline, VkGL4PipelineKeyHash> pipelines;
 	};
 
@@ -270,6 +328,7 @@ struct VkGL4Runtime {
 
 	struct StaticBufEntry {
 		VkBufferObj buf{};
+		uint32_t glBufId = 0; // whose contents it holds
 		uint64_t version = 0;
 		uint32_t size = 0;
 	};
@@ -347,14 +406,17 @@ struct VkGL4Runtime {
 
 	std::unordered_map<uint64_t, RingSlice> frameBufCache;
 	std::unordered_map<uint32_t, StaticBufEntry> staticBufs;
+	std::unordered_map<uint32_t, std::pair<uint64_t, uint64_t>> bufferVersions; // version and the frame it was first seen in, by OpenGL id
+	uint64_t frameNumber = 0;
 	std::unordered_map<uint32_t, Program> programs;
 	std::vector<QueuedDraw> queuedDraws;
+	std::vector<uint32_t> retiredPrograms; // deleted while draws were queued with them
 
 	// Deferred cleanup of deleted programs and replaced static buffers (retired after MAX_FRAMES_IN_FLIGHT fence waits)
 	std::vector<VkPipeline> deferredPipelines[MAX_FRAMES_IN_FLIGHT];
 	std::vector<VkShaderModule> deferredModules[MAX_FRAMES_IN_FLIGHT];
-	std::vector<VkBufferObj> deferredBuffers[MAX_FRAMES_IN_FLIGHT];
-	std::vector<VkBufferObj> freeLargeBufs;
+	std::vector<StaticBufEntry> deferredBuffers[MAX_FRAMES_IN_FLIGHT];
+	std::vector<StaticBufEntry> freeLargeBufs;
 
 	bool Init(const VkContext& ctx);
 	void Destroy(const VkContext& ctx);
@@ -362,13 +424,15 @@ struct VkGL4Runtime {
 
 	void BeginFrame(const VkContext& ctx, uint32_t frameIdx);
 
-	// Compiles & links a GL4 program (VS + optional GS + FS) into Vulkan SPIR-V modules
+	// Compiles & links a GLSL program of any version (optional VS + optional GS + FS) into Vulkan SPIR-V modules.
+	// attribLocs holds the glBindAttribLocation requests and receives the location of every named vertex input.
 	bool LinkProgram(
 		const VkContext& ctx,
 		uint32_t progId,
 		const std::string& vertSrc,
 		const std::string& geomSrc,
 		const std::string& fragSrc,
+		std::unordered_map<std::string, int32_t>& attribLocs,
 		std::string& outLog
 	);
 	void DeleteProgram(const VkContext& ctx, uint32_t progId);
@@ -378,13 +442,15 @@ struct VkGL4Runtime {
 	// Uniform reflection & updates
 	int32_t GetUniformLocation(uint32_t progId, const char* name) const;
 	uint32_t GetActiveUniformCount(uint32_t progId) const;
+	uint32_t GetSampledUnits(uint32_t progId) const; // bitmask of the texture units its samplers read
 	uint32_t GetActiveUniformMaxLength(uint32_t progId) const;
 	bool GetActiveUniform(uint32_t progId, uint32_t index, int32_t bufSize, int32_t* outLen, int32_t* outSize, uint32_t* outType, char* outName) const;
 	void SetUniformFloat(uint32_t progId, int32_t loc, int comps, int count, const float* vals);
 	void SetUniformInt(uint32_t progId, int32_t loc, int comps, int count, const int32_t* vals);
 	void SetUniformUInt(uint32_t progId, int32_t loc, int comps, int count, const uint32_t* vals);
 	void SetUniformMatrix(uint32_t progId, int32_t loc, int dim, int count, bool transpose, const float* vals);
-	void SetCompatMvp(uint32_t progId, const float* mvp16);
+	uint32_t GetCompatInputs(uint32_t progId) const;
+	void SetCompatState(uint32_t progId, const float* modelView, const float* projection, const float* texture, bool pointSprite);
 
 	// Snapshots all draw state/buffers/descriptors into the current frame's ring buffer.
 	// Returns index into queuedDraws (>= 0) or -1 if skipped/failed.
@@ -402,7 +468,8 @@ struct VkGL4Runtime {
 		VkFormat colorFormat,
 		VkFormat depthFormat,
 		VkExtent2D targetExtent,
-		bool isOffscreenFbo
+		bool isOffscreenFbo,
+		bool clampOutput = false
 	);
 
 private:
@@ -411,6 +478,7 @@ private:
 	bool PreprocessGLSL(const std::string& src, int shadercKind, std::string& outPreprocessed, std::string& outErr);
 	bool CompileGLSLToSpv(const std::string& glsl, int shadercKind, const char* tag, std::vector<uint32_t>& outSpv, std::string& outErr);
 	VkDeviceSize AllocRing(VkDeviceSize size, VkDeviceSize align);
+	bool IsUnchangedForLong(const VkGL4BufferRef& ref);
 	RingSlice UploadOrReuseBuffer(const VkContext& ctx, const VkGL4BufferRef& ref, VkDeviceSize align);
 	VkPipeline GetOrCreatePipeline(const VkContext& ctx, Program& prog, const VkGL4PipelineKey& key);
 };

@@ -17,10 +17,11 @@ shared vec3  sMaxP[64];
 shared float sMaxDist[64];
 shared uint  sHasGeom[64];
 
-shared uint sSurfCount;
-shared uint sVolCount;
-shared uint sSurfIndices[64];
-shared uint sVolIndices[12];
+// One bit per light. An overfull tile is filled from the lowest bit up, so it keeps the same lights every frame
+// instead of whichever thread got there first, which made the whole 16x16 tile flicker.
+const uint LIGHT_WORDS = 64u;
+shared uint sSurfMask[LIGHT_WORDS];
+shared uint sVolMask[LIGHT_WORDS];
 
 void main() {
 	ivec2 res = ivec2(ubo.renderParams.xy);
@@ -31,10 +32,8 @@ void main() {
 		return;
 
 	uint tid = gl_LocalInvocationIndex;
-	if (tid == 0u) {
-		sSurfCount = 0u;
-		sVolCount  = 0u;
-	}
+	sSurfMask[tid] = 0u;
+	sVolMask[tid]  = 0u;
 
 	// Each of the 64 threads inspects a 2x2 pixel block inside the 16x16 tile to build the exact world-space AABB
 	ivec2 basePx = ivec2(tileCoord * 16u) + ivec2(gl_LocalInvocationID.xy * 2u);
@@ -165,12 +164,8 @@ void main() {
 			}
 		}
 
-		if (surfHit) {
-			uint slot = atomicAdd(sSurfCount, 1u);
-			if (slot < 64u) {
-				sSurfIndices[slot] = li;
-			}
-		}
+		if (surfHit)
+			atomicOr(sSurfMask[li >> 5u], 1u << (li & 31u));
 
 		// Volumetric frustum test: catches lights illuminating the air between camera and tile!
 		if (pa.z > 0.02 && volMaxDist > 30.0) {
@@ -181,31 +176,27 @@ void main() {
 				float clampedProj = clamp(proj, 0.0, volMaxDist);
 				vec3 rayPt = camPos + tileRayDir * clampedProj;
 				float perpDist = length(volCenter - rayPt);
-				if (perpDist < volR + clampedProj * tileConeSin) {
-					uint vslot = atomicAdd(sVolCount, 1u);
-					if (vslot < 12u) {
-						sVolIndices[vslot] = li;
-					}
-				}
+				if (perpDist < volR + clampedProj * tileConeSin)
+					atomicOr(sVolMask[li >> 5u], 1u << (li & 31u));
 			}
 		}
 	}
 
 	barrier();
 
-	uint finalSurf = min(sSurfCount, 64u);
-	uint finalVol  = min(sVolCount, 12u);
-
 	if (tid == 0u) {
-		rlTiles[tileIdx].count    = finalSurf;
-		rlTiles[tileIdx].volCount = finalVol;
+		uint surfCount = 0u;
+		uint volCount  = 0u;
+		uint numWords  = (numLights + 31u) >> 5u;
+		for (uint w = 0u; w < numWords; ++w) {
+			for (uint bits = sSurfMask[w]; bits != 0u && surfCount < 64u; bits &= bits - 1u)
+				rlTiles[tileIdx].indices[surfCount++] = (w << 5u) + uint(findLSB(bits));
+			for (uint bits = sVolMask[w]; bits != 0u && volCount < 12u; bits &= bits - 1u)
+				rlTiles[tileIdx].volIndices[volCount++] = (w << 5u) + uint(findLSB(bits));
+		}
+		rlTiles[tileIdx].count    = surfCount;
+		rlTiles[tileIdx].volCount = volCount;
 		rlTiles[tileIdx].pad0     = 0u;
 		rlTiles[tileIdx].pad1     = 0u;
-	}
-	if (tid < finalSurf) {
-		rlTiles[tileIdx].indices[tid] = sSurfIndices[tid];
-	}
-	if (tid < finalVol) {
-		rlTiles[tileIdx].volIndices[tid] = sVolIndices[tid];
 	}
 }

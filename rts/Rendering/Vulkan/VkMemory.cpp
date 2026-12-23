@@ -49,7 +49,16 @@ bool CreateBuffer(
 	VkMemoryRequirements memReq{};
 	ctx.fn.vkGetBufferMemoryRequirements(ctx.device, outBuf.buffer, &memReq);
 
+	// What the GPU reads every frame belongs in video memory when the CPU can write all of that (resizable BAR);
+	// from system memory each fetch crosses the PCIe bus
+	constexpr VkBufferUsageFlags GPU_READ_USAGE =
+		VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
+		| VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+		| VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+	const bool preferVram = ctx.hasHostVisibleVram && (usage & GPU_READ_USAGE) != 0 && (memProps & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+
 	uint32_t memType = 0;
+	uint32_t vramType = 0;
 	if (!ctx.FindMemoryType(memReq.memoryTypeBits, memProps, memType)) {
 		ctx.fn.vkDestroyBuffer(ctx.device, outBuf.buffer, nullptr);
 		outBuf = {};
@@ -66,7 +75,13 @@ bool CreateBuffer(
 	allocCi.allocationSize = memReq.size;
 	allocCi.memoryTypeIndex = memType;
 
-	if (ctx.fn.vkAllocateMemory(ctx.device, &allocCi, nullptr, &outBuf.memory) != VK_SUCCESS) {
+	bool allocated = false;
+	if (preferVram && ctx.FindMemoryType(memReq.memoryTypeBits, memProps | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, vramType)) {
+		allocCi.memoryTypeIndex = vramType;
+		allocated = (ctx.fn.vkAllocateMemory(ctx.device, &allocCi, nullptr, &outBuf.memory) == VK_SUCCESS);
+		allocCi.memoryTypeIndex = memType;
+	}
+	if (!allocated && ctx.fn.vkAllocateMemory(ctx.device, &allocCi, nullptr, &outBuf.memory) != VK_SUCCESS) {
 		ctx.fn.vkDestroyBuffer(ctx.device, outBuf.buffer, nullptr);
 		outBuf = {};
 		return false;
@@ -160,7 +175,9 @@ bool CreateImage2D(
 	VkImageAspectFlags aspect,
 	VkImageObj& outImg,
 	bool exportOpaqueFd,
-	uint32_t mipLevels
+	uint32_t mipLevels,
+	bool cube,
+	uint32_t depth
 ) {
 	outImg = {};
 	if (extent.width == 0 || extent.height == 0)
@@ -173,11 +190,12 @@ bool CreateImage2D(
 	VkImageCreateInfo imgCi{};
 	imgCi.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
 	imgCi.pNext = exportOpaqueFd ? &extImgCi : nullptr;
-	imgCi.imageType = VK_IMAGE_TYPE_2D;
+	imgCi.imageType = (depth > 1u) ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
 	imgCi.format = format;
-	imgCi.extent = { extent.width, extent.height, 1 };
+	imgCi.extent = { extent.width, extent.height, depth };
 	imgCi.mipLevels = mipLevels;
-	imgCi.arrayLayers = 1;
+	imgCi.arrayLayers = cube ? 6u : 1u;
+	imgCi.flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
 	imgCi.samples = VK_SAMPLE_COUNT_1_BIT;
 	imgCi.tiling = VK_IMAGE_TILING_OPTIMAL;
 	imgCi.usage = usage;
@@ -226,13 +244,13 @@ bool CreateImage2D(
 	VkImageViewCreateInfo viewCi{};
 	viewCi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
 	viewCi.image = outImg.image;
-	viewCi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	viewCi.viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : ((depth > 1u) ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D);
 	viewCi.format = format;
 	viewCi.subresourceRange.aspectMask = aspect;
 	viewCi.subresourceRange.baseMipLevel = 0;
 	viewCi.subresourceRange.levelCount = mipLevels;
 	viewCi.subresourceRange.baseArrayLayer = 0;
-	viewCi.subresourceRange.layerCount = 1;
+	viewCi.subresourceRange.layerCount = imgCi.arrayLayers;
 
 	if (ctx.fn.vkCreateImageView(ctx.device, &viewCi, nullptr, &outImg.view) != VK_SUCCESS) {
 		DestroyImage(ctx, outImg);
@@ -243,7 +261,8 @@ bool CreateImage2D(
 	outImg.extent = extent;
 	outImg.allocSize = memReq.size;
 	outImg.mipLevels = mipLevels;
-	outImg.layerCount = 1;
+	outImg.layerCount = imgCi.arrayLayers;
+	outImg.depth = depth;
 	outImg.exportable = exportOpaqueFd;
 	return true;
 }

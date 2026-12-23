@@ -43,6 +43,15 @@ void CSkyBox::Init(uint32_t textureID, uint32_t xsize, uint32_t ysize, bool conv
 	if (textureID == 0)
 		return;
 
+	if (convertToCM && globalRendering->IsVulkanWindow()) {
+		// the Vulkan renderer draws the sky and samples the equirectangular texture as it is
+		skyTex.SetRawTexID(textureID);
+		skyTex.SetRawSize(int2(xsize, ysize));
+		isFlat = valid = true;
+		globalRendering->drawFog = (fogStart <= 0.99f);
+		return;
+	}
+
 	if (convertToCM) {
 		auto generateMipMaps = configHandler->GetBool("CubeTexGenerateMipMaps");
 		// here textureID represents 2D texture

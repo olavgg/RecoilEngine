@@ -132,12 +132,12 @@ void Draw(bool drawAboveWater, bool drawBelowWater, bool drawReflection, bool dr
 	renderer->Draw(drawAboveWater, drawBelowWater, drawReflection, drawRefraction);
 }
 
-size_t CollectForVulkan(void* dstBuf, size_t maxInstances)
+size_t CollectForVulkan(void* dstBuf, size_t maxInstances, AABB& outBounds)
 {
 	if (renderer == nullptr)
 		return 0;
 
-	return renderer->CollectForVulkan(dstBuf, maxInstances);
+	return renderer->CollectForVulkan(dstBuf, maxInstances, outBounds);
 }
 
 void DrawOnMinimap()
@@ -734,7 +734,7 @@ void Renderer::Draw(bool drawAboveWater, bool drawBelowWater, bool drawReflectio
 	shader->Disable();
 }
 
-size_t Renderer::CollectForVulkan(void* dstBuf, size_t maxInstances)
+size_t Renderer::CollectForVulkan(void* dstBuf, size_t maxInstances, AABB& outBounds)
 {
 	ZoneScopedN("NanoParticles::CollectForVulkan");
 	if (dstBuf == nullptr || maxInstances == 0 || !GetConfig().enabled)
@@ -763,6 +763,8 @@ size_t Renderer::CollectForVulkan(void* dstBuf, size_t maxInstances)
 	};
 	auto* out = static_cast<VkNanoOut*>(dstBuf);
 	size_t idx = 0;
+	const auto& appearance = GetConfig().appearance;
+	const float maxSize = appearance.drawRadius * (1.0f + appearance.sizeVariation) * std::max(appearance.glowScale, 1.75f);
 
 	auto emit = [&](const std::vector<InstanceVertex>& src) {
 		constexpr float inv255 = 1.0f / 255.0f;
@@ -770,6 +772,14 @@ size_t Renderer::CollectForVulkan(void* dstBuf, size_t maxInstances)
 			if (idx >= total)
 				break;
 			VkNanoOut& o = out[idx++];
+			if (frame < v.frames.y) {
+				const float3 pos = v.startPos + v.velocity * std::max(frame - v.frames.z, 0.0f);
+				const float reach = maxSize + v.velocity.Length() * 2.0f;
+				if (camera->InView(pos, reach)) {
+					outBounds.AddPoint(pos - reach);
+					outBounds.AddPoint(pos + reach);
+				}
+			}
 			o.startPos[0] = v.startPos.x; o.startPos[1] = v.startPos.y; o.startPos[2] = v.startPos.z; o.startPos[3] = 0.0f;
 			o.velocity[0] = v.velocity.x; o.velocity[1] = v.velocity.y; o.velocity[2] = v.velocity.z; o.velocity[3] = 0.0f;
 			o.frames[0] = v.frames.x; o.frames[1] = v.frames.y; o.frames[2] = v.frames.z; o.frames[3] = v.frames.w;

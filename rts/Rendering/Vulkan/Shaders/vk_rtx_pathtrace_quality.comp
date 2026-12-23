@@ -29,6 +29,7 @@
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2D uBindlessTex[];
+layout(set = 0, binding = 0) uniform samplerCube uBindlessCube[];
 layout(set = 1, binding = 0) uniform FrameUBOBinding { FrameUBOData ubo; };
 layout(set = 1, binding = 1) uniform accelerationStructureEXT uTlas;
 layout(std430, set = 1, binding = 2) readonly buffer RTMetaBuf { RTInstanceMeta rtMeta[]; };
@@ -41,13 +42,16 @@ layout(set = 1, binding = 8) uniform sampler2D uHdrIn;           // raster direc
 layout(set = 1, binding = 9,  rgba16f) writeonly uniform image2D uRtxOut;        // curr diffuse GI + sunVis
 layout(set = 1, binding = 10, rgba16f) writeonly uniform image2D uHdrOut;        // unblurred direct dynLights + emissive (or water RT)
 layout(std430, set = 1, binding = 11) readonly buffer DynLightBuf { DynamicLight dynLights[]; };
-layout(std430, set = 1, binding = 12) readonly buffer RTVertAttrBuf { RTVertAttr rtVertAttrs[]; };
 layout(set = 1, binding = 13) uniform sampler2D uRtxSpecHist;    // prev GGX specular (.rgb) + hitDist (.a)
 layout(set = 1, binding = 14) uniform sampler2D uRtxMomentsHist; // prev moments (m1Diff, m2Diff, m1Spec, histLen)
 layout(set = 1, binding = 15) uniform sampler2D uPrevNormalDepth;// prev world N (.xyz) + depth (.w)
 layout(set = 1, binding = 16, rgba16f) writeonly uniform image2D uRtxSpecOut;    // curr GGX specular (.rgb) + hitDist (.a)
 layout(set = 1, binding = 17, rgba16f) writeonly uniform image2D uRtxMomentsOut; // curr SVGF moments
 layout(std430, set = 1, binding = 18) readonly buffer RecoilLightTileBuf { RecoilLightTile rlTiles[]; };
+
+#include "vk_sun_ray.glsl"
+#define SKY_CUBE_LOOKUP(tex, uvw) textureLod(tex, uvw, 0.0)
+#include "vk_sky_color.glsl"
 
 const float PI = 3.14159265359;
 const float SMF_INTENSITY_MULT = 210.0 / 255.0;
@@ -82,6 +86,10 @@ vec3 ComputeTerrainNormalAt(vec2 mapUV) {
 	uint heightSlot = ubo.featureFlags.z;
 	vec2 hmSize = vec2(textureSize(uBindlessTex[nonuniformEXT(heightSlot)], 0));
 	vec2 hUV = (clamp(mapUV, vec2(0.0), vec2(1.0)) * (hmSize - 1.0) + 0.5) / hmSize;
+	if (ubo.mapTexSlots0.x >= 4u) {
+		vec2 n = textureLod(uBindlessTex[nonuniformEXT(ubo.mapTexSlots0.x)], hUV, 0.0).rg;
+		return vec3(n.x, sqrt(max(1.0 - dot(n, n), 0.0)), n.y);
+	}
 	vec2 eps = 1.0 / max(hmSize, vec2(2.0));
 	float hL = textureLod(uBindlessTex[nonuniformEXT(heightSlot)], hUV - vec2(eps.x, 0.0), 0.0).r;
 	float hR = textureLod(uBindlessTex[nonuniformEXT(heightSlot)], hUV + vec2(eps.x, 0.0), 0.0).r;
@@ -190,14 +198,7 @@ float TraceSunShadowStratified(vec3 origin, vec3 L, float tMin, vec2 strata, vec
 	float r = sqrt(u1) * sunRadius;
 	float phi = 6.2831853 * u2;
 	vec3 dir = normalize(L + t * (r * cos(phi)) + b * (r * sin(phi)));
-	rayQueryEXT rq;
-	rayQueryInitializeEXT(
-		rq, uTlas,
-		gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
-		0xFF, origin, tMin, dir, 15000.0
-	);
-	while (rayQueryProceedEXT(rq)) {}
-	return (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
+	return TraceSunRay(origin, tMin, dir);
 }
 
 float TraceSunShadowQuick(vec3 origin, vec3 L, float tMin, inout uint seed) {
@@ -206,14 +207,7 @@ float TraceSunShadowQuick(vec3 origin, vec3 L, float tMin, inout uint seed) {
 	float r = sqrt(Rand01(seed)) * 0.022;
 	float phi = 6.2831853 * Rand01(seed);
 	vec3 dir = normalize(L + t * (r * cos(phi)) + b * (r * sin(phi)));
-	rayQueryEXT rq;
-	rayQueryInitializeEXT(
-		rq, uTlas,
-		gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
-		0xFF, origin, tMin, dir, 15000.0
-	);
-	while (rayQueryProceedEXT(rq)) {}
-	return (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
+	return TraceCoarseSunRay(origin, tMin, dir);
 }
 
 // Soft-shadowed spherical area-light visibility ray (casts contact-hardening penumbras from unit cores, factories, beams & explosions!)
@@ -701,13 +695,6 @@ vec3 TraceWaterQuality(vec3 wp, vec3 N, vec3 V, vec3 L, vec3 rasterWater, vec3 s
 	float shallowScale = clamp(normWaterDepth * 8.0, 0.0, 1.0);
 	float fresnel = clamp((fMin + fMax * pow(1.0 - NdotV, fPow)) * 0.48, 0.0, 0.24) * shallowScale;
 
-	float losMul = 1.0;
-	if ((ubo.featureFlags.x & VK_FLAG_HAS_LOS_TEX) != 0u && ubo.mapTexSlots1.z >= 4u) {
-		vec2 losUV = clamp(wp.xz, vec2(0.0), ubo.mapSize.xy) * ubo.infoTexParams.xy;
-		float losVal = textureLod(uBindlessTex[nonuniformEXT(ubo.mapTexSlots1.z)], losUV, 0.0).r;
-		losMul = mix(0.42, 1.0, clamp(losVal * 1.5, 0.0, 1.0));
-	}
-
 	// 1. 3-SPP Hardware RT Water Reflections (reflects real textured units, towers, glowing reactors, cliffs, explosions & sky!)
 	vec3 reflAcc = vec3(0.0);
 	float reflDistAcc = 0.0;
@@ -719,7 +706,7 @@ vec3 TraceWaterQuality(vec3 wp, vec3 N, vec3 V, vec3 L, vec3 rasterWater, vec3 s
 		rayQueryInitializeEXT(rrq, uTlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, 0xFF, reflOrig, 0.5, rDir, 8000.0);
 		while (rayQueryProceedEXT(rrq)) {}
 		if (rayQueryGetIntersectionTypeEXT(rrq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
-			reflAcc += SampleEnvSky(rDir, L, 1.5) * 0.62;
+			reflAcc += SkyColor(rDir, true);
 			reflDistAcc += 65504.0;
 		} else {
 			float hitT = rayQueryGetIntersectionTEXT(rrq, true);
@@ -760,7 +747,7 @@ vec3 TraceWaterQuality(vec3 wp, vec3 N, vec3 V, vec3 L, vec3 rasterWater, vec3 s
 	vec3 H = normalize(L + V);
 	float sunVis = TraceSunShadowQuick(reflOrig + L * 0.4, L, 0.4, seed);
 	float sunSpec = pow(max(dot(N, H), 0.0), 220.0) * 0.14 * sunVis * shallowScale;
-	vec3 waterCol = mix(rasterWater * mix(0.80, 1.0, sunVis), reflCol * losMul, fresnel) + (ubo.sunColor.rgb * sunSpec + waterDynGlint * 0.38) * losMul;
+	vec3 waterCol = mix(rasterWater * mix(0.80, 1.0, sunVis), reflCol, fresnel) + ubo.sunColor.rgb * sunSpec + waterDynGlint * 0.38;
 	return waterCol;
 }
 
@@ -845,18 +832,26 @@ void main() {
 	float surfBias = max(isModel ? 1.35 : 1.45, camDist * 0.0015);
 	vec3 hitPos = wp + liftDir * surfBias;
 
-	// 1. 6-SPP Stratified Area-Light Soft Sun Shadows (3x2 strata for buttery-smooth physical penumbras!)
+	// 1. 3 to 6-SPP Stratified Area-Light Soft Sun Shadows (3x2 strata for buttery-smooth physical penumbras!)
 	float NdotL = max(dot(N, L), 0.0);
 	float sunVis = 0.0;
 	if (NdotL > 0.001) {
+		// Three strata spread over the sun disc settle fully lit and fully shadowed pixels, the rest only matter in penumbras
+		vec3 sunOrigin = hitPos + L * 0.35;
+		uint half0 = seed & 1u;
 		float sunSum = 0.0;
-		for (int sy = 0; sy < 2; ++sy) {
-			for (int sx = 0; sx < 3; ++sx) {
-				sunSum += TraceSunShadowStratified(hitPos + L * 0.35, L, 0.45, vec2(float(sx), float(sy)), vec2(3.0, 2.0), 0.022, seed);
-			}
+		for (uint i = 0u; i < 3u; ++i)
+			sunSum += TraceSunShadowStratified(sunOrigin, L, 0.45, vec2(i % 3u, (i + half0) & 1u), vec2(3.0, 2.0), 0.022, seed);
+		if (sunSum < 0.001 || sunSum > 2.999) {
+			sunVis = sunSum * (1.0 / 3.0);
+		} else {
+			for (uint i = 3u; i < 6u; ++i)
+				sunSum += TraceSunShadowStratified(sunOrigin, L, 0.45, vec2(i % 3u, (i + half0) & 1u), vec2(3.0, 2.0), 0.022, seed);
+			sunVis = sunSum * (1.0 / 6.0);
 		}
-		sunVis = sunSum * (1.0 / 6.0);
 	}
+	if (!isModel && ubo.smokeShadow.x != 0u)
+		sunVis *= dot(SampleSmokeShadow(uBindlessTex[nonuniformEXT(ubo.smokeShadow.x)], ubo.shadowViewProj, wp), vec3(0.299, 0.587, 0.114));
 	if (!isModel && camDist < 3500.0 && sunVis > 0.01 && ubo.mapTexSlots3.w >= 4u) {
 		sunVis *= EvalGrassMicroShadow(
 			uBindlessTex[nonuniformEXT(ubo.mapTexSlots3.w)],

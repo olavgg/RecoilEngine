@@ -7,6 +7,12 @@ CR_REG_METADATA(UpdateList, (
 	CR_MEMBER(changed)
 ))
 
+void UpdateList::SetTrueValue(ValueT val)
+{
+	std::replace_if(updateList.begin(), updateList.end(), [](ValueT v) { return v != TypedFalse; }, val);
+	TypedTrue = val;
+}
+
 void UpdateList::SetNeedUpdateAll()
 {
 	RECOIL_DETAILED_TRACY_ZONE;
@@ -39,6 +45,15 @@ void UpdateList::Trim(size_t newLessThanOrEqualSize)
 	assert(newLessThanOrEqualSize <= updateList.size());
 	updateList.resize(newLessThanOrEqualSize);
 	// no need to modify the update status
+}
+
+void UpdateList::Extend(size_t newSize)
+{
+	if (newSize <= updateList.size())
+		return;
+
+	updateList.resize(newSize, TypedTrue);
+	changed = true;
 }
 
 void UpdateList::SetUpdate(size_t first, size_t count)

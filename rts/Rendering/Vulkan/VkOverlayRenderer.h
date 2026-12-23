@@ -152,6 +152,7 @@ struct VkOverlayDrawDesc {
 	uint32_t flags = 0;
 	float alphaRef = 0.0f;
 	VkUiTopology topology = VkUiTopology::Triangles;
+	float lineWidth = 1.0f; // pixels, for VkUiTopology::Lines
 	VkUiBlend blend = VkUiBlend::Alpha;
 	VkUiDepth depth = VkUiDepth::Off;
 	bool hasScissor = false;
@@ -262,6 +263,7 @@ struct VkOverlayRenderer {
 		uint32_t indexCount = 0;
 		int32_t gl4DrawIdx = -1;
 		uint8_t pipeIdx = 0;
+		float lineWidth = 0.0f; // 0: not lines
 		bool hasScissor = false;
 		VkRect2D scissor{};
 		bool hasViewport = false;
@@ -277,6 +279,8 @@ struct VkOverlayRenderer {
 		VkOverlayCustomState customState{};
 		bool isScreenCopy = false;
 		VkImage copyDstImage = VK_NULL_HANDLE;
+		VkImageView copyDstView = VK_NULL_HANDLE; // null when the destination cannot be rendered to
+		VkFormat copyDstFormat = VK_FORMAT_UNDEFINED;
 		VkExtent2D copyDstExtent{ 0, 0 };
 		uint32_t copyDstMip = 0u;
 		int32_t copyDstX = 0;
@@ -328,6 +332,10 @@ struct VkOverlayRenderer {
 
 	std::vector<QueuedCmd> queuedCmds;
 	std::vector<QueuedOffscreenPass> queuedOffscreenPasses;
+	uint32_t numRecordedCmds = 0u;    // by RecordGroundPass()
+	size_t numRecordedOffscreen = 0u;
+	bool recordingGround = false;
+	bool inGroundPhase = false; // set by CVkRenderer while what is queued goes between the ground and the units
 	uint32_t activeFrame = 0;
 	uint64_t frameSeq = 0;
 	uint32_t vertCursor = 0;
@@ -433,6 +441,8 @@ struct VkOverlayRenderer {
 	// Queues a live screen-to-texture copy (glCopyTexImage2D / glCopyTexSubImage2D from screen) in painter's order.
 	void QueueScreenImageCopy(
 		VkImage dstImage,
+		VkImageView dstView,
+		VkFormat dstFormat,
 		VkExtent2D dstExtent,
 		uint32_t dstMip,
 		int32_t dstX,
@@ -466,6 +476,25 @@ struct VkOverlayRenderer {
 		VkGL4Runtime* gl4 = nullptr
 	);
 
+	// Bindless slot of the HDR UI layer for each frame in flight (0 without HDR)
+	uint32_t uiLayerSlots[MAX_FRAMES_IN_FLIGHT]{};
+
+	// Draws queued before MarkPostUnitPhase(), which the water has to cover
+	bool HasPreUnitDraws() const;
+
+	// Records those draws into the scene, so that the next RecordScreenPass() continues behind them
+	void RecordGroundPass(
+		const VkContext& ctx,
+		const VkTextureCache& texCache,
+		VkCommandBuffer cmd,
+		VkImage colorImage,
+		VkImageView colorView,
+		VkFormat colorFormat,
+		VkImageView depthView,
+		VkExtent2D extent,
+		VkGL4Runtime* gl4
+	);
+
 	bool HasOffscreenWork() const { return !queuedOffscreenPasses.empty(); }
 	bool HasOffscreenWorkForImage(VkImage image) const {
 		for (const auto& p : queuedOffscreenPasses) {
@@ -483,9 +512,18 @@ struct VkOverlayRenderer {
 	}
 	bool HasWork() const { return !queuedCmds.empty() || !queuedOffscreenPasses.empty() || pendingClear; }
 	void ClearQueuedCommandsKeepRing() {
-		queuedCmds.clear();
-		queuedOffscreenPasses.clear();
+		ClearQueuedCmds();
+		ClearQueuedOffscreenPasses();
 		pendingClear = false;
+	}
+
+	void ClearQueuedCmds() {
+		queuedCmds.clear();
+		numRecordedCmds = 0u;
+	}
+	void ClearQueuedOffscreenPasses() {
+		queuedOffscreenPasses.clear();
+		numRecordedOffscreen = 0u;
 	}
 
 	void FinishOffscreenPasses(const VkContext& ctx);
@@ -548,7 +586,11 @@ struct VkOverlayRenderer {
 		uint32_t indxCount
 	);
 
+	void BlendUiLayerIntoScreenCopy(const VkContext& ctx, const VkTextureCache& texCache, VkCommandBuffer cmd, const QueuedCmd& qc, VkImage uiImage, VkExtent2D screenExtent);
+
 	static uint32_t PackRGBA8(float r, float g, float b, float a);
+	static float LineWidth(const VkOverlayDrawDesc& desc) { return (desc.topology == VkUiTopology::Lines) ? desc.lineWidth : 0.0f; }
+	static void SetLineWidth(const VkContext& ctx, VkCommandBuffer cmd, float width);
 	static uint8_t PipeIndex(VkUiTopology topo, VkUiBlend blend, VkUiDepth depth);
 };
 

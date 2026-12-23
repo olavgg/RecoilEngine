@@ -647,20 +647,14 @@ private:
 
 		const IndcType baseIndex = static_cast<IndcType>(verts.size());
 
-		verts.emplace_back(tl); //0
-		verts.emplace_back(tr); //1
-		verts.emplace_back(br); //2
-		verts.emplace_back(bl); //3
+		verts.insert(verts.end(), { tl, tr, br, bl });
 
-		//triangle 1 {tl, tr, bl}
-		indcs.emplace_back(baseIndex + 3);
-		indcs.emplace_back(baseIndex + 0);
-		indcs.emplace_back(baseIndex + 1);
-
-		//triangle 2 {bl, tr, br}
-		indcs.emplace_back(baseIndex + 3);
-		indcs.emplace_back(baseIndex + 1);
-		indcs.emplace_back(baseIndex + 2);
+		indcs.insert(indcs.end(), {
+			//triangle 1 {tl, tr, bl}
+			static_cast<IndcType>(baseIndex + 3), baseIndex, static_cast<IndcType>(baseIndex + 1),
+			//triangle 2 {bl, tr, br}
+			static_cast<IndcType>(baseIndex + 3), static_cast<IndcType>(baseIndex + 1), static_cast<IndcType>(baseIndex + 2)
+		});
 	}
 
 	template<

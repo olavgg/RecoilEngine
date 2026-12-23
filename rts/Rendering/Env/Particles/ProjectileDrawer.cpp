@@ -571,6 +571,7 @@ void CProjectileDrawer::Kill() {
 	eventHandler.RemoveClient(this);
 	autoLinkedEvents.clear();
 
+	WaitForAlphaCopy();
 	glDeleteTextures(8, perlinBlendTex);
 	spring::SafeDelete(textureAtlas);
 	spring::SafeDelete(groundFXAtlas);
@@ -583,6 +584,7 @@ void CProjectileDrawer::Kill() {
 	sortScratch.clear();
 	unsortedParticles.clear();
 	mtFillBuffers.clear();
+	mtShadowIndcs.clear();
 
 	perlinFB.Kill();
 
@@ -1145,115 +1147,191 @@ void CProjectileDrawer::DrawAlpha(bool drawAboveWater, bool drawBelowWater, bool
 	}
 }
 
-void CProjectileDrawer::FillAlphaForVulkan(
-	void* dstVerts,
+uint32_t CProjectileDrawer::BeginAlphaSlices()
+{
+	threadedAlphaFill = configHandler->GetBool("ProjectileDrawThreadedFill") && ThreadPool::HasThreads();
+	return static_cast<uint32_t>(std::clamp<size_t>(renderProjectiles.size() / 512, 1, MAX_ALPHA_SLICES));
+}
+
+void CProjectileDrawer::CollectAlphaSlice(uint32_t slice, uint32_t numSlices)
+{
+	ZoneScopedN("ProjectileDrawer::CollectAlphaSlice");
+	auto& [sorted, unsorted] = alphaSlices[slice];
+	sorted.clear();
+	unsorted.clear();
+
+	const uint32_t sortCamType = camera->GetCamType();
+	const bool useDrawOrder = wantDrawOrder;
+
+	const size_t begin = (renderProjectiles.size() * (slice + 0)) / numSlices;
+	const size_t end   = (renderProjectiles.size() * (slice + 1)) / numSlices;
+
+	for (size_t i = begin; i < end; ++i) {
+		if (i + 4 < end)
+			__builtin_prefetch(renderProjectiles[i + 4], 0, 1);
+
+		CProjectile* p = renderProjectiles[i];
+		if (!ShouldDrawProjectile(p, DrawFlags::SO_ALPHAF_FLAG))
+			continue;
+
+		if (drawSorted && p->drawSorted)
+			sorted.emplace_back(SortableParticle{ ParticleSortKey(p, sortCamType, useDrawOrder), p });
+		else
+			unsorted.emplace_back(p);
+	}
+}
+
+int CProjectileDrawer::PrepareAlphaChunks(uint32_t numSlices, size_t maxQuads)
+{
+	ZoneScopedN("ProjectileDrawer::PrepareAlphaChunks");
+	sortedParticles.clear();
+	unsortedParticles.clear();
+	alphaChunks.clear();
+
+	for (uint32_t i = 0; i < numSlices; ++i) {
+		const auto& [sorted, unsorted] = alphaSlices[i];
+		sortedParticles.insert(sortedParticles.end(), sorted.begin(), sorted.end());
+		unsortedParticles.insert(unsortedParticles.end(), unsorted.begin(), unsorted.end());
+	}
+
+	RadixSortByKey(sortedParticles, sortScratch, [](const SortableParticle& sp) noexcept { return sp.sortKey; });
+
+	// every particle emits at least one quad; sortedParticles is back-to-front, so drop its farthest ones first
+	maxQuads = std::max<size_t>(1024u, maxQuads);
+	if (sortedParticles.size() > maxQuads)
+		sortedParticles.erase(sortedParticles.begin(), sortedParticles.end() - static_cast<ptrdiff_t>(maxQuads));
+	unsortedParticles.resize(std::min(unsortedParticles.size(), maxQuads - sortedParticles.size()));
+
+	const size_t count = sortedParticles.size() + unsortedParticles.size();
+	// Per-particle draw cost varies wildly, so oversubscribe chunks 4x relative to the worker count
+	const size_t chunkSize = std::max<size_t>(MT_FILL_MIN_CHUNK_SIZE, count / (ThreadPool::GetNumThreads() * 4) + 1);
+
+	for (size_t i = 0; i < count; ++i) {
+		const bool onWorker = threadedAlphaFill && GetAlphaParticle(i)->mtDrawSafe;
+		if (alphaChunks.empty() || alphaChunks.back().onWorker != onWorker || (i - alphaChunks.back().begin) >= chunkSize)
+			alphaChunks.emplace_back(AlphaChunk{ i, i, onWorker, {} });
+
+		alphaChunks.back().end = i + 1;
+	}
+
+	return static_cast<int>(alphaChunks.size());
+}
+
+void CProjectileDrawer::ReserveFillBuffers()
+{
+	if (mtFillBuffers.size() < alphaChunks.size())
+		mtFillBuffers.resize(alphaChunks.size());
+	if (mtShadowIndcs.size() < alphaChunks.size())
+		mtShadowIndcs.resize(alphaChunks.size());
+}
+
+void CProjectileDrawer::FillAlphaChunk(int ci, bool onWorker)
+{
+	AlphaChunk& chunk = alphaChunks[ci];
+	if (chunk.onWorker != onWorker)
+		return;
+
+	ZoneScopedN("ProjectileDrawer::FillAlphaChunk");
+	auto& scratch = mtFillBuffers[ci];
+	scratch.Clear();
+
+	CExpGenSpawnable::SetGeomFillTarget(&scratch);
+	auto& shadowIndcs = mtShadowIndcs[ci];
+	shadowIndcs.clear();
+	for (size_t i = chunk.begin; i < chunk.end; ++i) {
+		CProjectile* p = GetAlphaParticle(i);
+		const size_t firstIndx = scratch.GetIndcs().size();
+		p->Draw();
+		if (p->castShadow)
+			shadowIndcs.insert(shadowIndcs.end(), scratch.GetIndcs().begin() + firstIndx, scratch.GetIndcs().end());
+	}
+	CExpGenSpawnable::SetGeomFillTarget(nullptr);
+
+	float3 mins = chunk.bounds.mins;
+	float3 maxs = chunk.bounds.maxs;
+	for (const VA_TYPE_PROJ& v : scratch.GetElems()) {
+		mins = { std::min(mins.x, v.pos.x), std::min(mins.y, v.pos.y), std::min(mins.z, v.pos.z) };
+		maxs = { std::max(maxs.x, v.pos.x), std::max(maxs.y, v.pos.y), std::max(maxs.z, v.pos.z) };
+	}
+	chunk.bounds = AABB{ mins, maxs };
+}
+
+void CProjectileDrawer::CopyAlphaChunks(
+	VA_TYPE_PROJ* dstVerts,
 	size_t maxVerts,
 	size_t& outVertCount,
 	uint32_t* dstIndcs,
 	size_t maxIndcs,
-	size_t& outIndxCount
+	size_t& outIndxCount,
+	size_t& outShadowIndxCount,
+	AABB& outBounds
 )
 {
-	ZoneScopedN("ProjectileDrawer::FillAlphaForVulkan");
+	ZoneScopedN("ProjectileDrawer::CopyAlphaChunks");
+	const int numChunks = static_cast<int>(alphaChunks.size());
+	for (int ci = 0; ci < numChunks; ++ci)
+		FillAlphaChunk(ci, false);
+
+	// the chunks are back-to-front: if they do not all fit, leave out the farthest ones
+	int firstChunk = numChunks;
 	outVertCount = 0;
 	outIndxCount = 0;
+	outShadowIndxCount = 0;
+	outBounds.Reset();
+	while (firstChunk > 0) {
+		const auto& scratch = mtFillBuffers[firstChunk - 1];
+		if (outVertCount + scratch.GetElems().size() > maxVerts || outIndxCount + scratch.GetIndcs().size() > maxIndcs)
+			break;
 
-	auto& rb = CExpGenSpawnable::GetPrimaryRenderBuffer();
-	const size_t baseVert = rb.GetElems().size();
-	const size_t baseIndx = rb.GetIndcs().size();
-
-	sortedParticles.clear();
-	unsortedParticles.clear();
-
-	const uint32_t sortCamType = camera->GetCamType();
-	const bool useDrawOrder = wantDrawOrder;
-	constexpr uint8_t thisPassMask = DrawFlags::SO_ALPHAF_FLAG;
-
-	for (CProjectile* p : renderProjectiles) {
-		if (!ShouldDrawProjectile(p, thisPassMask))
-			continue;
-
-		if (drawSorted && p->drawSorted)
-			sortedParticles.emplace_back(SortableParticle{ ParticleSortKey(p, sortCamType, useDrawOrder), p });
-		else
-			unsortedParticles.emplace_back(p);
+		firstChunk -= 1;
+		outVertCount += scratch.GetElems().size();
+		outIndxCount += scratch.GetIndcs().size();
 	}
 
-	if (sortedParticles.empty() && unsortedParticles.empty())
+	size_t vertPos = 0;
+	size_t indxPos = 0;
+	for (int ci = firstChunk; ci < numChunks; ++ci) {
+		AlphaChunk& chunk = alphaChunks[ci];
+		chunk.vertPos = vertPos;
+		chunk.indxPos = indxPos;
+		vertPos += mtFillBuffers[ci].GetElems().size();
+		indxPos += mtFillBuffers[ci].GetIndcs().size();
+		if (!mtFillBuffers[ci].GetElems().empty())
+			outBounds.Combine(chunk.bounds);
+
+		if (outIndxCount + outShadowIndxCount + mtShadowIndcs[ci].size() > maxIndcs)
+			mtShadowIndcs[ci].clear();
+		chunk.shadowIndxPos = outIndxCount + outShadowIndxCount;
+		outShadowIndxCount += mtShadowIndcs[ci].size();
+	}
+
+	const auto copyChunk = [this, dstVerts, dstIndcs](int ci) {
+		const auto& verts = mtFillBuffers[ci].GetElems();
+		const auto& indcs = mtFillBuffers[ci].GetIndcs();
+		const uint32_t vertPos = static_cast<uint32_t>(alphaChunks[ci].vertPos);
+
+		std::memcpy(dstVerts + vertPos, verts.data(), verts.size() * sizeof(VA_TYPE_PROJ));
+		const auto addVertPos = [vertPos](uint32_t i) { return i + vertPos; };
+		std::transform(indcs.begin(), indcs.end(), dstIndcs + alphaChunks[ci].indxPos, addVertPos);
+		std::transform(mtShadowIndcs[ci].begin(), mtShadowIndcs[ci].end(), dstIndcs + alphaChunks[ci].shadowIndxPos, addVertPos);
+	};
+
+	if (outVertCount >= 4096 && ThreadPool::HasThreads()) {
+		alphaCopyTask = for_mt_background(firstChunk, numChunks, copyChunk);
+	} else {
+		for (int ci = firstChunk; ci < numChunks; ++ci)
+			copyChunk(ci);
+	}
+}
+
+void CProjectileDrawer::WaitForAlphaCopy()
+{
+	if (alphaCopyTask == nullptr)
 		return;
 
-	RadixSortByKey(sortedParticles, sortScratch, [](const SortableParticle& sp) noexcept { return sp.sortKey; });
-
-	// During massive end-of-game unit explosion storms, cap vertex generation to the Vulkan staging budget
-	// so we never build 100k+ particle quads only to truncate them afterward
-	const size_t maxQuadsBudget = std::max<size_t>(1024u, std::min(maxVerts / 4u, maxIndcs / 6u));
-	if (sortedParticles.size() > maxQuadsBudget) {
-		// sortedParticles is back-to-front (farthest first); keep the nearest maxQuadsBudget particles!
-		const size_t drop = sortedParticles.size() - maxQuadsBudget;
-		sortedParticles.erase(sortedParticles.begin(), sortedParticles.begin() + static_cast<ptrdiff_t>(drop));
-	}
-	const size_t remBudget = (maxQuadsBudget > sortedParticles.size()) ? (maxQuadsBudget - sortedParticles.size()) : 0u;
-	if (unsortedParticles.size() > remBudget) {
-		unsortedParticles.resize(remBudget);
-	}
-
-	const bool threadedFill = configHandler->GetBool("ProjectileDrawThreadedFill") && ThreadPool::HasThreads();
-	FillParticleGeometry(mtFillBuffers, sortedParticles.size(), threadedFill, [this](size_t j) { return sortedParticles[j].proj; });
-	FillParticleGeometry(mtFillBuffers, unsortedParticles.size(), threadedFill, [this](size_t j) { return unsortedParticles[j]; });
-
-	const auto& verts = rb.GetElems();
-	const auto& indcs = rb.GetIndcs();
-	const size_t totalV = (verts.size() > baseVert) ? (verts.size() - baseVert) : 0u;
-	const size_t totalI = (indcs.size() > baseIndx) ? (indcs.size() - baseIndx) : 0u;
-
-	if (totalV > 0u && totalI >= 3u && dstVerts != nullptr && dstIndcs != nullptr) {
-		size_t startV = baseVert;
-		size_t startI = baseIndx;
-		size_t vCount = totalV;
-		size_t iCount = totalI - (totalI % 3u);
-		if (vCount > maxVerts || iCount > maxIndcs) {
-			// Multi-quad projectiles can emit more vertices/indices than the per-projectile pre-cap.
-			// Walk backwards in whole triangles from the end so we drop the farthest back-to-front
-			// sorted particles first and keep the nearest sorted + unsorted particles intact.
-			const size_t endI = baseIndx + iCount;
-			size_t keepStartI = endI;
-			size_t minV = verts.size();
-			while (keepStartI >= baseIndx + 3u && (endI - (keepStartI - 3u)) <= maxIndcs) {
-				const size_t triMin = std::min({
-					static_cast<size_t>(indcs[keepStartI - 3u]),
-					static_cast<size_t>(indcs[keepStartI - 2u]),
-					static_cast<size_t>(indcs[keepStartI - 1u])
-				});
-				const size_t nextMinV = std::min(minV, triMin);
-				if (nextMinV < baseVert || (verts.size() - nextMinV) > maxVerts)
-					break;
-				minV = nextMinV;
-				keepStartI -= 3u;
-			}
-			startI = keepStartI;
-			iCount = endI - startI;
-			startV = (iCount > 0u) ? minV : verts.size();
-			vCount = (iCount > 0u) ? (verts.size() - startV) : 0u;
-		}
-		if (vCount > 0u && iCount > 0u) {
-			std::memcpy(dstVerts, verts.data() + startV, vCount * sizeof(VA_TYPE_PROJ));
-			if (startV == 0u) {
-				std::memcpy(dstIndcs, indcs.data() + startI, iCount * sizeof(uint32_t));
-			} else {
-				const uint32_t bias = static_cast<uint32_t>(startV);
-				const uint32_t* srcI = indcs.data() + startI;
-				for (size_t k = 0; k < iCount; ++k) {
-					dstIndcs[k] = srcI[k] - bias;
-				}
-			}
-			outVertCount = vCount;
-			outIndxCount = iCount;
-		}
-	}
-
-	// Restore primary render buffer to pre-fill length so zero GL VBO/EBO space is consumed
-	rb.GetElems().resize(baseVert);
-	rb.GetIndcs().resize(baseIndx);
+	ZoneScopedN("ProjectileDrawer::WaitForAlphaCopy");
+	wait_for_mt_background(alphaCopyTask);
+	alphaCopyTask = nullptr;
 }
 
 void CProjectileDrawer::DrawShadowOpaque()

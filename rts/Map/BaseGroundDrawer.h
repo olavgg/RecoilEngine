@@ -49,6 +49,7 @@ public:
 	virtual void SetDrawForwardPass(bool b) { drawForward = b; }
 	virtual void SetDrawDeferredPass(bool) {}
 
+	bool DrawMapEdges() const { return drawMapEdges; }
 	virtual bool ToggleMapBorder() { drawMapEdges = !drawMapEdges; return drawMapEdges; }
 
 	virtual const GL::LightHandler* GetLightHandler() const { return nullptr; }

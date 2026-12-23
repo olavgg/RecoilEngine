@@ -23,6 +23,7 @@
 #include "Rendering/GL/myGL.h"
 
 #include <cstdint>
+#include <span>
 #include <vector>
 
 struct SDL_Window;
@@ -62,7 +63,7 @@ struct VkSwapchain {
 
 	// Zero-GL single-command-buffer acquire + submit + present (ZERO OpenGL!)
 	bool AcquireZeroGL(const VkContext& ctx, uint32_t frameIdx, uint32_t winW, uint32_t winH, int vsync, uint32_t& outImgIdx, VkSemaphore& outImgAvailSem);
-	bool SubmitAndPresentZeroGL(const VkContext& ctx, uint32_t imgIdx, VkSemaphore imgAvailSem, VkCommandBuffer cmd, VkFence fence, uint32_t winW, uint32_t winH, int vsync);
+	bool SubmitAndPresentZeroGL(const VkContext& ctx, uint32_t imgIdx, VkSemaphore imgAvailSem, std::span<const VkCommandBufferSubmitInfo> cmdBufs, VkFence fence, uint32_t winW, uint32_t winH, int vsync);
 
 	bool IsActive() const { return active; }
 	bool IsZeroGL() const { return active && zeroGlMode; }

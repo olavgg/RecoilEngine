@@ -46,10 +46,15 @@
 #include "VkOverlayRenderer.h"
 #include "VkRenderer.h"
 #include "VkTextureCache.h"
+#include "Map/BaseGroundDrawer.h"
+#include "Map/ReadMap.h"
+#include "Rendering/Common/ModelDrawer.h"
+#include "Rendering/GL/GeometryBuffer.h"
 #include "Rendering/GlobalRendering.h"
 #include "Rendering/ShadowHandler.h"
 #include "System/Log/ILog.h"
 #include "System/Simd/SimdDispatch.h"
+#include "lib/squish/squish.h"
 
 #include <algorithm>
 #include <array>
@@ -57,6 +62,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <regex>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -123,7 +129,10 @@ struct ShimTexture {
 	VkFormat vkFmt = VK_FORMAT_R8G8B8A8_UNORM;
 	uint32_t bindlessSlot = VkTextureCache::FALLBACK_WHITE;
 	std::vector<uint32_t> layerSlots; // for GL_TEXTURE_2D_ARRAY
-	bool clampEdge = false;
+	bool clampEdge = false; // GL_TEXTURE_WRAP_S == WRAP_CLAMP
+	VkTextureCache::WrapMode wrapS = VkTextureCache::WRAP_REPEAT;
+	VkTextureCache::WrapMode wrapT = VkTextureCache::WRAP_REPEAT;
+	float anisotropy = 1.0f;
 	bool nearest = false;
 	bool wantMipFilter = true;
 	bool hasMipmaps = false;
@@ -133,6 +142,7 @@ struct ShimTexture {
 	bool renderTargetCapable = false;
 	bool isScreenCopyTarget = false;
 	bool isDepthBufferTex = false;
+	int32_t gbufferOutput = -1; // CVkRenderer::WidgetGbufferOutput that bindlessSlot belongs to
 	GLenum swizzle[4] = { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA };
 	bool hasCustomSwizzle = false;
 	// Cached single-mip VkImageViews for offscreen FBO rendering (key = (layer<<16)|mip)
@@ -143,6 +153,9 @@ struct ShimBuffer {
 	GLenum target = GL_ARRAY_BUFFER;
 	std::vector<uint8_t> data;
 	uint64_t version = 1;
+	std::vector<uint64_t> chunkVersions; // of a large buffer: the version that last wrote to each VkGL4BufferRef::CHUNK_SIZE bytes
+	size_t mappedOffset = 0;
+	size_t mappedSize = 0;
 	bool mapped = false;
 };
 
@@ -207,6 +220,7 @@ struct ShimProgramObj {
 	float pipLosScale = 0.6f;
 	float pipShowRadar = 1.0f;
 	int texUnit = 0;
+	bool isSharpenFilter = false; // BAR's gfx_cas.lua, replaces the sharpening of vk_post.comp
 	std::unordered_map<std::string, GLint> attribLocs;
 	std::unordered_map<std::string, GLint> uniformLocs;
 };
@@ -297,6 +311,7 @@ enum class DListOpType : uint8_t {
 	StencilOpSeparate,
 	StencilMaskSeparate,
 	ClearStencil,
+	PointCoordReplace,
 	PushAttrib,
 	PopAttrib,
 	Scissor,
@@ -309,6 +324,32 @@ enum class DListOpType : uint8_t {
 	DrawPrimitives,
 };
 
+// Per-vertex data only compatibility-profile shaders and two-texture draws need
+struct VertexExtra {
+	float w = 1.0f;
+	float s1 = 0.0f, t1 = 0.0f;
+};
+
+// Vertex handed to VkGL4Runtime for immediate-mode, display-list and client-array draws
+struct CompatVertex {
+	float pos[4];
+	float color[4];
+	float texCoord0[4];
+	float texCoord1[4];
+};
+
+// Vertices of a display list draw as VkGL4Runtime takes them, under a buffer id of their own so that it keeps them on the GPU
+struct DListMesh {
+	DListMesh() = default;
+	DListMesh(const DListMesh&) = delete;
+	~DListMesh();
+
+	std::vector<CompatVertex> verts;
+	GLenum glMode = GL_TRIANGLES;
+	uint32_t bufId = 0;
+	std::array<float, 4> liveColor{};
+};
+
 struct DListOp {
 	DListOpType type = DListOpType::LoadIdentity;
 	GLenum enumA = 0;
@@ -318,6 +359,9 @@ struct DListOp {
 	int ints[4]{};
 	float floats[16]{};
 	std::vector<VkUiVertex> verts;
+	std::vector<VertexExtra> vertExtras; // empty or one per vertex
+	mutable std::shared_ptr<DListMesh> mesh;
+	mutable uint32_t numDrawsWithoutMesh = 0;
 	std::vector<GLint> intPayload;
 	std::vector<GLuint> uintPayload;
 	std::vector<GLfloat> floatPayload;
@@ -517,6 +561,7 @@ struct ShimState {
 	std::array<GLuint, 32> boundTex2D{};
 	std::array<GLuint, 32> boundTexArray{};
 	std::array<GLuint, 32> boundTexCube{};
+	std::array<GLuint, 32> boundTex3D{};
 	std::array<bool, 32> enabledTex2D{};
 	GLint unpackRowLength = 0;
 	GLint unpackAlignment = 4;
@@ -656,7 +701,12 @@ struct ShimState {
 	GLenum beginMode = GL_TRIANGLES;
 	float curColor[4]{ 1.0f, 1.0f, 1.0f, 1.0f };
 	float curTexCoord[2]{ 0.0f, 0.0f };
+	float curTexCoord1[2]{ 0.0f, 0.0f };
+	bool pointSpriteEnabled = false;
+	bool pointCoordReplace = false;
 	std::vector<VkUiVertex> immVerts;
+	std::vector<VertexExtra> immExtras;
+	bool immHasExtras = false;
 
 	// Scratch buffers to avoid per-draw allocations
 	std::vector<VkUiVertex> scratchVerts;
@@ -664,8 +714,12 @@ struct ShimState {
 	std::vector<uint32_t> decodeIndcs;
 	std::vector<VkUiVertex> decodeVerts;
 	std::vector<float> decodeTexPages;
-	std::vector<float> compatPos;
+	std::vector<CompatVertex> compatVerts;
+	int twoTexProgState = 0; // 0 = not compiled yet, 1 = ready, -1 = failed
 	std::vector<uint8_t> uploadConvBuf;
+	// Level 0 of the last block-compressed upload, which glGenerateMipmap needs because the GPU cannot blit such formats
+	GLuint compressedBaseId = 0;
+	std::vector<uint8_t> compressedBase;
 
 	void Reset() {
 		*this = ShimState{};
@@ -731,6 +785,11 @@ static uint8_t GlBlendFactorToVk(GLenum f)
 		case GL_CONSTANT_ALPHA:           return static_cast<uint8_t>(VK_BLEND_FACTOR_CONSTANT_ALPHA);
 		case GL_ONE_MINUS_CONSTANT_ALPHA: return static_cast<uint8_t>(VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA);
 		case GL_SRC_ALPHA_SATURATE:       return static_cast<uint8_t>(VK_BLEND_FACTOR_SRC_ALPHA_SATURATE);
+		// these draws only have one color output, which OpenGL then also uses as the second source
+		case GL_SRC1_COLOR:               return static_cast<uint8_t>(VK_BLEND_FACTOR_SRC_COLOR);
+		case GL_ONE_MINUS_SRC1_COLOR:     return static_cast<uint8_t>(VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR);
+		case GL_SRC1_ALPHA:               return static_cast<uint8_t>(VK_BLEND_FACTOR_SRC_ALPHA);
+		case GL_ONE_MINUS_SRC1_ALPHA:     return static_cast<uint8_t>(VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
 		default:                          return static_cast<uint8_t>(VK_BLEND_FACTOR_ONE);
 	}
 }
@@ -932,6 +991,158 @@ static VkImageView GetOrCreateTextureSubView(ShimTexture& t, uint32_t mip, uint3
 }
 
 static bool DispatchGL4Draw(VkGL4DrawInput& in);
+static bool IsGL4RuntimeAvailable();
+
+// Quads and fans become triangle lists, returns the resulting primitive mode
+static GLenum BuildCompatVerts(std::vector<CompatVertex>& out, GLenum primMode, const VkUiVertex* verts, uint32_t vertCount, bool applyLiveColor, const VertexExtra* extras)
+{
+	out.clear();
+	const auto push = [&](uint32_t i) {
+		const VkUiVertex& v = verts[i];
+		const VertexExtra ex = (extras != nullptr) ? extras[i] : VertexExtra{};
+		const float mulW = (std::fabs(ex.w) > 1e-6f) ? ex.w : 1.0f; // undo the division of shim_glVertex4f
+		CompatVertex& c = out.emplace_back();
+		c = { { v.x * mulW, v.y * mulW, v.z * mulW, ex.w }, {}, { v.u, v.v, 0.0f, 1.0f }, { ex.s1, ex.t1, 0.0f, 1.0f } };
+		for (int k = 0; k < 4; ++k) {
+			c.color[k] = static_cast<float>((v.rgba >> (8 * k)) & 0xFFu) * (1.0f / 255.0f);
+			if (applyLiveColor) c.color[k] *= gS.curColor[k];
+		}
+	};
+	GLenum glDrawMode = primMode;
+	switch (primMode) {
+		case GL_QUADS:
+			glDrawMode = GL_TRIANGLES;
+			out.reserve(static_cast<size_t>(vertCount / 4u) * 6u);
+			for (uint32_t b = 0; b + 3u < vertCount; b += 4u) {
+				push(b + 0u); push(b + 1u); push(b + 2u);
+				push(b + 0u); push(b + 2u); push(b + 3u);
+			}
+			break;
+		case GL_TRIANGLE_FAN:
+		case GL_POLYGON:
+			glDrawMode = GL_TRIANGLES;
+			for (uint32_t i = 1u; i + 1u < vertCount; ++i) {
+				push(0u); push(i); push(i + 1u);
+			}
+			break;
+		case GL_QUAD_STRIP:
+			glDrawMode = GL_TRIANGLES;
+			for (uint32_t i = 0; i + 3u < vertCount; i += 2u) {
+				push(i + 0u); push(i + 1u); push(i + 3u);
+				push(i + 0u); push(i + 3u); push(i + 2u);
+			}
+			break;
+		default:
+			out.reserve(static_cast<size_t>(vertCount) + 1u);
+			for (uint32_t i = 0; i < vertCount; ++i) push(i);
+			if (primMode == GL_LINE_LOOP) push(0u);
+			break;
+	}
+	return glDrawMode;
+}
+
+DListMesh::~DListMesh()
+{
+	if (gS.active && gS.renderer != nullptr)
+		gS.renderer->GetGL4Runtime().NotifyBufferDeleted(bufId);
+}
+
+// The mesh of a display list draw that has been repeated, else null
+static const DListMesh* GetDisplayListMesh(const DListOp& op)
+{
+	static constexpr uint32_t MIN_DRAWS = 3u;
+	static constexpr uint32_t FIRST_BUF_ID = 0x80000000u; // above those of OpenGL buffers
+	static uint32_t numMeshes = 0;
+
+	const std::array<float, 4> liveColor = { gS.curColor[0], gS.curColor[1], gS.curColor[2], gS.curColor[3] };
+	if (op.mesh != nullptr) {
+		if (!op.useLiveColor || op.mesh->liveColor == liveColor)
+			return op.mesh.get();
+		op.mesh.reset();
+		op.numDrawsWithoutMesh = 0;
+	}
+	if (++op.numDrawsWithoutMesh < MIN_DRAWS)
+		return nullptr;
+
+	op.mesh = std::make_shared<DListMesh>();
+	op.mesh->glMode = BuildCompatVerts(op.mesh->verts, op.enumA, op.verts.data(), static_cast<uint32_t>(op.verts.size()), op.useLiveColor, op.vertExtras.empty() ? nullptr : op.vertExtras.data());
+	op.mesh->bufId = FIRST_BUF_ID + (numMeshes++ & (FIRST_BUF_ID - 1u));
+	op.mesh->liveColor = liveColor;
+	return op.mesh.get();
+}
+
+/*
+ * SubmitNativePrimitives
+ *	  Feeds an immediate-mode, display-list or client-array draw to a
+ *	  shader compiled by VkGL4Runtime.  Only the inputs its vertex stage
+ *	  reads are passed on.
+ */
+static void SubmitNativePrimitives(GLuint progId, GLenum primMode, const VkUiVertex* verts, uint32_t vertCount, bool applyLiveColor, const VertexExtra* extras, const DListOp* listOp)
+{
+	const DListMesh* mesh = (listOp != nullptr) ? GetDisplayListMesh(*listOp) : nullptr;
+	const GLenum glDrawMode = (mesh != nullptr) ? mesh->glMode : BuildCompatVerts(gS.compatVerts, primMode, verts, vertCount, applyLiveColor, extras);
+	const std::vector<CompatVertex>& out = (mesh != nullptr) ? mesh->verts : gS.compatVerts;
+	if (out.empty())
+		return;
+
+	VkGL4DrawInput in{};
+	in.progId = progId;
+	in.glMode = glDrawMode;
+	in.count = static_cast<uint32_t>(out.size());
+	in.numVertBindings = 1u;
+	if (mesh != nullptr) {
+		in.vertBufs[0].glBufId = mesh->bufId;
+		in.vertBufs[0].version = 1u;
+	}
+	in.vertBufs[0].cpuData = out.data();
+	in.vertBufs[0].cpuSize = in.count * sizeof(CompatVertex);
+	in.vertStride[0] = sizeof(CompatVertex);
+	const auto addAttrib = [&](uint32_t loc, size_t offset) {
+		VkGL4VertexAttrKey& ak = in.vertAttribs[in.numVertAttribs++];
+		ak.location = static_cast<uint8_t>(loc);
+		ak.vkFormatIdx = 3u; // VK_FORMAT_R32G32B32A32_SFLOAT
+		ak.offset = static_cast<uint32_t>(offset);
+	};
+	const uint32_t inputs = gS.renderer->GetGL4Runtime().GetCompatInputs(progId);
+	addAttrib(VkGL4Runtime::COMPAT_LOC_VERTEX, offsetof(CompatVertex, pos));
+	if ((inputs & (1u << VkGL4Runtime::COMPAT_LOC_COLOR)) != 0u) addAttrib(VkGL4Runtime::COMPAT_LOC_COLOR, offsetof(CompatVertex, color));
+	if ((inputs & (1u << VkGL4Runtime::COMPAT_LOC_TEXCOORD0)) != 0u) addAttrib(VkGL4Runtime::COMPAT_LOC_TEXCOORD0, offsetof(CompatVertex, texCoord0));
+	if ((inputs & (1u << VkGL4Runtime::COMPAT_LOC_TEXCOORD1)) != 0u) addAttrib(VkGL4Runtime::COMPAT_LOC_TEXCOORD1, offsetof(CompatVertex, texCoord1));
+	DispatchGL4Draw(in);
+}
+
+// Built-in program for fixed-function draws that multiply two textures, which VkOverlayRenderer can't do
+static GLuint GetTwoTextureProgram()
+{
+	static constexpr GLuint PROG_ID = 0xFFFFFF00u; // above anything shim_glCreateProgram hands out
+	auto& rt = gS.renderer->GetGL4Runtime();
+	if (gS.twoTexProgState == 0) {
+		static const std::string frag =
+			"#version 150 compatibility\n"
+			"uniform sampler2D tex0;\n"
+			"uniform sampler2D tex1;\n"
+			"uniform float alphaRef;\n"
+			"void main() {\n"
+			"	gl_FragColor = gl_Color * texture2D(tex0, gl_TexCoord[0].st) * texture2D(tex1, gl_TexCoord[1].st);\n"
+			"	if (gl_FragColor.a <= alphaRef) discard;\n"
+			"}\n";
+		std::unordered_map<std::string, GLint> attribLocs;
+		std::string log;
+		const bool ok = rt.LinkProgram(gS.renderer->GetContext(), PROG_ID, "", "", frag, attribLocs, log);
+		gS.twoTexProgState = ok ? 1 : -1;
+		if (ok) {
+			const int unit1 = 1;
+			rt.SetUniformInt(PROG_ID, rt.GetUniformLocation(PROG_ID, "tex1"), 1, 1, &unit1);
+		} else {
+			LOG_L(L_WARNING, "[VkGLShim] two-texture program: %s", log.c_str());
+		}
+	}
+	if (gS.twoTexProgState < 0)
+		return 0u;
+	const float alphaRef = (gS.alphaTestEnabled && gS.alphaFunc == GL_GREATER) ? gS.alphaRef : -1.0f;
+	rt.SetUniformFloat(PROG_ID, rt.GetUniformLocation(PROG_ID, "alphaRef"), 1, 1, &alphaRef);
+	return PROG_ID;
+}
 
 /*
  * SubmitPrimitives
@@ -949,7 +1160,7 @@ static bool DispatchGL4Draw(VkGL4DrawInput& in);
  *	       bottom-left origin; screen draws convert viewport/scissor to
  *	       Vulkan's top-left origin.
  */
-static void SubmitPrimitives(GLenum primMode, const VkUiVertex* verts, uint32_t vertCount, bool applyLiveColor = false)
+static void SubmitPrimitives(GLenum primMode, const VkUiVertex* verts, uint32_t vertCount, bool applyLiveColor = false, const VertexExtra* extras = nullptr, const DListOp* listOp = nullptr)
 {
 	if (!gS.active || !gS.renderer || verts == nullptr || vertCount == 0)
 		return;
@@ -971,66 +1182,14 @@ static void SubmitPrimitives(GLenum primMode, const VkUiVertex* verts, uint32_t 
 			if (activeProg->kind == ShimShaderKind::UnsupportedGL4 || activeProg->kind == ShimShaderKind::NoopEnginePass)
 				return;
 			if (activeProg->kind == ShimShaderKind::NativeVkGL4) {
-				// Route #version 150 compatibility GL_VERTEX/gl_ModelViewProjectionMatrix draws (e.g. gui_easyFacing.lua) through VkGL4Runtime.
-				const Mat4 mvp = Mat4::Mul(gS.matStack[1].back(), gS.matStack[0].back());
-				gS.renderer->GetGL4Runtime().SetCompatMvp(gS.boundProgram, mvp.m);
-				GLenum glDrawMode = primMode;
-				gS.compatPos.clear();
-				auto pushPos = [&](const VkUiVertex& v) {
-					gS.compatPos.push_back(v.x);
-					gS.compatPos.push_back(v.y);
-					gS.compatPos.push_back(v.z);
-					gS.compatPos.push_back(1.0f);
-				};
-				if (primMode == GL_QUADS) {
-					const uint32_t qCount = vertCount / 4u;
-					if (qCount == 0u) return;
-					glDrawMode = GL_TRIANGLES;
-					gS.compatPos.reserve(static_cast<size_t>(qCount) * 24u);
-					for (uint32_t q = 0; q < qCount; ++q) {
-						const uint32_t b = q * 4u;
-						pushPos(verts[b + 0u]); pushPos(verts[b + 1u]); pushPos(verts[b + 2u]);
-						pushPos(verts[b + 0u]); pushPos(verts[b + 2u]); pushPos(verts[b + 3u]);
-					}
-				} else if (primMode == GL_TRIANGLE_FAN || primMode == GL_POLYGON) {
-					if (vertCount < 3u) return;
-					glDrawMode = GL_TRIANGLES;
-					gS.compatPos.reserve(static_cast<size_t>(vertCount - 2u) * 12u);
-					for (uint32_t i = 1u; i + 1u < vertCount; ++i) {
-						pushPos(verts[0u]); pushPos(verts[i]); pushPos(verts[i + 1u]);
-					}
-				} else if (primMode == GL_QUAD_STRIP) {
-					if (vertCount < 4u) return;
-					glDrawMode = GL_TRIANGLES;
-					for (uint32_t i = 0; i + 3u < vertCount; i += 2u) {
-						pushPos(verts[i + 0u]); pushPos(verts[i + 1u]); pushPos(verts[i + 3u]);
-						pushPos(verts[i + 0u]); pushPos(verts[i + 3u]); pushPos(verts[i + 2u]);
-					}
-				} else {
-					gS.compatPos.reserve(static_cast<size_t>(vertCount) * 4u);
-					for (uint32_t i = 0; i < vertCount; ++i) pushPos(verts[i]);
-				}
-				const uint32_t outVertCount = static_cast<uint32_t>(gS.compatPos.size() / 4u);
-				if (outVertCount == 0u) return;
-				VkGL4DrawInput in{};
-				in.progId = gS.boundProgram;
-				in.glMode = glDrawMode;
-				in.indexed = false;
-				in.count = outVertCount;
-				in.instanceCount = 1u;
-				in.numVertBindings = 1u;
-				in.numVertAttribs = 1u;
-				in.vertBufs[0].cpuData = gS.compatPos.data();
-				in.vertBufs[0].cpuSize = outVertCount * 16u;
-				in.vertStride[0] = 16u;
-				in.vertRate[0] = 0u;
-				in.vertAttribs[0].location = 0u;
-				in.vertAttribs[0].binding = 0u;
-				in.vertAttribs[0].vkFormatIdx = 3u; // VK_FORMAT_R32G32B32A32_SFLOAT
-				in.vertAttribs[0].offset = 0u;
-				DispatchGL4Draw(in);
+				SubmitNativePrimitives(gS.boundProgram, primMode, verts, vertCount, applyLiveColor, extras, listOp);
 				return;
 			}
+		}
+	} else if (extras != nullptr && gS.enabledTex2D[0] && gS.enabledTex2D[1] && gS.boundTex2D[0] != 0 && gS.boundTex2D[1] != 0 && IsGL4RuntimeAvailable()) {
+		if (const GLuint progId = GetTwoTextureProgram(); progId != 0u) {
+			SubmitNativePrimitives(progId, primMode, verts, vertCount, applyLiveColor, extras, listOp);
+			return;
 		}
 	}
 
@@ -1220,6 +1379,7 @@ static void SubmitPrimitives(GLenum primMode, const VkUiVertex* verts, uint32_t 
 	VkOverlayDrawDesc desc{};
 	std::memcpy(desc.mvp, mvp.m, sizeof(desc.mvp));
 	desc.topology = topo;
+	desc.lineWidth = gS.lineWidth;
 	bool blendIsFast = ResolveBlendModeExact(desc.blend);
 	desc.depth = ResolveDepthMode();
 	desc.flags = VK_UI_FLAG_GL_NDC_YFLIP;
@@ -1632,6 +1792,12 @@ static inline void ReadResolvedFloats(const ResolvedAttrib& r, uint32_t vertIdx,
  *	  VkUiVertex array. Prefers size-2 UVs over size-3 so normals in
  *	  VA_TYPE_TN layouts are never mistaken for texture coordinates.
  */
+static bool IsNativeProgram(GLuint progId)
+{
+	const auto it = gS.programs.find(progId);
+	return it != gS.programs.end() && it->second.kind == ShimShaderKind::NativeVkGL4;
+}
+
 static void DecodeVertexArray(const uint32_t* indexList, uint32_t count, uint32_t firstVertex, int32_t baseVertex, std::vector<VkUiVertex>& outVerts)
 {
 	outVerts.clear();
@@ -1682,7 +1848,7 @@ static void DecodeVertexArray(const uint32_t* indexList, uint32_t count, uint32_
 	if (!rPos.valid)
 		return;
 
-	const uint32_t defaultCol = (gS.boundProgram != 0)
+	const uint32_t defaultCol = (gS.boundProgram != 0 && !IsNativeProgram(gS.boundProgram))
 		? 0xFFFFFFFFu
 		: VkOverlayRenderer::PackRGBA8(gS.curColor[0], gS.curColor[1], gS.curColor[2], gS.curColor[3]);
 
@@ -2020,6 +2186,7 @@ static void APIENTRY shim_glEnable(GLenum cap)
 		case GL_POLYGON_OFFSET_FILL: gS.polygonOffsetEnabled = true; break;
 		case GL_PRIMITIVE_RESTART:   gS.primitiveRestartEnabled = true; break;
 		case GL_TEXTURE_2D:          gS.enabledTex2D[gS.activeTexUnit] = true; break;
+		case GL_POINT_SPRITE:        gS.pointSpriteEnabled = true; break;
 		default: break;
 	}
 }
@@ -2042,6 +2209,7 @@ static void APIENTRY shim_glDisable(GLenum cap)
 		case GL_POLYGON_OFFSET_FILL: gS.polygonOffsetEnabled = false; break;
 		case GL_PRIMITIVE_RESTART:   gS.primitiveRestartEnabled = false; break;
 		case GL_TEXTURE_2D:          gS.enabledTex2D[gS.activeTexUnit] = false; break;
+		case GL_POINT_SPRITE:        gS.pointSpriteEnabled = false; break;
 		default: break;
 	}
 }
@@ -2776,17 +2944,42 @@ static void APIENTRY shim_glTexCoord2i(GLint s, GLint t) { gS.curTexCoord[0] = s
 static void APIENTRY shim_glTexCoord3f(GLfloat s, GLfloat t, GLfloat) { gS.curTexCoord[0] = s; gS.curTexCoord[1] = t; }
 static void APIENTRY shim_glTexCoord4f(GLfloat s, GLfloat t, GLfloat, GLfloat) { gS.curTexCoord[0] = s; gS.curTexCoord[1] = t; }
 static void APIENTRY shim_glTexCoord4fv(const GLfloat* v) { if (v) { gS.curTexCoord[0] = v[0]; gS.curTexCoord[1] = v[1]; } }
-static void APIENTRY shim_glMultiTexCoord2f(GLenum unit, GLfloat s, GLfloat t) { if (unit == GL_TEXTURE0) { gS.curTexCoord[0] = s; gS.curTexCoord[1] = t; } }
+static void SetTexCoord1(float s, float t);
+static void APIENTRY shim_glMultiTexCoord2f(GLenum unit, GLfloat s, GLfloat t) {
+	if (unit == GL_TEXTURE0) { gS.curTexCoord[0] = s; gS.curTexCoord[1] = t; }
+	else if (unit == GL_TEXTURE1) SetTexCoord1(s, t);
+}
+
+static void SetTexCoord1(float s, float t) { gS.curTexCoord1[0] = s; gS.curTexCoord1[1] = t; gS.immHasExtras |= gS.inBegin; }
+static void APIENTRY shim_glMultiTexCoord1f(GLenum unit, GLfloat s) {
+	if (unit == GL_TEXTURE1) SetTexCoord1(s, 0.0f); else shim_glMultiTexCoord2f(unit, s, 0.0f);
+}
+static void APIENTRY shim_glMultiTexCoord3f(GLenum unit, GLfloat s, GLfloat t, GLfloat) { shim_glMultiTexCoord2f(unit, s, t); }
+static void APIENTRY shim_glMultiTexCoord4f(GLenum unit, GLfloat s, GLfloat t, GLfloat, GLfloat) { shim_glMultiTexCoord2f(unit, s, t); }
+
+static void APIENTRY shim_glTexEnvi(GLenum target, GLenum pname, GLint param)
+{
+	if (target != GL_POINT_SPRITE || pname != GL_COORD_REPLACE) return;
+	if (gS.recordingListId != 0) {
+		DListOp op{ DListOpType::PointCoordReplace };
+		op.uintA = (param != 0) ? 1u : 0u;
+		gS.lists[gS.recordingListId].ops.push_back(std::move(op));
+		if (!gS.recordingExecute) return;
+	}
+	gS.pointCoordReplace = (param != 0);
+}
 
 static void APIENTRY shim_glBegin(GLenum mode)
 {
 	gS.inBegin = true;
 	gS.immHadExplicitColor = false;
+	gS.immHasExtras = false;
 	gS.beginMode = mode;
 	gS.immVerts.clear();
+	gS.immExtras.clear();
 }
 
-static void EmitVertex3f(float x, float y, float z)
+static void EmitVertex3f(float x, float y, float z, float w = 1.0f)
 {
 	if (!gS.inBegin) return;
 	VkUiVertex v{};
@@ -2795,14 +2988,16 @@ static void EmitVertex3f(float x, float y, float z)
 	v.v = gS.curTexCoord[1];
 	v.rgba = VkOverlayRenderer::PackRGBA8(gS.curColor[0], gS.curColor[1], gS.curColor[2], gS.curColor[3]);
 	gS.immVerts.push_back(v);
+	gS.immExtras.push_back({ w, gS.curTexCoord1[0], gS.curTexCoord1[1] });
+	gS.immHasExtras |= (w != 1.0f);
 }
 
 static void APIENTRY shim_glVertex2f(GLfloat x, GLfloat y) { EmitVertex3f(x, y, 0.0f); }
 static void APIENTRY shim_glVertex3f(GLfloat x, GLfloat y, GLfloat z) { EmitVertex3f(x, y, z); }
 static void APIENTRY shim_glVertex3fv(const GLfloat* v) { if (v) EmitVertex3f(v[0], v[1], v[2]); }
 static void APIENTRY shim_glVertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
-	if (std::fabs(w) > 1e-6f && w != 1.0f) EmitVertex3f(x / w, y / w, z / w);
-	else EmitVertex3f(x, y, z);
+	if (std::fabs(w) > 1e-6f && w != 1.0f) EmitVertex3f(x / w, y / w, z / w, w);
+	else EmitVertex3f(x, y, z, w);
 }
 
 static void APIENTRY shim_glEnd()
@@ -2814,6 +3009,7 @@ static void APIENTRY shim_glEnd()
 	if (gS.recordingListId != 0) {
 		DListOp op{ DListOpType::DrawPrimitives, gS.beginMode };
 		op.verts = gS.immVerts;
+		if (gS.immHasExtras) op.vertExtras = gS.immExtras;
 		if (!gS.immHadExplicitColor) {
 			op.useLiveColor = true;
 			for (auto& v : op.verts) v.rgba = 0xFFFFFFFFu;
@@ -2824,7 +3020,7 @@ static void APIENTRY shim_glEnd()
 			return;
 		}
 	}
-	SubmitPrimitives(gS.beginMode, gS.immVerts.data(), static_cast<uint32_t>(gS.immVerts.size()));
+	SubmitPrimitives(gS.beginMode, gS.immVerts.data(), static_cast<uint32_t>(gS.immVerts.size()), false, gS.immHasExtras ? gS.immExtras.data() : nullptr);
 	gS.immVerts.clear();
 }
 
@@ -2894,7 +3090,7 @@ static void APIENTRY shim_glDeleteTextures(GLsizei n, const GLuint* textures)
 			if (gS.renderer) {
 				auto& ctx = gS.renderer->GetContext();
 				auto& tc = gS.renderer->GetTextureCache();
-				if (it->second.bindlessSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT) {
+				if (it->second.gbufferOutput < 0 && it->second.bindlessSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT) {
 					tc.ReleaseSlot(ctx, it->second.bindlessSlot);
 				}
 				for (uint32_t ls : it->second.layerSlots) {
@@ -2914,6 +3110,7 @@ static void APIENTRY shim_glDeleteTextures(GLsizei n, const GLuint* textures)
 			if (gS.boundTex2D[u] == id) gS.boundTex2D[u] = 0;
 			if (gS.boundTexArray[u] == id) gS.boundTexArray[u] = 0;
 			if (gS.boundTexCube[u] == id) gS.boundTexCube[u] = 0;
+			if (gS.boundTex3D[u] == id) gS.boundTex3D[u] = 0;
 		}
 	}
 }
@@ -2927,16 +3124,21 @@ static void APIENTRY shim_glBindTexture(GLenum target, GLuint texture)
 {
 	if (gS.recordingListId != 0
 	 && (target == GL_TEXTURE_2D || target == GL_TEXTURE_RECTANGLE
-	  || target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_CUBE_MAP)) {
+	  || target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_CUBE_MAP || target == GL_TEXTURE_3D)) {
 		DListOp op{ DListOpType::BindTexture, target };
 		op.uintA = texture;
 		gS.lists[gS.recordingListId].ops.push_back(std::move(op));
 		if (!gS.recordingExecute) return;
 	}
-	if (texture != 0 && gS.textures.find(texture) == gS.textures.end()) {
-		ShimTexture st{};
-		st.target = target;
-		gS.textures.emplace(texture, std::move(st));
+	if (texture != 0) {
+		const auto it = gS.textures.find(texture);
+		if (it == gS.textures.end()) {
+			ShimTexture st{};
+			st.target = target;
+			gS.textures.emplace(texture, std::move(st));
+		} else if (it->second.gbufferOutput >= 0) {
+			gS.renderer->NotifyWidgetGbufferUse(static_cast<uint32_t>(it->second.gbufferOutput));
+		}
 	}
 	if (target == GL_TEXTURE_2D || target == GL_TEXTURE_RECTANGLE)
 		gS.boundTex2D[gS.activeTexUnit] = texture;
@@ -2944,6 +3146,13 @@ static void APIENTRY shim_glBindTexture(GLenum target, GLuint texture)
 		gS.boundTexArray[gS.activeTexUnit] = texture;
 	else if (target == GL_TEXTURE_CUBE_MAP)
 		gS.boundTexCube[gS.activeTexUnit] = texture;
+	else if (target == GL_TEXTURE_3D)
+		gS.boundTex3D[gS.activeTexUnit] = texture;
+}
+
+static bool IsCubeFaceTarget(GLenum target)
+{
+	return target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z;
 }
 
 static GLuint GetBoundTexForTarget(GLenum target)
@@ -2952,8 +3161,10 @@ static GLuint GetBoundTexForTarget(GLenum target)
 		return gS.boundTex2D[gS.activeTexUnit];
 	if (target == GL_TEXTURE_2D_ARRAY)
 		return gS.boundTexArray[gS.activeTexUnit];
-	if (target == GL_TEXTURE_CUBE_MAP)
+	if (target == GL_TEXTURE_CUBE_MAP || IsCubeFaceTarget(target))
 		return gS.boundTexCube[gS.activeTexUnit];
+	if (target == GL_TEXTURE_3D)
+		return gS.boundTex3D[gS.activeTexUnit];
 	return 0;
 }
 
@@ -2964,6 +3175,7 @@ static bool IsRenderableColorFormat(VkFormat fmt)
 		case VK_FORMAT_R8G8_UNORM:
 		case VK_FORMAT_R8G8B8A8_UNORM:
 		case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+		case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
 		case VK_FORMAT_R16G16B16A16_SFLOAT:
 		case VK_FORMAT_R32G32B32A32_SFLOAT:
 		case VK_FORMAT_R16G16_SFLOAT:
@@ -3026,6 +3238,8 @@ static VkFormat TranslateGLInternalFormat(GLint internalFmt, bool& outAlphaOnly,
 			return VK_FORMAT_R32G32B32A32_SFLOAT;
 		case GL_RGB10_A2:
 			return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+		case GL_R11F_G11F_B10F:
+			return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
 		case GL_COMPRESSED_RGB_S3TC_DXT1_EXT:
 			outCompressed = true;
 			return VK_FORMAT_BC1_RGB_UNORM_BLOCK;
@@ -3500,6 +3714,19 @@ static const void* ResolvePixelSourcePtr(const void* data)
 	return data;
 }
 
+static void ApplyTextureSampling(const ShimTexture& t)
+{
+	auto& tc = gS.renderer->GetTextureCache();
+	tc.SetSlotWrap(gS.renderer->GetContext(), t.bindlessSlot, t.wrapS, t.wrapT);
+	tc.SetSlotAnisotropy(t.bindlessSlot, t.anisotropy);
+	for (const uint32_t layerSlot : t.layerSlots) {
+		if (layerSlot != t.bindlessSlot) {
+			tc.SetSlotWrap(gS.renderer->GetContext(), layerSlot, t.wrapS, t.wrapT);
+			tc.SetSlotAnisotropy(layerSlot, t.anisotropy);
+		}
+	}
+}
+
 static void APIENTRY shim_glTexStorage2D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height)
 {
 	if (!gS.renderer || width <= 0 || height <= 0) return;
@@ -3548,6 +3775,7 @@ static void APIENTRY shim_glTexStorage2D(GLenum target, GLsizei levels, GLenum i
 		gS.renderer->GetContext(), t.width, t.height, vkFmt, t.mipLevels,
 		t.clampEdge, t.nearest, canRT, reuseSlot, true, false
 	);
+	ApplyTextureSampling(t);
 	gS.SetTexFastInfo(id, t.bindlessSlot, t.isAlphaOnly);
 }
 
@@ -3591,6 +3819,7 @@ static void APIENTRY shim_glTexStorage3D(GLenum target, GLsizei levels, GLenum i
 		));
 	}
 	t.bindlessSlot = t.layerSlots.empty() ? VkTextureCache::FALLBACK_WHITE : t.layerSlots[0];
+	ApplyTextureSampling(t);
 	gS.SetTexFastInfo(id, t.bindlessSlot, t.isAlphaOnly);
 }
 
@@ -3601,7 +3830,9 @@ static void APIENTRY shim_glTexImage2D(
 )
 {
 	if (!gS.renderer || width <= 0 || height <= 0) return;
-	if (target != GL_TEXTURE_2D && target != GL_TEXTURE_RECTANGLE) return;
+	const bool cube = IsCubeFaceTarget(target);
+	const uint32_t face = cube ? (target - GL_TEXTURE_CUBE_MAP_POSITIVE_X) : 0u;
+	if (target != GL_TEXTURE_2D && target != GL_TEXTURE_RECTANGLE && !cube) return;
 
 	const GLuint id = GetBoundTexForTarget(target);
 	if (id == 0) return;
@@ -3611,6 +3842,7 @@ static void APIENTRY shim_glTexImage2D(
 	const uint32_t uh = static_cast<uint32_t>(height);
 
 	if (IsDepthInternalFormat(internalformat)) {
+		if (cube) return;
 		if (level == 0) {
 			DestroyTextureSubViews(t);
 			if (t.bindlessSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT) {
@@ -3639,14 +3871,14 @@ static void APIENTRY shim_glTexImage2D(
 		compressed = false;
 		alphaOnly = false;
 	}
-	const bool canRT = !compressed && IsRenderableColorFormat(vkFmt);
+	const bool canRT = !compressed && !cube && IsRenderableColorFormat(vkFmt);
 
 	if (level == 0) {
 		const bool needAlloc = (t.bindlessSlot < VkTextureCache::FIRST_DYNAMIC_SLOT)
-			|| t.width != uw || t.height != uh || t.vkFmt != vkFmt || t.isDepthBufferTex;
+			|| t.width != uw || t.height != uh || t.vkFmt != vkFmt || t.isDepthBufferTex || (t.target == GL_TEXTURE_CUBE_MAP) != cube;
 		if (needAlloc) {
 			DestroyTextureSubViews(t);
-			t.target = target;
+			t.target = cube ? GL_TEXTURE_CUBE_MAP : target;
 			t.width = uw;
 			t.height = uh;
 			t.layers = 1u;
@@ -3668,8 +3900,9 @@ static void APIENTRY shim_glTexImage2D(
 			const uint32_t reuseSlot = (t.bindlessSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT) ? t.bindlessSlot : UINT32_MAX;
 			t.bindlessSlot = gS.renderer->GetTextureCache().AllocateEmptyTexture(
 				gS.renderer->GetContext(), uw, uh, vkFmt, t.mipLevels,
-				t.clampEdge, t.nearest, canRT, reuseSlot, true, false
+				t.clampEdge, t.nearest, canRT, reuseSlot, true, false, cube
 			);
+			ApplyTextureSampling(t);
 			gS.SetTexFastInfo(id, t.bindlessSlot, t.isAlphaOnly);
 		}
 	}
@@ -3681,9 +3914,9 @@ static void APIENTRY shim_glTexImage2D(
 		const void* uploadPtr = ConvertPixelsForUpload(srcPtr, uw, uh, format, type, t.vkFmt, gS.uploadConvBuf, bpp, t.hasCustomSwizzle ? t.swizzle : nullptr);
 		if (uploadPtr == nullptr || bpp == 0u) return;
 		auto& tc = gS.renderer->GetTextureCache();
-		if (!tc.QueueSubImageUpload(gS.renderer->GetContext(), t.bindlessSlot, 0u, 0u, uw, uh, static_cast<uint32_t>(level), uploadPtr, bpp)) {
+		if (cube || !tc.QueueSubImageUpload(gS.renderer->GetContext(), t.bindlessSlot, 0u, 0u, uw, uh, static_cast<uint32_t>(level), uploadPtr, bpp)) {
 			tc.UploadSubImage2D(
-				gS.renderer->GetContext(), t.bindlessSlot, 0u, 0u, uw, uh, static_cast<uint32_t>(level), uploadPtr, bpp
+				gS.renderer->GetContext(), t.bindlessSlot, 0u, 0u, uw, uh, static_cast<uint32_t>(level), uploadPtr, bpp, face
 			);
 		}
 		if (level > 0 && !t.hasMipmaps) {
@@ -3737,7 +3970,9 @@ static void APIENTRY shim_glCompressedTexImage2D(
 )
 {
 	if (!gS.renderer || width <= 0 || height <= 0 || imageSize <= 0) return;
-	if (target != GL_TEXTURE_2D) return;
+	const bool cube = IsCubeFaceTarget(target);
+	const uint32_t face = cube ? (target - GL_TEXTURE_CUBE_MAP_POSITIVE_X) : 0u;
+	if (target != GL_TEXTURE_2D && !cube) return;
 	const GLuint id = GetBoundTexForTarget(target);
 	if (id == 0) return;
 	ShimTexture& t = gS.textures[id];
@@ -3751,10 +3986,10 @@ static void APIENTRY shim_glCompressedTexImage2D(
 
 	if (level == 0) {
 		const bool needAlloc = (t.bindlessSlot < VkTextureCache::FIRST_DYNAMIC_SLOT)
-			|| t.width != uw || t.height != uh || t.vkFmt != vkFmt;
+			|| t.width != uw || t.height != uh || t.vkFmt != vkFmt || (t.target == GL_TEXTURE_CUBE_MAP) != cube;
 		if (needAlloc) {
 			DestroyTextureSubViews(t);
-			t.target = target;
+			t.target = cube ? GL_TEXTURE_CUBE_MAP : target;
 			t.width = uw;
 			t.height = uh;
 			t.layers = 1u;
@@ -3771,8 +4006,9 @@ static void APIENTRY shim_glCompressedTexImage2D(
 			const uint32_t reuseSlot = (t.bindlessSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT) ? t.bindlessSlot : UINT32_MAX;
 			t.bindlessSlot = gS.renderer->GetTextureCache().AllocateEmptyTexture(
 				gS.renderer->GetContext(), uw, uh, vkFmt, t.mipLevels,
-				t.clampEdge, t.nearest, false, reuseSlot, true, false
+				t.clampEdge, t.nearest, false, reuseSlot, true, false, cube
 			);
+			ApplyTextureSampling(t);
 			gS.SetTexFastInfo(id, t.bindlessSlot, false);
 		}
 	}
@@ -3781,14 +4017,22 @@ static void APIENTRY shim_glCompressedTexImage2D(
 	if (srcPtr != nullptr && t.bindlessSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT && level >= 0 && static_cast<uint32_t>(level) < t.mipLevels) {
 		t.isScreenCopyTarget = false;
 		auto& tc = gS.renderer->GetTextureCache();
-		if (!tc.QueueCompressedMipUpload(
+		if (cube || !tc.QueueCompressedMipUpload(
 			gS.renderer->GetContext(), t.bindlessSlot,
 			static_cast<uint32_t>(level), uw, uh, srcPtr, static_cast<uint32_t>(imageSize)))
 		{
 			tc.UploadCompressedMip(
 				gS.renderer->GetContext(), t.bindlessSlot,
-				static_cast<uint32_t>(level), uw, uh, srcPtr, static_cast<uint32_t>(imageSize)
+				static_cast<uint32_t>(level), uw, uh, srcPtr, static_cast<uint32_t>(imageSize), face
 			);
+		}
+		constexpr GLsizei maxKeptBytes = 16 * 1024 * 1024; // 4096x4096 with one byte per texel
+		if (level > 0 || cube || imageSize > maxKeptBytes) {
+			gS.compressedBaseId = 0;
+			gS.compressedBase = {};
+		} else {
+			gS.compressedBaseId = id;
+			gS.compressedBase.assign(static_cast<const uint8_t*>(srcPtr), static_cast<const uint8_t*>(srcPtr) + imageSize);
 		}
 		if (level > 0 && !t.hasMipmaps) {
 			t.hasMipmaps = true;
@@ -3857,12 +4101,56 @@ static void APIENTRY shim_glTexSubImage3D(
 	}
 }
 
+// 3D textures are read-only lookup volumes in BAR (noise), so only their top mip is kept
+static void CreateVolumeTexture(
+	GLint level, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth,
+	GLenum format, GLenum type, const void* pixels
+)
+{
+	const GLuint id = GetBoundTexForTarget(GL_TEXTURE_3D);
+	const auto* src = static_cast<const uint8_t*>(ResolvePixelSourcePtr(pixels));
+	if (id == 0 || level != 0 || src == nullptr || width <= 0 || height <= 0 || depth <= 1 || type != GL_UNSIGNED_BYTE)
+		return;
+	const uint32_t srcCh = (format == GL_RGBA || format == GL_BGRA) ? 4u
+		: ((format == GL_RGB || format == GL_BGR) ? 3u : ((format == GL_RG || format == GL_LUMINANCE_ALPHA) ? 2u : 1u));
+	const uint32_t align = static_cast<uint32_t>(std::max(1, gS.unpackAlignment));
+	const size_t sliceBytes = ((static_cast<size_t>(width) * srcCh + align - 1u) / align) * align * height;
+
+	std::vector<uint8_t> texels;
+	uint32_t bpp = 0u;
+	for (GLsizei d = 0; d < depth; ++d) {
+		const auto* slice = static_cast<const uint8_t*>(ConvertPixelsForUpload(src + d * sliceBytes,
+			static_cast<uint32_t>(width), static_cast<uint32_t>(height), format, type, VK_FORMAT_R8G8B8A8_UNORM, gS.uploadConvBuf, bpp, nullptr));
+		if (slice == nullptr || bpp != 4u)
+			return;
+		texels.insert(texels.end(), slice, slice + static_cast<size_t>(width) * height * bpp);
+	}
+
+	auto& ctx = gS.renderer->GetContext();
+	auto& tc = gS.renderer->GetTextureCache();
+	ShimTexture& t = gS.textures[id];
+	if (t.bindlessSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT)
+		tc.ReleaseSlot(ctx, t.bindlessSlot);
+	t.target = GL_TEXTURE_3D;
+	t.width = static_cast<uint32_t>(width);
+	t.height = static_cast<uint32_t>(height);
+	t.glInternalFmt = internalformat;
+	t.vkFmt = VK_FORMAT_R8G8B8A8_UNORM;
+	t.bindlessSlot = tc.CreateVolumeTexture(ctx, t.width, t.height, static_cast<uint32_t>(depth), t.vkFmt,
+		texels.data(), bpp, t.clampEdge, t.nearest);
+	gS.SetTexFastInfo(id, t.bindlessSlot, false);
+}
+
 static void APIENTRY shim_glTexImage3D(
 	GLenum target, GLint level, GLint internalformat,
 	GLsizei width, GLsizei height, GLsizei depth, GLint /*border*/,
 	GLenum format, GLenum type, const void* pixels
 )
 {
+	if (gS.renderer && target == GL_TEXTURE_3D) {
+		CreateVolumeTexture(level, internalformat, width, height, depth, format, type, pixels);
+		return;
+	}
 	if (!gS.renderer || target != GL_TEXTURE_2D_ARRAY || width <= 0 || height <= 0 || depth <= 0) return;
 	const GLuint id = GetBoundTexForTarget(target);
 	if (id == 0) return;
@@ -3944,6 +4232,7 @@ static void APIENTRY shim_glTexImage3D(
 				));
 			}
 			t.bindlessSlot = t.layerSlots.empty() ? VkTextureCache::FALLBACK_WHITE : t.layerSlots[0];
+			ApplyTextureSampling(t);
 			gS.SetTexFastInfo(id, t.bindlessSlot, t.isAlphaOnly);
 		}
 	}
@@ -4099,6 +4388,7 @@ static void APIENTRY shim_glCompressedTexImage3D(
 				));
 			}
 			t.bindlessSlot = t.layerSlots.empty() ? VkTextureCache::FALLBACK_WHITE : t.layerSlots[0];
+			ApplyTextureSampling(t);
 			gS.SetTexFastInfo(id, t.bindlessSlot, false);
 		}
 	}
@@ -4126,6 +4416,26 @@ static void APIENTRY shim_glCompressedTexImage3D(
 	}
 }
 
+// The HDR screen holds values above 1.0, which post-processing (sharpening, distortion) reads back and redraws
+static void WidenForHdrScreenCopy(GLuint id, ShimTexture& t, uint32_t copyWidth, uint32_t copyHeight)
+{
+	if (!gS.renderer->IsPresentTargetHdr() || t.target != GL_TEXTURE_2D || t.vkFmt != VK_FORMAT_R8G8B8A8_UNORM)
+		return;
+	if (copyWidth < t.width || copyHeight < t.height)
+		return;
+	DestroyTextureSubViews(t);
+	t.vkFmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+	t.mipLevels = 1u;
+	t.hasMipmaps = false;
+	t.renderTargetCapable = true;
+	t.bindlessSlot = gS.renderer->GetTextureCache().AllocateEmptyTexture(
+		gS.renderer->GetContext(), t.width, t.height, t.vkFmt, t.mipLevels,
+		t.clampEdge, t.nearest, true, t.bindlessSlot, true, false
+	);
+	ApplyTextureSampling(t);
+	gS.SetTexFastInfo(id, t.bindlessSlot, t.isAlphaOnly);
+}
+
 static void APIENTRY shim_glCopyTexSubImage2D(
 	GLenum target, GLint level, GLint xoffset, GLint yoffset,
 	GLint x, GLint y, GLsizei width, GLsizei height
@@ -4141,6 +4451,8 @@ static void APIENTRY shim_glCopyTexSubImage2D(
 	auto& ov = gS.renderer->GetOverlayRenderer();
 	if (dstT.bindlessSlot < VkTextureCache::FIRST_DYNAMIC_SLOT || dstT.bindlessSlot >= tc.slots.size())
 		return;
+	if (gS.boundReadFbo == 0 && level == 0 && xoffset == 0 && yoffset == 0)
+		WidenForHdrScreenCopy(id, dstT, static_cast<uint32_t>(width), static_cast<uint32_t>(height));
 	const VkImageObj& dstImg = tc.slots[dstT.bindlessSlot].image;
 	const uint32_t dstMip = static_cast<uint32_t>(level);
 	if (dstImg.image == VK_NULL_HANDLE || dstMip >= dstImg.mipLevels)
@@ -4153,7 +4465,8 @@ static void APIENTRY shim_glCopyTexSubImage2D(
 
 	if (gS.boundReadFbo == 0) {
 		ov.QueueScreenImageCopy(
-			dstImg.image, dstMipExt, dstMip,
+			dstImg.image, dstT.renderTargetCapable ? GetOrCreateTextureSubView(dstT, dstMip, 0u) : VK_NULL_HANDLE,
+			dstImg.format, dstMipExt, dstMip,
 			xoffset, yoffset, x, y,
 			static_cast<uint32_t>(width), static_cast<uint32_t>(height)
 		);
@@ -4201,6 +4514,57 @@ static void APIENTRY shim_glCopyTexImage2D(
 	shim_glCopyTexSubImage2D(target, level, 0, 0, x, y, width, height);
 }
 
+static void GenerateCompressedMipmaps(GLuint id, ShimTexture& t)
+{
+	int flags = 0;
+	switch (t.vkFmt) {
+		case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
+		case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: flags = squish::kDxt1; break;
+		case VK_FORMAT_BC2_UNORM_BLOCK:      flags = squish::kDxt3; break;
+		case VK_FORMAT_BC3_UNORM_BLOCK:      flags = squish::kDxt5; break;
+		default: return;
+	}
+	if (t.hasMipmaps || t.mipLevels <= 1u || gS.compressedBaseId != id)
+		return;
+	uint32_t w = t.width;
+	uint32_t h = t.height;
+	if (gS.compressedBase.size() < static_cast<size_t>(squish::GetStorageRequirements(w, h, flags)))
+		return;
+
+	auto& ctx = gS.renderer->GetContext();
+	auto& tc = gS.renderer->GetTextureCache();
+	std::vector<uint8_t> src(static_cast<size_t>(w) * h * 4u);
+	std::vector<uint8_t> dst;
+	std::vector<uint8_t> blocks;
+	squish::DecompressImage(src.data(), w, h, gS.compressedBase.data(), flags);
+	for (uint32_t level = 1; level < t.mipLevels; ++level) {
+		const uint32_t dw = std::max(1u, w >> 1u);
+		const uint32_t dh = std::max(1u, h >> 1u);
+		dst.resize(static_cast<size_t>(dw) * dh * 4u);
+		for (uint32_t y = 0; y < dh; ++y) {
+			const uint8_t* rowA = &src[static_cast<size_t>(std::min(y * 2u, h - 1u)) * w * 4u];
+			const uint8_t* rowB = &src[static_cast<size_t>(std::min(y * 2u + 1u, h - 1u)) * w * 4u];
+			for (uint32_t x = 0; x < dw; ++x) {
+				const size_t xa = std::min(x * 2u, w - 1u) * 4u;
+				const size_t xb = std::min(x * 2u + 1u, w - 1u) * 4u;
+				for (uint32_t c = 0; c < 4u; ++c)
+					dst[(static_cast<size_t>(y) * dw + x) * 4u + c] = static_cast<uint8_t>((rowA[xa + c] + rowA[xb + c] + rowB[xa + c] + rowB[xb + c] + 2) / 4);
+			}
+		}
+		blocks.resize(squish::GetStorageRequirements(dw, dh, flags));
+		squish::CompressImage(dst.data(), dw, dh, blocks.data(), flags | squish::kColourRangeFit);
+		if (!tc.QueueCompressedMipUpload(ctx, t.bindlessSlot, level, dw, dh, blocks.data(), static_cast<uint32_t>(blocks.size())))
+			tc.UploadCompressedMip(ctx, t.bindlessSlot, level, dw, dh, blocks.data(), static_cast<uint32_t>(blocks.size()));
+		src.swap(dst);
+		w = dw;
+		h = dh;
+	}
+	gS.compressedBaseId = 0;
+	gS.compressedBase = {};
+	t.hasMipmaps = true;
+	tc.UpdateSamplerForSlot(ctx, t.bindlessSlot, t.clampEdge, t.nearest, t.wantMipFilter);
+}
+
 static void APIENTRY shim_glGenerateMipmap(GLenum target)
 {
 	if (!gS.renderer) return;
@@ -4208,6 +4572,11 @@ static void APIENTRY shim_glGenerateMipmap(GLenum target)
 	if (id == 0) return;
 	auto it = gS.textures.find(id);
 	if (it == gS.textures.end()) return;
+	if (it->second.isCompressed) {
+		if (target == GL_TEXTURE_2D && it->second.bindlessSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT)
+			GenerateCompressedMipmaps(id, it->second);
+		return;
+	}
 	auto& ctx = gS.renderer->GetContext();
 	auto& tc = gS.renderer->GetTextureCache();
 	auto& ov = gS.renderer->GetOverlayRenderer();
@@ -4248,16 +4617,22 @@ static void APIENTRY shim_glTexParameteri(GLenum target, GLenum pname, GLint par
 
 	bool changed = false;
 	if (pname == GL_TEXTURE_WRAP_S || pname == GL_TEXTURE_WRAP_T) {
-		const bool clamp = (param == GL_CLAMP_TO_EDGE || param == GL_CLAMP_TO_BORDER);
-		if (it->second.clampEdge != clamp) { it->second.clampEdge = clamp; changed = true; }
+		const VkTextureCache::WrapMode wrap = (param == GL_REPEAT) ? VkTextureCache::WRAP_REPEAT
+			: ((param == GL_MIRRORED_REPEAT) ? VkTextureCache::WRAP_MIRROR : VkTextureCache::WRAP_CLAMP);
+		(pname == GL_TEXTURE_WRAP_S ? it->second.wrapS : it->second.wrapT) = wrap;
+		it->second.clampEdge = (it->second.wrapS == VkTextureCache::WRAP_CLAMP);
+		ApplyTextureSampling(it->second);
+	} else if (pname == GL_TEXTURE_MAX_ANISOTROPY_EXT) {
+		it->second.anisotropy = static_cast<float>(param);
+		ApplyTextureSampling(it->second);
 	} else if (pname == GL_TEXTURE_MAG_FILTER) {
 		const bool near = (param == GL_NEAREST);
 		if (it->second.nearest != near) { it->second.nearest = near; changed = true; }
 	} else if (pname == GL_TEXTURE_MIN_FILTER) {
-		const bool near = (param == GL_NEAREST || param == GL_NEAREST_MIPMAP_NEAREST);
+		// Samplers carry a single filter, which follows GL_TEXTURE_MAG_FILTER: $normals and $heightmap ask for
+		// MAG=LINEAR with MIN=NEAREST, and look blocky up close if the MIN filter overrides that
 		const bool mip = (param == GL_LINEAR_MIPMAP_LINEAR || param == GL_LINEAR_MIPMAP_NEAREST
 			|| param == GL_NEAREST_MIPMAP_LINEAR || param == GL_NEAREST_MIPMAP_NEAREST);
-		if (it->second.nearest != near) { it->second.nearest = near; changed = true; }
 		if (it->second.wantMipFilter != mip) { it->second.wantMipFilter = mip; changed = true; }
 	} else if (pname == GL_TEXTURE_MAX_LEVEL) {
 		it->second.maxLevel = std::max<int32_t>(0, param);
@@ -4415,6 +4790,31 @@ static void APIENTRY shim_glBindBufferBase(GLenum target, GLuint index, GLuint b
 	shim_glBindBufferRange(target, index, buffer, 0, 0);
 }
 
+// Versions count up across all buffers, so an id that is used again never repeats one
+static void MarkBufferWritten(ShimBuffer& b, size_t offset, size_t size)
+{
+	static uint64_t lastVersion = 1;
+	b.version = ++lastVersion;
+	if (b.data.size() < VkGL4BufferRef::LARGE_SIZE) {
+		b.chunkVersions.clear();
+		return;
+	}
+	constexpr size_t CHUNK = VkGL4BufferRef::CHUNK_SIZE;
+	b.chunkVersions.resize((b.data.size() + CHUNK - 1u) / CHUNK, b.version);
+	const size_t end = std::min((offset + size + CHUNK - 1u) / CHUNK, b.chunkVersions.size());
+	for (size_t c = offset / CHUNK; c < end; ++c)
+		b.chunkVersions[c] = b.version;
+}
+
+static void GrowBuffer(ShimBuffer& b, size_t size)
+{
+	const size_t oldSize = b.data.size();
+	if (size <= oldSize)
+		return;
+	b.data.resize(size);
+	MarkBufferWritten(b, oldSize, size - oldSize);
+}
+
 static void APIENTRY shim_glBufferData(GLenum target, GLsizeiptr size, const void* data, GLenum /*usage*/)
 {
 	const GLuint id = GetBoundBufferSlot(target);
@@ -4425,7 +4825,7 @@ static void APIENTRY shim_glBufferData(GLenum target, GLsizeiptr size, const voi
 	if (data != nullptr && size > 0) {
 		std::memcpy(b.data.data(), data, static_cast<size_t>(size));
 	}
-	++b.version;
+	MarkBufferWritten(b, 0u, b.data.size());
 }
 
 static void APIENTRY shim_glBufferStorage(GLenum target, GLsizeiptr size, const void* data, GLbitfield /*flags*/)
@@ -4439,10 +4839,24 @@ static void APIENTRY shim_glBufferSubData(GLenum target, GLintptr offset, GLsize
 	if (id == 0 || data == nullptr || offset < 0 || size <= 0) return;
 	auto it = gS.buffers.find(id);
 	if (it == gS.buffers.end()) return;
-	if (static_cast<size_t>(offset + size) > it->second.data.size())
-		it->second.data.resize(static_cast<size_t>(offset + size));
-	std::memcpy(it->second.data.data() + offset, data, static_cast<size_t>(size));
-	++it->second.version;
+	ShimBuffer& b = it->second;
+	const size_t end = static_cast<size_t>(offset + size);
+	GrowBuffer(b, end);
+	if (b.chunkVersions.empty()) {
+		std::memcpy(b.data.data() + offset, data, static_cast<size_t>(size));
+		MarkBufferWritten(b, static_cast<size_t>(offset), static_cast<size_t>(size));
+		return;
+	}
+	// The engine rewrites the data of all units and features every frame, most of it with the same values
+	for (size_t begin = static_cast<size_t>(offset); begin < end; ) {
+		const size_t len = std::min(end, (begin / VkGL4BufferRef::CHUNK_SIZE + 1u) * VkGL4BufferRef::CHUNK_SIZE) - begin;
+		const uint8_t* src = static_cast<const uint8_t*>(data) + (begin - static_cast<size_t>(offset));
+		if (std::memcmp(b.data.data() + begin, src, len) != 0) {
+			std::memcpy(b.data.data() + begin, src, len);
+			MarkBufferWritten(b, begin, len);
+		}
+		begin += len;
+	}
 }
 
 static void APIENTRY shim_glClearBufferData(
@@ -4455,12 +4869,12 @@ static void APIENTRY shim_glClearBufferData(
 	if (it == gS.buffers.end()) return;
 	auto& buf = it->second.data;
 	if (buf.empty()) {
-		++it->second.version;
+		MarkBufferWritten(it->second, 0u, buf.size());
 		return;
 	}
 	if (data == nullptr) {
 		std::memset(buf.data(), 0, buf.size());
-		++it->second.version;
+		MarkBufferWritten(it->second, 0u, buf.size());
 		return;
 	}
 	size_t comps = 1u;
@@ -4486,7 +4900,7 @@ static void APIENTRY shim_glClearBufferData(
 			std::memcpy(buf.data() + off, data, n);
 		}
 	}
-	++it->second.version;
+	MarkBufferWritten(it->second, 0u, buf.size());
 }
 
 static void APIENTRY shim_glCopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintptr readOffset, GLintptr writeOffset, GLsizeiptr size)
@@ -4500,10 +4914,9 @@ static void APIENTRY shim_glCopyBufferSubData(GLenum readTarget, GLenum writeTar
 	if (sit == gS.buffers.end() || dit == gS.buffers.end()) return;
 	if (static_cast<size_t>(readOffset) >= sit->second.data.size()) return;
 	const size_t avail = std::min<size_t>(static_cast<size_t>(size), sit->second.data.size() - static_cast<size_t>(readOffset));
-	if (static_cast<size_t>(writeOffset) + avail > dit->second.data.size())
-		dit->second.data.resize(static_cast<size_t>(writeOffset) + avail);
+	GrowBuffer(dit->second, static_cast<size_t>(writeOffset) + avail);
 	std::memmove(dit->second.data.data() + writeOffset, sit->second.data.data() + readOffset, avail);
-	++dit->second.version;
+	MarkBufferWritten(dit->second, static_cast<size_t>(writeOffset), avail);
 }
 
 static void APIENTRY shim_glGetBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, void* data)
@@ -4523,10 +4936,11 @@ static void* APIENTRY shim_glMapBufferRange(GLenum target, GLintptr offset, GLsi
 	if (id == 0 || offset < 0 || length < 0) return nullptr;
 	auto it = gS.buffers.find(id);
 	if (it == gS.buffers.end()) return nullptr;
-	if (static_cast<size_t>(offset + length) > it->second.data.size())
-		it->second.data.resize(static_cast<size_t>(offset + length));
+	GrowBuffer(it->second, static_cast<size_t>(offset + length));
 	it->second.mapped = true;
-	++it->second.version;
+	it->second.mappedOffset = static_cast<size_t>(offset);
+	it->second.mappedSize = static_cast<size_t>(length);
+	MarkBufferWritten(it->second, it->second.mappedOffset, it->second.mappedSize);
 	return it->second.data.empty() ? nullptr : (it->second.data.data() + offset);
 }
 
@@ -4537,7 +4951,9 @@ static void* APIENTRY shim_glMapBuffer(GLenum target, GLenum /*access*/)
 	auto it = gS.buffers.find(id);
 	if (it == gS.buffers.end()) return nullptr;
 	it->second.mapped = true;
-	++it->second.version;
+	it->second.mappedOffset = 0u;
+	it->second.mappedSize = it->second.data.size();
+	MarkBufferWritten(it->second, 0u, it->second.mappedSize);
 	return it->second.data.empty() ? nullptr : it->second.data.data();
 }
 
@@ -4546,7 +4962,7 @@ static void APIENTRY shim_glFlushMappedBufferRange(GLenum target, GLintptr /*off
 	const GLuint id = GetBoundBufferSlot(target);
 	if (id != 0) {
 		auto it = gS.buffers.find(id);
-		if (it != gS.buffers.end()) ++it->second.version;
+		if (it != gS.buffers.end()) MarkBufferWritten(it->second, it->second.mappedOffset, it->second.mappedSize);
 	}
 }
 
@@ -4557,7 +4973,7 @@ static GLboolean APIENTRY shim_glUnmapBuffer(GLenum target)
 		auto it = gS.buffers.find(id);
 		if (it != gS.buffers.end()) {
 			it->second.mapped = false;
-			++it->second.version;
+			MarkBufferWritten(it->second, it->second.mappedOffset, it->second.mappedSize);
 		}
 	}
 	return GL_TRUE;
@@ -4734,6 +5150,7 @@ static VkGL4BufferRef MakeGL4BufRef(GLuint glBufId, GLintptr rangeOff = 0, GLsiz
 	// Bypass frame-dedup cache if buffer is persistently/currently mapped so live CPU writes are always captured
 	ref.glBufId = it->second.mapped ? 0u : glBufId;
 	ref.version = it->second.version;
+	ref.chunkVersions = it->second.chunkVersions.empty() ? nullptr : it->second.chunkVersions.data();
 	ref.cpuData = it->second.data.data();
 	ref.cpuSize = static_cast<uint32_t>(it->second.data.size());
 	ref.rangeOffset = static_cast<uint32_t>(std::max<GLintptr>(0, rangeOff));
@@ -4804,6 +5221,39 @@ static bool TryEmitGL4Draw(
 		}
 	}
 
+	// Compatibility inputs without a buffer: client arrays take the decoding path, others read OpenGL's current value
+	float currentAttribs[12];
+	const uint32_t compatInputs = gS.renderer->GetGL4Runtime().GetCompatInputs(gS.boundProgram);
+	if (compatInputs != 0u) {
+		if (in.numVertAttribs == 0u && gS.clientVertEnabled)
+			return false;
+		const float values[3][4] = {
+			{ gS.curColor[0], gS.curColor[1], gS.curColor[2], gS.curColor[3] },
+			{ gS.curTexCoord[0], gS.curTexCoord[1], 0.0f, 1.0f },
+			{ gS.curTexCoord1[0], gS.curTexCoord1[1], 0.0f, 1.0f },
+		};
+		static constexpr uint32_t locs[3] = { VkGL4Runtime::COMPAT_LOC_COLOR, VkGL4Runtime::COMPAT_LOC_TEXCOORD0, VkGL4Runtime::COMPAT_LOC_TEXCOORD1 };
+		std::memcpy(currentAttribs, values, sizeof(currentAttribs));
+		int8_t constBinding = -1;
+		for (uint32_t i = 0; i < 3u; ++i) {
+			if ((compatInputs & (1u << locs[i])) == 0u || (vao.attribs[locs[i]].enabled && vao.attribs[locs[i]].vboId != 0))
+				continue;
+			if (constBinding < 0) {
+				if (in.numVertBindings >= 4u) break;
+				constBinding = static_cast<int8_t>(in.numVertBindings++);
+				in.vertBufs[constBinding].cpuData = currentAttribs;
+				in.vertBufs[constBinding].cpuSize = sizeof(currentAttribs);
+				in.vertStride[constBinding] = 0u; // every vertex reads the same data
+			}
+			if (in.numVertAttribs >= 16u) break;
+			VkGL4VertexAttrKey& ak = in.vertAttribs[in.numVertAttribs++];
+			ak.location = static_cast<uint8_t>(locs[i]);
+			ak.binding = static_cast<uint8_t>(constBinding);
+			ak.vkFormatIdx = 3u; // VK_FORMAT_R32G32B32A32_SFLOAT
+			ak.offset = i * 16u;
+		}
+	}
+
 	if (indexed) {
 		if (vao.eboId == 0) return true;
 		in.indexBuf = MakeGL4BufRef(vao.eboId);
@@ -4811,6 +5261,48 @@ static bool TryEmitGL4Draw(
 	}
 
 	return DispatchGL4Draw(in);
+}
+
+// GL texture behind $map_gbuffer_zvaltex, 0 without a map
+static GLuint GetMapGBufferDepthTexId()
+{
+	CBaseGroundDrawer* groundDrawer = (readMap != nullptr) ? readMap->GetGroundDrawer() : nullptr;
+	const GL::GeometryBuffer* geomBuffer = (groundDrawer != nullptr) ? groundDrawer->GetGeometryBuffer() : nullptr;
+	return (geomBuffer != nullptr) ? geomBuffer->GetBufferTexture(GL::GeometryBuffer::ATTACHMENT_ZVALTEX) : 0u;
+}
+
+// Points the textures behind $map_gbuffer_* and $model_gbuffer_* at the images the renderer fills instead
+static void AliasGBufferTextures()
+{
+	CBaseGroundDrawer* groundDrawer = (readMap != nullptr) ? readMap->GetGroundDrawer() : nullptr;
+	const GL::GeometryBuffer* geomBuffers[2] = {
+		(groundDrawer != nullptr) ? groundDrawer->GetGeometryBuffer() : nullptr,
+		CModelDrawerConcept::GetGeometryBuffer(),
+	};
+	static constexpr std::pair<uint32_t, uint32_t> outputs[] = {
+		{ GL::GeometryBuffer::ATTACHMENT_NORMTEX, CVkRenderer::WIDGET_GBUFFER_NORM },
+		{ GL::GeometryBuffer::ATTACHMENT_DIFFTEX, CVkRenderer::WIDGET_GBUFFER_DIFF },
+		{ GL::GeometryBuffer::ATTACHMENT_EMITTEX, CVkRenderer::WIDGET_GBUFFER_EMIT },
+		{ GL::GeometryBuffer::ATTACHMENT_MISCTEX, CVkRenderer::WIDGET_GBUFFER_MISC },
+	};
+	for (const GL::GeometryBuffer* geomBuffer : geomBuffers) {
+		for (const auto& [attachment, output] : outputs) {
+			const GLuint id = (geomBuffer != nullptr) ? geomBuffer->GetBufferTexture(attachment) : 0u;
+			const uint32_t slot = gS.renderer->GetWidgetGbufferSlot(output);
+			const auto it = (id != 0u && slot != 0u) ? gS.textures.find(id) : gS.textures.end();
+			if (it == gS.textures.end() || (it->second.gbufferOutput >= 0 && it->second.bindlessSlot == slot))
+				continue;
+			ShimTexture& tex = it->second;
+			if (tex.gbufferOutput < 0) {
+				DestroyTextureSubViews(tex);
+				if (tex.bindlessSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT)
+					gS.renderer->GetTextureCache().ReleaseSlot(gS.renderer->GetContext(), tex.bindlessSlot);
+			}
+			tex.bindlessSlot = slot;
+			tex.gbufferOutput = static_cast<int32_t>(output);
+			gS.SetTexFastInfo(id, slot, false);
+		}
+	}
 }
 
 /*
@@ -4823,6 +5315,15 @@ static bool TryEmitGL4Draw(
  */
 static bool DispatchGL4Draw(VkGL4DrawInput& in)
 {
+	gS.renderer->GetGL4Runtime().SetCompatState(in.progId,
+		gS.matStack[0].back().m, gS.matStack[1].back().m, gS.matStack[2].back().m,
+		in.glMode == GL_POINTS && gS.pointSpriteEnabled && gS.pointCoordReplace);
+	if (gS.boundDrawFbo == 0) {
+		const auto pit = gS.programs.find(in.progId);
+		if (pit != gS.programs.end() && pit->second.isSharpenFilter)
+			gS.renderer->NotifyWidgetSharpening();
+	}
+
 	for (uint32_t i = 0; i < 16u; ++i) {
 		if (gS.uboBindings[i].bufId != 0)
 			in.ubos[i] = MakeGL4BufRef(gS.uboBindings[i].bufId, gS.uboBindings[i].offset, gS.uboBindings[i].size);
@@ -4831,9 +5332,17 @@ static bool DispatchGL4Draw(VkGL4DrawInput& in)
 	}
 
 	in.depthCopyView = gS.renderer->GetGL4DepthCopyView();
+	in.mapDepthView = gS.renderer->GetGL4MapDepthView();
 	in.shadowMapView = gS.renderer->GetShadowMapView();
+	const GLuint mapDepthTexId = GetMapGBufferDepthTexId();
 	const GLuint shadowTexId = shadowHandler.GetShadowTextureID();
+	const uint32_t sampledUnits = gS.renderer->GetGL4Runtime().GetSampledUnits(in.progId);
+	bool readsGBufferColors = false;
 	for (uint32_t u = 0; u < 16u; ++u) {
+		if ((sampledUnits & (1u << u)) == 0u) {
+			in.texUnitSlots[u] = in.texUnitVolumeSlots[u] = VkTextureCache::FALLBACK_WHITE;
+			continue;
+		}
 		GLuint tid = gS.boundTex2D[u];
 		if (tid == 0) tid = gS.boundTexArray[u];
 		if (tid == 0) tid = gS.boundTexCube[u];
@@ -4845,15 +5354,30 @@ static bool DispatchGL4Draw(VkGL4DrawInput& in)
 				auto tit = gS.textures.find(tid);
 				if (tit != gS.textures.end()) {
 					if (tit->second.isDepthBufferTex) {
-						in.depthUnitMask |= static_cast<uint16_t>(1u << u);
+						uint16_t& unitMask = (tid == mapDepthTexId) ? in.mapDepthUnitMask : in.depthUnitMask;
+						unitMask |= static_cast<uint16_t>(1u << u);
 					} else {
 						slot = tit->second.bindlessSlot;
+						readsGBufferColors |= (tit->second.gbufferOutput >= 0);
 					}
 				}
 			}
 		}
 		in.texUnitSlots[u] = slot;
+		in.texUnitVolumeSlots[u] = VkTextureCache::FALLBACK_WHITE;
+		if (gS.boundTex3D[u] != 0) {
+			const auto vit = gS.textures.find(gS.boundTex3D[u]);
+			if (vit != gS.textures.end())
+				in.texUnitVolumeSlots[u] = vit->second.bindlessSlot;
+		}
 	}
+
+	if (readsGBufferColors && gS.boundDrawFbo == 0 && !gS.renderer->HasWidgetGbuffer())
+		return true;
+	if (in.mapDepthUnitMask != 0u)
+		gS.renderer->NotifyMapDepthUse();
+	if (in.depthUnitMask != 0u)
+		gS.renderer->NotifySceneDepthUse();
 
 	in.blendEnable = gS.blendEnabled;
 	in.blendSrcC = gS.blendSrcRgb;
@@ -5210,6 +5734,7 @@ static void ExecuteDisplayList(GLuint id, int depth)
 				shim_glStencilMaskSeparate(op.enumA, op.uintA);
 				break;
 			case DListOpType::ClearStencil:  shim_glClearStencil(op.ints[0]); break;
+			case DListOpType::PointCoordReplace: gS.pointCoordReplace = (op.uintA != 0u); break;
 			case DListOpType::PushAttrib:    shim_glPushAttrib(static_cast<GLbitfield>(op.uintA)); break;
 			case DListOpType::PopAttrib:     shim_glPopAttrib(); break;
 			case DListOpType::Scissor:       shim_glScissor(op.ints[0], op.ints[1], op.ints[2], op.ints[3]); break;
@@ -5222,7 +5747,7 @@ static void ExecuteDisplayList(GLuint id, int depth)
 				ReplayUniformOp(op);
 				break;
 			case DListOpType::DrawPrimitives:
-				SubmitPrimitives(op.enumA, op.verts.data(), static_cast<uint32_t>(op.verts.size()), op.useLiveColor);
+				SubmitPrimitives(op.enumA, op.verts.data(), static_cast<uint32_t>(op.verts.size()), op.useLiveColor, op.vertExtras.empty() ? nullptr : op.vertExtras.data(), &op);
 				break;
 		}
 	}
@@ -5338,10 +5863,21 @@ static void APIENTRY shim_glGenQueries(GLsizei n, GLuint* ids)
 	for (GLsizei i = 0; i < n; ++i) ids[i] = gS.nextQueryId++;
 }
 
+// Queries aren't recorded: samples count as passed, or widgets skip what they think is hidden
+static constexpr GLint QUERY_RESULT_VISIBLE = 1;
+
 static void APIENTRY shim_glGetQueryObjectiv(GLuint /*id*/, GLenum pname, GLint* params)
 {
 	if (!params) return;
-	*params = (pname == GL_QUERY_RESULT_AVAILABLE) ? GL_TRUE : 0;
+	*params = (pname == GL_QUERY_RESULT_AVAILABLE) ? GL_TRUE : QUERY_RESULT_VISIBLE;
+}
+static void APIENTRY shim_glGetQueryObjectuiv(GLuint /*id*/, GLenum /*pname*/, GLuint* params)
+{
+	if (params) *params = QUERY_RESULT_VISIBLE;
+}
+static void APIENTRY shim_glGetQueryObjectui64v(GLuint /*id*/, GLenum /*pname*/, GLuint64* params)
+{
+	if (params) *params = QUERY_RESULT_VISIBLE;
 }
 
 static GLsync APIENTRY shim_glFenceSync(GLenum, GLbitfield)
@@ -5411,14 +5947,24 @@ static bool IsDeferredOrEngineWorldShader(const std::string& src)
 	// Engine GL4 SMF/Decal shaders are already rendered natively by CVkRenderer
 	if (src.find("SMF_WATER_ABSORPTION") != std::string::npos && src.find("SMF_INTENSITY_MULT") != std::string::npos)
 		return true;
-	// Deferred G-buffer post-process shaders sample unpopulated GL deferred G-buffer textures
-	if (src.find("mapDepths") != std::string::npos && src.find("modelDepths") != std::string::npos)
-		return true;
-	if (src.find("modelNormalTex") != std::string::npos && src.find("mapNormalTex") != std::string::npos)
-		return true;
-	if (src.find("gbufDepthTex") != std::string::npos || src.find("map_gbuffer_") != std::string::npos)
-		return true;
 	return false;
+}
+
+// Post-process effects reading G-buffer colours the renderer doesn't provide at the moment. Depth always is.
+static bool NeedsGBufferColors(const std::string& fragSrc)
+{
+	if (gS.renderer->WillHaveWidgetGbuffer())
+		return false;
+	static const std::regex samplerRe(R"((?:^|\n)[ \t]*(?:layout\s*\([^)\n]*\)\s*)?uniform\s+sampler2D\s+(modelNormals|modelNormalTex|modelExtra|modelDiffuse|modelDiffuseTex|modelEmitTex|modelMisc|(map|model)_gbuffer_(norm|diff|spec|emit|misc)tex)\b)");
+	return std::regex_search(fragSrc, samplerRe);
+}
+
+// Engine shaders whose draws CVkRenderer does itself
+static bool IsReplacedByRenderer(const std::string& vertSrc, const std::string& fragSrc)
+{
+	return vertSrc.find("particleStartPos") != std::string::npos // nano spray
+		|| vertSrc.find("SHADOWGEN_PROGRAM") != std::string::npos
+		|| NeedsGBufferColors(fragSrc);
 }
 
 static bool IsUnsupportedGL4Source(const std::string& src)
@@ -5564,9 +6110,6 @@ static void APIENTRY shim_glLinkProgram(GLuint program)
 		p.kind = (allFs.find(".x;") != std::string::npos) ? ShimShaderKind::FontAlpha : ShimShaderKind::FontColor;
 	} else if (allFs.find("srcClamp") != std::string::npos && allFs.find("textureLod") != std::string::npos) {
 		p.kind = ShimShaderKind::TextureRenderAtlas;
-	} else if (allFs.find("minimapTex") != std::string::npos) {
-		p.kind = ShimShaderKind::RenderBufferTex;
-		p.texUnit = (allFs.find("infomapTex") != std::string::npos) ? 1 : 0;
 	} else if (allVs.find("apos") != std::string::npos && (allFs.find("ucolor") != std::string::npos || allFs.find("outColor") != std::string::npos)) {
 		const bool hasTex = (allFs.find("texture(") != std::string::npos || allVs.find("vtex") != std::string::npos || allVs.find("as") != std::string::npos);
 		const bool hasCol = (allVs.find("vc") != std::string::npos || allVs.find("vcol") != std::string::npos);
@@ -5583,18 +6126,10 @@ static void APIENTRY shim_glLinkProgram(GLuint program)
 		p.linked = true;
 		p.valid = true;
 		return;
-	} else if ((allFs.find("maskTex") != std::string::npos && allFs.find("cloudTex") != std::string::npos)
-	        || (allFs.find("waterLevel") != std::string::npos && allFs.find("heatDistort") != std::string::npos)
-	        || (allFs.find("decalTex") != std::string::npos && allFs.find("strength") != std::string::npos)) {
-		p.kind = ShimShaderKind::UnsupportedGL4;
-		p.linked = false;
-		p.valid = false;
-		return;
 	} else if ((allFs.find("normalXZ") != std::string::npos && allFs.find("shadingVal") != std::string::npos)
 	        || allFs.find("fragData = float(f > 0.0)") != std::string::npos
-	        || (allFs.find("texRadar") != std::string::npos && allFs.find("texJammer") != std::string::npos)
-	        || allFs.find("alwaysColor") != std::string::npos
-	        || allFs.find("losColor") != std::string::npos) {
+	        || (allFs.find("texRadar") != std::string::npos && allFs.find("texJammer") != std::string::npos)) {
+		// Results CVkRenderer uploads from the CPU: $shading, $normals, $info:los, $info:airlos and $info:radar
 		p.kind = ShimShaderKind::NoopEnginePass;
 		p.linked = true;
 		p.valid = true;
@@ -5611,35 +6146,28 @@ static void APIENTRY shim_glLinkProgram(GLuint program)
 		p.valid = true;
 		return;
 	} else {
-		// Check if this is a GL4 / custom shader that should compile natively via shaderc -> Vulkan 1.4!
-		const bool usesCompatMvp = (allVs.find("gl_Vertex") != std::string::npos
-			&& allVs.find("gl_ModelViewProjectionMatrix") != std::string::npos);
-		const bool hasUnsupportedCompat = (allVs.find("gl_Normal") != std::string::npos
-			|| allVs.find("gl_LightSource") != std::string::npos
-			|| allFs.find("gl_LightSource") != std::string::npos
-			|| allVs.find("gl_MultiTexCoord") != std::string::npos
-			|| allVs.find("gl_FrontColor") != std::string::npos
-			|| allVs.find("gl_Color") != std::string::npos
-			|| allVs.find("gl_TexCoord") != std::string::npos
-			|| allFs.find("texture2D") != std::string::npos);
-		const bool wantsGL4 = IsGL4RuntimeAvailable()
-			&& !allVs.empty() && !allFs.empty()
-			&& !IsDeferredOrEngineWorldShader(allVs) && !IsDeferredOrEngineWorldShader(allFs)
+		// Everything else is compiled as written.  Shaders the renderer replaces, or that need inputs
+		// it doesn't have, are the exception.
+		const bool isModern = !allVs.empty() && !allFs.empty()
 			&& (allVs.find("#version 4") != std::string::npos
 			 || allFs.find("#version 4") != std::string::npos
 			 || !allGs.empty()
 			 || allVs.find("UniformMatricesBuffer") != std::string::npos
 			 || allVs.find("std430") != std::string::npos
-			 || allVs.find("MatrixBuffer") != std::string::npos
-			 || (usesCompatMvp && !hasUnsupportedCompat));
-
-		if (wantsGL4) {
-			if (gS.renderer->GetGL4Runtime().LinkProgram(gS.renderer->GetContext(), program, allVs, allGs, allFs, p.errorLog)) {
+			 || allVs.find("MatrixBuffer") != std::string::npos);
+		if (IsGL4RuntimeAvailable() && !allFs.empty() && !IsReplacedByRenderer(allVs, allFs)
+				&& !IsDeferredOrEngineWorldShader(allVs) && !IsDeferredOrEngineWorldShader(allFs)) {
+			if (gS.renderer->GetGL4Runtime().LinkProgram(gS.renderer->GetContext(), program, allVs, allGs, allFs, p.attribLocs, p.errorLog)) {
 				p.kind = ShimShaderKind::NativeVkGL4;
+				p.isSharpenFilter = (allFs.find("screenCopyTex") != std::string::npos && allFs.find("lobe") != std::string::npos);
 				p.linked = true;
 				p.valid = true;
 				return;
 			}
+			if (!isModern)
+				LOG_L(L_WARNING, "[VkGLShim] program %u drawn without its shader: %s", program, p.errorLog.c_str());
+		}
+		if (isModern || NeedsGBufferColors(allFs)) {
 			p.kind = ShimShaderKind::UnsupportedGL4;
 			p.linked = false;
 			p.valid = false;
@@ -6802,7 +7330,11 @@ void Install(CVkRenderer* renderer)
 	glad_glTexCoord3f = shim_glTexCoord3f;
 	glad_glTexCoord4f = shim_glTexCoord4f;
 	glad_glTexCoord4fv = shim_glTexCoord4fv;
+	glad_glMultiTexCoord1f = shim_glMultiTexCoord1f;
 	glad_glMultiTexCoord2f = shim_glMultiTexCoord2f;
+	glad_glMultiTexCoord3f = shim_glMultiTexCoord3f;
+	glad_glMultiTexCoord4f = shim_glMultiTexCoord4f;
+	glad_glTexEnvi = shim_glTexEnvi;
 	glad_glMultiTexCoord2fARB = shim_glMultiTexCoord2f;
 	glad_glBegin = shim_glBegin;
 	glad_glEnd = shim_glEnd;
@@ -6929,6 +7461,8 @@ void Install(CVkRenderer* renderer)
 	glad_glGenRenderbuffersEXT = shim_glGenRenderbuffers;
 	glad_glGenQueries = shim_glGenQueries;
 	glad_glGetQueryObjectiv = shim_glGetQueryObjectiv;
+	glad_glGetQueryObjectuiv = shim_glGetQueryObjectuiv;
+	glad_glGetQueryObjectui64v = shim_glGetQueryObjectui64v;
 	glad_glFenceSync = shim_glFenceSync;
 	glad_glClientWaitSync = shim_glClientWaitSync;
 	glad_glIsSync = shim_glIsSync;
@@ -7047,6 +7581,8 @@ const std::vector<uint8_t>* GetBufferCpuData(GLuint glBufId)
 
 void NotifyFramePresented()
 {
+	if (gS.active && gS.renderer != nullptr)
+		AliasGBufferTextures();
 }
 
 bool SubmitTexRectFast(float x1, float y1, float x2, float y2, float s1, float t1, float s2, float t2)
