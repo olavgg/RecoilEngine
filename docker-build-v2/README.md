@@ -120,6 +120,24 @@ docker-build-v2/build.sh --compile linux -t tests --verbose
 In the case both configuration and compilation phase are selected, the
 configuration phase takes precedent over the arguments.
 
+### Profile guided optimization
+
+GCC can optimize the engine for the code paths that a real game uses. This makes
+the simulation a few percent faster and takes two builds and a recorded profile:
+
+```shell
+# 1. engine that records a profile, it runs about ten times slower
+docker-build-v2/build.sh linux -DPGO=generate
+
+# 2. play or replay a game with it, the profile is written when the engine exits
+GCOV_PREFIX=$PWD/build-amd64-linux GCOV_PREFIX_STRIP=2 build-amd64-linux/install/spring <game or replay>
+
+# 3. engine that is optimized with the profile in build-amd64-linux/pgo
+docker-build-v2/build.sh linux -DPGO=use
+```
+
+Functions that changed since the recording are compiled without the profile.
+
 ### Custom Docker image
 
 The official images are built as part of a CI workflow (see [Implementation Overview](#implementation-overview)), but if you want to adjust the Docker build image or test local changes, you can build it locally:

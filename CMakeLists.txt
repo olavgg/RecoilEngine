@@ -361,6 +361,23 @@ if    (LTO)
 	set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} ${LTO_FLAGS}")
 endif (LTO)
 
+### Profile Guided Optimization (GCC): build with -DPGO=generate, play a game with that build
+### (set GCOV_PREFIX/GCOV_PREFIX_STRIP if PGO_DIR has another path there), rebuild with -DPGO=use
+set(PGO "" CACHE STRING "Profile Guided Optimization (generate, use or empty)")
+set(PGO_DIR "${CMAKE_BINARY_DIR}/pgo" CACHE PATH "Folder of the recorded profile")
+if    (PGO STREQUAL "generate")
+	set(PGO_FLAGS "-fprofile-generate=${PGO_DIR} -fprofile-update=prefer-atomic")
+elseif (PGO STREQUAL "use")
+	# partial-training: code that didn't run during the recording is optimized as usual, not for size
+	set(PGO_FLAGS "-fprofile-use=${PGO_DIR} -fprofile-partial-training -fprofile-correction -Wno-missing-profile -Wno-error=coverage-mismatch")
+elseif (PGO)
+	message(FATAL_ERROR "PGO must be generate, use or empty")
+endif ()
+if    (PGO)
+	set(CMAKE_C_FLAGS   "${CMAKE_C_FLAGS}   ${PGO_FLAGS}")
+	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${PGO_FLAGS}")
+endif (PGO)
+
 
 ### Memory Access Protection (BoundsChecking)
 option(DEBUG_BOUNDSCHECK "Array/Pointer BoundsChecking a.k.a. buffer overflow protection (debug)" FALSE)
