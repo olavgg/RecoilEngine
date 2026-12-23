@@ -175,7 +175,7 @@ struct alignas(16) VkModelInstance {
 
 	float teamColor[4];
 
-	uint32_t flags;         // bit0=isFeature, bit1=staticTransform (pieces in bind pose), bit2=moves (world transform still interpolated), bit3=isGhost, bits4..5=VkFeatureKind, bit6=swaysInWind, bits8..15=healthByte, bits16..23=featureDrawAlphaByte
+	uint32_t flags;         // bit0=isFeature, bit1=staticTransform (pieces in bind pose), bit2=moves (world transform still interpolated), bit3=isGhost, bits4..5=VkFeatureKind, bit6=swaysInWind, bit7=engineShading (instead of that of cus_gl4), bits8..15=healthByte, bits16..23=featureDrawAlphaByte
 	float buildProgress;    // features: -1 - featureID, which seeds their per-tree variation
 	uint32_t normalTexSlot; // bindless slot for unit tangent-space normal map (FALLBACK_NORMAL if none)
 	uint32_t ntcMatId;      // 0 = standard bindless tex1, >0 = 1-based index into uNtcMaterials[]

@@ -397,6 +397,7 @@ void CWorldDrawer::Draw() const
 		}
 #ifndef HEADLESS
 		vkRenderer.GetOverlayRenderer().MarkPostUnitPhase();
+		CUnitDrawer::QueueGhostedBuildings();
 #endif
 		DrawAlphaObjects();
 		if (globalRendering->drawWater && readMap->HasVisibleWater()) {
