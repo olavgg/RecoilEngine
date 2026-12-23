@@ -43,6 +43,8 @@ layout(set = 1, binding = 10, rgba16f) writeonly uniform image2D uHdrOut; // .rg
 layout(std430, set = 1, binding = 11) readonly buffer DynLightBuf { DynamicLight dynLights[]; };
 layout(std430, set = 1, binding = 18) readonly buffer RecoilLightTileBuf { RecoilLightTile rlTiles[]; };
 
+#include "vk_sun_ray.glsl"
+
 const float PI = 3.14159265359;
 const float SMF_INTENSITY_MULT = 210.0 / 255.0;
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
@@ -71,14 +73,7 @@ float TraceSunShadowStratified(vec3 origin, vec3 L, float tMin, vec2 strata, flo
 	float r = sqrt(u1) * sunRadius;
 	float phi = 6.2831853 * u2;
 	vec3 dir = normalize(L + t * (r * cos(phi)) + b * (r * sin(phi)));
-	rayQueryEXT rq;
-	rayQueryInitializeEXT(
-		rq, uTlas,
-		gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
-		0xFF, origin, tMin, dir, 15000.0
-	);
-	while (rayQueryProceedEXT(rq)) {}
-	return (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
+	return TraceSunRay(origin, tMin, dir);
 }
 
 float TraceSunShadowQuick(vec3 origin, vec3 L, float tMin, inout uint seed) {
@@ -87,14 +82,7 @@ float TraceSunShadowQuick(vec3 origin, vec3 L, float tMin, inout uint seed) {
 	float r = sqrt(Rand01(seed)) * 0.018;
 	float phi = 6.2831853 * Rand01(seed);
 	vec3 dir = normalize(L + t * (r * cos(phi)) + b * (r * sin(phi)));
-	rayQueryEXT rq;
-	rayQueryInitializeEXT(
-		rq, uTlas,
-		gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
-		0xFF, origin, tMin, dir, 15000.0
-	);
-	while (rayQueryProceedEXT(rq)) {}
-	return (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
+	return TraceCoarseSunRay(origin, tMin, dir);
 }
 
 // Soft-shadowed area-light hardware RT visibility test for RecoilLights!
@@ -392,6 +380,8 @@ void main() {
 		}
 		sunVis = sunSum * 0.25;
 	}
+	if (!isModel && ubo.smokeShadow.x != 0u)
+		sunVis *= dot(SampleSmokeShadow(uBindlessTex[nonuniformEXT(ubo.smokeShadow.x)], ubo.shadowViewProj, wp), vec3(0.299, 0.587, 0.114));
 	if (!isModel && camDist < 3500.0 && sunVis > 0.01 && ubo.mapTexSlots3.w >= 4u) {
 		sunVis *= EvalGrassMicroShadow(
 			uBindlessTex[nonuniformEXT(ubo.mapTexSlots3.w)],

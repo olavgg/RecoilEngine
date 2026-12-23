@@ -13,11 +13,10 @@
  *		 map (unless RTX shadows replace it) and planar water reflection.
  *	  3. Pass 2 (Opaque World G-Buffer): draw sky, terrain (mesh shader or
  *		 classic vertex fallback), solid units, and alpha-cutout features.
- *		 Copies a Y-flipped depth snapshot (gl4DepthCopyImg) for GL4 widgets.
  *	  4. Pass 3 (Ray Tracing / Water): optional hardware RT shadows, GI, or
  *		 multi-bounce path tracing + SVGF denoising, followed by water.
  *	  5. Pass 3.5 (Transparent World): under-construction building holograms
- *		 (modelBuildPipe, alpha-blended with depthWrite=false), particles,
+ *		 (modelBuildPipe, alpha-blended, after lighting), particles,
  *		 ground flashes (dimmed under PT so RT blast shadows stay crisp), and
  *		 nano-spray.
  *	  6. Pass 4 (Upscale & Post): DLSS SR/RR or built-in TAAU/post-process
@@ -76,6 +75,7 @@ bool CVkRenderer::ReadbackScreenPixels(int, int, uint32_t, uint32_t, void*) { re
 bool CVkRenderer::ReadbackScreenDepth(int, int, uint32_t, uint32_t, float*) { return false; }
 void CVkRenderer::ConfigNotify(const std::string&, const std::string&) {}
 void CVkRenderer::OnMapChanged() {}
+void CVkRenderer::NotifyTransformsChanged() {}
 void CVkRenderer::NotifyHeightMapChanged() {}
 void CVkRenderer::NotifyHeightMapChanged(int, int, int, int) {}
 void CVkRenderer::NotifyMapSquareTextureChanged(int, int, unsigned int) {}
@@ -93,6 +93,7 @@ bool CVkRenderer::HandlesShadows() const { return false; }
 #include "Game/GlobalUnsynced.h"
 #include "Map/BaseGroundDrawer.h"
 #include "Map/BaseGroundTextures.h"
+#include "Map/Ground.h"
 #include "Map/MapInfo.h"
 #include "Map/MetalMap.h"
 #include "Map/ReadMap.h"
@@ -127,11 +128,13 @@ bool CVkRenderer::HandlesShadows() const { return false; }
 #include "Rendering/Units/UnitDrawer.h"
 #include "Sim/Features/Feature.h"
 #include "Sim/Features/FeatureDef.h"
+#include "Sim/Features/FeatureHandler.h"
 #include "Sim/Misc/GlobalConstants.h"
 #include "Sim/Misc/GlobalSynced.h"
 #include "Sim/Misc/LosHandler.h"
 #include "Sim/Misc/ModInfo.h"
 #include "Sim/Misc/TeamHandler.h"
+#include "Sim/Projectiles/PieceProjectile.h"
 #include "Sim/Projectiles/Projectile.h"
 #include "Sim/Projectiles/ProjectileHandler.h"
 #include "Sim/Projectiles/WeaponProjectiles/WeaponProjectile.h"
@@ -140,19 +143,23 @@ bool CVkRenderer::HandlesShadows() const { return false; }
 #include "Sim/Units/UnitDef.h"
 #include "Sim/Weapons/WeaponDef.h"
 #include "System/FileSystem/DataDirLocater.h"
+#include "System/FileSystem/FileHandler.h"
 #include "System/Matrix44f.h"
 #include "System/Simd/SimdDispatch.h"
 #include "System/Threading/ThreadPool.h"
 
 #include <SDL_video.h>
 #include <algorithm>
+#include <bit>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <sstream>
 #ifndef _WIN32
 #include <limits.h>
 #include <unistd.h>
@@ -160,9 +167,74 @@ bool CVkRenderer::HandlesShadows() const { return false; }
 
 using namespace RecoilVk;
 
+
 static void CopyMat4(float dst[16], const CMatrix44f& src)
 {
 	std::memcpy(dst, &src.m[0], sizeof(float) * 16u);
+}
+
+// View-projection matrices mix map-sized translations with a tiny near plane; inverting them in float32 shifts
+// reconstructed positions by up to an elmo, differently for every camera position
+static bool InvertToDouble(const CMatrix44f& mat, double (&a)[4][8])
+{
+	for (int row = 0; row < 4; ++row) {
+		for (int col = 0; col < 4; ++col) {
+			a[row][col] = mat.m[col * 4 + row];
+			a[row][col + 4] = (row == col) ? 1.0 : 0.0;
+		}
+	}
+	for (int col = 0; col < 4; ++col) {
+		int pivot = col;
+		for (int row = col + 1; row < 4; ++row) {
+			if (std::abs(a[row][col]) > std::abs(a[pivot][col]))
+				pivot = row;
+		}
+		if (a[pivot][col] == 0.0)
+			return false;
+		std::swap(a[pivot], a[col]);
+		const double invPivot = 1.0 / a[col][col];
+		for (double& v : a[col])
+			v *= invPivot;
+		for (int row = 0; row < 4; ++row) {
+			if (row == col)
+				continue;
+			const double factor = a[row][col];
+			for (int k = 0; k < 8; ++k)
+				a[row][k] -= factor * a[col][k];
+		}
+	}
+	return true;
+}
+
+static CMatrix44f InvertPrecise(const CMatrix44f& mat)
+{
+	double a[4][8];
+	if (!InvertToDouble(mat, a))
+		return mat.Invert();
+	CMatrix44f inv;
+	for (int row = 0; row < 4; ++row) {
+		for (int col = 0; col < 4; ++col)
+			inv.m[col * 4 + row] = static_cast<float>(a[row][col + 4]);
+	}
+	return inv;
+}
+
+// Maps clip space of one camera to that of another
+static CMatrix44f ReprojectionMatrix(const CMatrix44f& fromViewProj, const CMatrix44f& toViewProj)
+{
+	double a[4][8];
+	CMatrix44f res;
+	if (!InvertToDouble(fromViewProj, a))
+		return res;
+	for (int row = 0; row < 4; ++row) {
+		for (int col = 0; col < 4; ++col) {
+			double sum = 0.0;
+			for (int k = 0; k < 4; ++k)
+				sum += toViewProj.m[k * 4 + row] * a[k][col + 4];
+			res.m[col * 4 + row] = static_cast<float>(sum);
+		}
+	}
+	return res;
 }
 
 // Convert OpenGL camera projection matrix to Vulkan clip space:
@@ -194,64 +266,164 @@ static CMatrix44f BuildVulkanProjMatrix(const CMatrix44f& glProj, float jitterX,
 	return p;
 }
 
-static CMatrix44f BuildShadowViewProj(
-	const float3& camPos,
-	const float3& camFwd,
-	const float3& sunDir,
-	float midGroundH,
-	uint32_t shadowMapRes
-)
+// A convex polygon that planes cut pieces off. A quad cut by six planes has at most ten corners.
+struct ClipPolygon {
+	float3 points[16];
+	uint32_t count = 0u;
+
+	// Keeps the side the plane's normal points to
+	void Clip(const float3& normal, float dist)
+	{
+		float3 kept[16];
+		uint32_t keptCount = 0u;
+		for (uint32_t i = 0u; i < count; ++i) {
+			const float3& a = points[i];
+			const float3& b = points[(i + 1u) % count];
+			const float da = normal.dot(a) + dist;
+			const float db = normal.dot(b) + dist;
+			if (da >= 0.0f && keptCount < 16u)
+				kept[keptCount++] = a;
+			if ((da >= 0.0f) != (db >= 0.0f) && keptCount < 16u)
+				kept[keptCount++] = a + (b - a) * (da / (da - db));
+		}
+		std::copy_n(kept, keptCount, points);
+		count = keptCount;
+	}
+};
+
+// Corners in the order of CCamera's FRUSTUM_POINT_*
+using HexahedronCorners = std::array<float3, 8>;
+static constexpr uint8_t HEXAHEDRON_FACES[6][4] = { {0, 1, 2, 3}, {4, 5, 6, 7}, {0, 3, 7, 4}, {1, 2, 6, 5}, {0, 1, 5, 4}, {3, 2, 6, 7} };
+
+static HexahedronCorners BoxCorners(const float3& mins, const float3& maxs)
 {
-	// Center a crisp directional shadow frustum tightly on the camera's ground look target
+	return {
+		float3(mins.x, mins.y, mins.z), float3(maxs.x, mins.y, mins.z), float3(maxs.x, maxs.y, mins.z), float3(mins.x, maxs.y, mins.z),
+		float3(mins.x, mins.y, maxs.z), float3(maxs.x, mins.y, maxs.z), float3(maxs.x, maxs.y, maxs.z), float3(mins.x, maxs.y, maxs.z),
+	};
+}
+
+// Calls func with every corner of the volume two hexahedra have in common
+template<typename TFunc>
+static void ForEachIntersectionCorner(const HexahedronCorners& first, const HexahedronCorners& second, TFunc&& func)
+{
+	for (const auto& [shape, other] : { std::pair(&first, &second), std::pair(&second, &first) }) {
+		float3 center;
+		for (const float3& corner : *other)
+			center += corner * 0.125f;
+		float4 planes[6];
+		for (uint32_t i = 0u; i < 6u; ++i) {
+			const float3& corner = (*other)[HEXAHEDRON_FACES[i][0]];
+			// The diagonals, as a frustum's near side can be tiny
+			const float3 d1 = (*other)[HEXAHEDRON_FACES[i][2]] - corner;
+			const float3 d2 = (*other)[HEXAHEDRON_FACES[i][3]] - (*other)[HEXAHEDRON_FACES[i][1]];
+			float3 normal = d1.cross(d2).SafeNormalize();
+			if (normal.dot(center - corner) < 0.0f)
+				normal = -normal;
+			planes[i] = float4(normal, -normal.dot(corner));
+		}
+		for (const auto& face : HEXAHEDRON_FACES) {
+			ClipPolygon poly;
+			poly.count = 4u;
+			for (uint32_t i = 0u; i < 4u; ++i)
+				poly.points[i] = (*shape)[face[i]];
+			for (const float4& plane : planes)
+				poly.Clip(plane, plane.w);
+			std::for_each_n(poly.points, poly.count, func);
+		}
+	}
+}
+
+struct ShadowFit {
+	CMatrix44f viewProj;
+	float2 casterMins, casterMaxs; // XZ bounds of the terrain whose shadow can reach the view
+	float  texelSize  = 1.0f; // in elmos
+	float  depthRange = 1.0f; // in elmos
+};
+
+// Fits the shadow map to the visible part of the map like CShadowHandler, but keeps its orientation and snaps it to
+// whole texels, so that shadow edges don't crawl while the camera moves
+static ShadowFit FitShadowMap(const CCamera* cam, const float3& sunDir, uint32_t shadowMapRes)
+{
 	const float3 L = float3(sunDir).SafeNormalize();
-	const float downY = std::min(camFwd.y, -0.15f);
-	const float groundDist = std::clamp((midGroundH - camPos.y) / downY, 350.0f, 4500.0f);
-	float3 target = camPos + camFwd * groundDist;
-	const float halfExtent = std::clamp(groundDist * 1.05f, 850.0f, 2600.0f);
+	float3 xDir = (std::fabs(L.x) < std::fabs(L.z)) ? float3(1.0f, 0.0f, 0.0f) : float3(0.0f, 0.0f, 1.0f);
+	xDir = (xDir - L * xDir.dot(L)).SafeNormalize();
+	const float3 yDir = xDir.cross(L); // down, like in Vulkan's clip space
 
-	float3 up = (std::fabs(L.y) > 0.98f) ? float3(0.0f, 0.0f, 1.0f) : float3(0.0f, 1.0f, 0.0f);
-	const float3 f = (-L).SafeNormalize();
-	const float3 s = f.cross(up).SafeNormalize();
-	const float3 u = s.cross(f);
+	const float3 mapMins(0.0f, readMap->GetCurrMinHeight() - 10.0f, 0.0f);
+	const float3 mapMaxs(mapDims.mapx * SQUARE_SIZE, readMap->GetCurrMaxHeight() + 100.0f, mapDims.mapy * SQUARE_SIZE);
+	const HexahedronCorners mapBox = BoxCorners(mapMins, mapMaxs);
 
-	// Texel-snap shadow center in light space to eliminate shadow edge shimmering when panning!
-	const float texelWorld = (2.0f * halfExtent) / static_cast<float>(std::max(1u, shadowMapRes));
-	const float sx = std::floor(s.dot(target) / texelWorld) * texelWorld;
-	const float sy = std::floor(u.dot(target) / texelWorld) * texelWorld;
-	const float sz = f.dot(target);
-	target = s * sx + u * sy + f * sz;
+	HexahedronCorners frustum;
+	for (uint32_t i = 0u; i < 8u; ++i)
+		frustum[i] = cam->GetFrustumVert(i);
 
-	const float3 eye = target + L * 4200.0f;
+	float2 mins(std::numeric_limits<float>::max(), std::numeric_limits<float>::max());
+	float2 maxs = mins * -1.0f;
+	ForEachIntersectionCorner(frustum, mapBox, [&](const float3& p) {
+		mins = float2(std::min(mins.x, xDir.dot(p)), std::min(mins.y, yDir.dot(p)));
+		maxs = float2(std::max(maxs.x, xDir.dot(p)), std::max(maxs.y, yDir.dot(p)));
+	});
+	if (mins.x >= maxs.x || mins.y >= maxs.y) {
+		// No map in sight
+		const float2 center(xDir.dot(cam->GetPos()), yDir.dot(cam->GetPos()));
+		mins = center - float2(1000.0f, 1000.0f);
+		maxs = center + float2(1000.0f, 1000.0f);
+	}
 
-	CMatrix44f view;
-	view.m[0]  = s.x;  view.m[4]  = s.y;  view.m[8]  = s.z;  view.m[12] = -s.dot(eye);
-	view.m[1]  = u.x;  view.m[5]  = u.y;  view.m[9]  = u.z;  view.m[13] = -u.dot(eye);
-	view.m[2]  = -f.x; view.m[6]  = -f.y; view.m[10] = -f.z; view.m[14] =  f.dot(eye);
-	view.m[3]  = 0.0f; view.m[7]  = 0.0f; view.m[11] = 0.0f; view.m[15] =  1.0f;
+	// Sizes in steps of 9%, so that zooming doesn't change the texel grid each frame
+	const auto quantize = [](float size) { return std::exp2(std::ceil(std::log2(std::max(size, 256.0f) * 1.01f) * 8.0f) * 0.125f); };
+	const float2 size(quantize(maxs.x - mins.x), quantize(maxs.y - mins.y));
+	const float2 texel = size * (1.0f / static_cast<float>(std::max(1u, shadowMapRes)));
+	mins.x = std::floor((mins.x + maxs.x - size.x) * 0.5f / texel.x) * texel.x;
+	mins.y = std::floor((mins.y + maxs.y - size.y) * 0.5f / texel.y) * texel.y;
+	maxs = mins + size;
 
-	const float zn = 100.0f;
-	const float zf = 7500.0f;
-	CMatrix44f ortho;
-	std::memset(ortho.m, 0, sizeof(ortho.m));
-	ortho.m[0]  = 1.0f / halfExtent;
-	ortho.m[5]  = -1.0f / halfExtent; // Vulkan Y flip
-	ortho.m[10] = -1.0f / (zf - zn);  // Vulkan Z in [0, 1]
-	ortho.m[14] = -zn / (zf - zn);
-	ortho.m[15] = 1.0f;
+	float minDepth = std::numeric_limits<float>::max();
+	float maxDepth = -minDepth;
+	for (const float3& corner : mapBox) {
+		minDepth = std::min(minDepth, -L.dot(corner));
+		maxDepth = std::max(maxDepth, -L.dot(corner));
+	}
+	minDepth -= 1500.0f; // aircraft
 
-	return ortho * view;
+	ShadowFit fit;
+	fit.texelSize = std::max(texel.x, texel.y);
+	fit.depthRange = maxDepth - minDepth;
+	float* m = fit.viewProj.m;
+	const auto setRow = [m](uint32_t row, const float3& dir, float scale, float offset) {
+		m[row] = dir.x * scale;
+		m[row + 4u] = dir.y * scale;
+		m[row + 8u] = dir.z * scale;
+		m[row + 12u] = offset;
+	};
+	setRow(0u, xDir, 2.0f / size.x, -2.0f * mins.x / size.x - 1.0f);
+	setRow(1u, yDir, 2.0f / size.y, -2.0f * mins.y / size.y - 1.0f);
+	setRow(2u, -L, 1.0f / fit.depthRange, -minDepth / fit.depthRange);
+	setRow(3u, ZeroVector, 0.0f, 1.0f);
+
+	HexahedronCorners lightBox = BoxCorners(float3(mins.x, mins.y, minDepth), float3(maxs.x, maxs.y, maxDepth));
+	for (float3& corner : lightBox)
+		corner = xDir * corner.x + yDir * corner.y - L * corner.z;
+	fit.casterMins = float2(mapMaxs.x, mapMaxs.z);
+	fit.casterMaxs = float2(0.0f, 0.0f);
+	ForEachIntersectionCorner(lightBox, mapBox, [&](const float3& p) {
+		fit.casterMins = float2(std::min(fit.casterMins.x, p.x), std::min(fit.casterMins.y, p.z));
+		fit.casterMaxs = float2(std::max(fit.casterMaxs.x, p.x), std::max(fit.casterMaxs.y, p.z));
+	});
+	return fit;
 }
 
 struct VkQualityProfile {
 	float    renderScale;         // Applied when DLSS=Off (Low=0.75, Medium=0.85, High/Ultra=1.0)
-	uint32_t shadowMapSize;       // 0=Off, 1024=Medium, 2048=High/Ultra
+	uint32_t shadowMapSize;       // 0=Off, else the limit for the engine's ShadowMapSize setting
 	bool     shadowEvery2ndFrame; // Update shadow map every 2nd frame on Medium
 	uint32_t waterReflSize;       // 0=Off, 256=Medium, 512=High/Ultra
 	bool     waterReflTerrain;    // Draw terrain into water reflection pass
 	bool     waterBlurRefl;       // 8-tap blurred water reflection
 	bool     waterShore;          // Shorewave foam + coastmap sampling
 	bool     waterRefractDistort; // Distorted screen-space refraction
-	bool     terrainNormalsAndSpec; // Map normals & specular map fetches
+	bool     terrainNormals;      // Map normals
 	bool     terrainFullDetail;   // Blend normals, splat normals, sky-refl-mod
 	bool     allowExtraEffects;   // Allow RTX, FrameGen, Neural Super-Detail
 	uint32_t maxDecals;           // Max visible ground decals per frame
@@ -267,12 +439,12 @@ VkQualityProfile GetQualityProfile(int quality)
 		case 0: // Low — legacy Vulkan 1.2/1.3 GPUs & low-VRAM integrated graphics
 			return { 0.75f, 0u, false, 0u, false, false, false, false, false, false, false, 0u, 16384u, 24576u, 1024u, 0u };
 		case 1: // Medium — older discrete GPUs (GTX 750 Ti / 960 / 1050 / RX 460 / Vega 8)
-			return { 0.85f, 1024u, true, 256u, false, false, true, true, true, false, false, 512u, 49152u, 73728u, 4096u, 1u };
+			return { 0.85f, 2048u, true, 256u, false, false, true, true, true, false, false, 512u, 49152u, 73728u, 4096u, 1u };
 		case 2: // High — balanced fidelity & performance
-			return { 1.0f, 2048u, false, 512u, true, false, true, true, true, true, true, 4096u, 98304u, 147456u, 8192u, 2u };
+			return { 1.0f, 8192u, false, 512u, true, false, true, true, true, true, true, 4096u, 98304u, 147456u, 8192u, 2u };
 		case 3: // Ultra — default full fidelity
 		default:
-			return { 1.0f, 2048u, false, 512u, true, true, true, true, true, true, true, 4096u, 131072u, 196608u, 65536u, 3u };
+			return { 1.0f, 8192u, false, 512u, true, true, true, true, true, true, true, 4096u, 131072u, 196608u, 65536u, 3u };
 	}
 }
 
@@ -424,6 +596,7 @@ bool CVkRenderer::EnsurePresentTarget(uint32_t w, uint32_t h)
 			presentSlotLayouts[i] = VK_IMAGE_LAYOUT_UNDEFINED;
 			uiSlotLayouts[i] = VK_IMAGE_LAYOUT_UNDEFINED;
 		}
+		DestroyImage(ctx, coveredOverlayImg);
 		DestroyImage(ctx, dummyZeroGlDepthImg);
 		DestroyImage(ctx, dummyZeroGlNormImg);
 		DestroyImage(ctx, subViewColorImg);
@@ -447,6 +620,11 @@ bool CVkRenderer::EnsurePresentTarget(uint32_t w, uint32_t h)
 			cleanupPresent();
 			return false;
 		}
+	}
+	if (!CreateImage2D(ctx, { w, h }, wantHdrTarget ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM,
+			VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, coveredOverlayImg, false, 1)) {
+		cleanupPresent();
+		return false;
 	}
 	presentHdrAllocated = wantHdrTarget;
 	// Tiny 1x1 dummy storage images for vk_post.comp unused bindings 8/9 in Zero-GL mode (zero bandwidth!)
@@ -487,6 +665,7 @@ bool CVkRenderer::EnsurePresentTarget(uint32_t w, uint32_t h)
 		presentSlotLayouts[i] = VK_IMAGE_LAYOUT_UNDEFINED;
 		uiSlotLayouts[i] = VK_IMAGE_LAYOUT_UNDEFINED;
 	}
+	UpdatePresentTargetDescriptors();
 	return true;
 }
 
@@ -562,6 +741,330 @@ static float HalfBitsToFloat(uint16_t h)
 	return f;
 }
 
+namespace {
+
+// Mirrors vk_depth_resolve.frag
+enum DepthResolveFlags : uint32_t {
+	DEPTH_RESOLVE_MODELS_NEAR = 1u,
+	DEPTH_RESOLVE_MODELS_FAR  = 2u,
+	DEPTH_RESOLVE_REPROJECT   = 4u,
+	DEPTH_RESOLVE_FLIP_Y      = 8u,
+	DEPTH_RESOLVE_REUSE       = 16u,
+	DEPTH_RESOLVE_PARTICLES   = 32u,
+};
+struct DepthResolvePC {
+	float reprojection[16];
+	uint32_t flags;
+};
+
+} // namespace
+
+// OpenGL's framebuffer, which clamps whatever is drawn into it, unless something needs the range beyond
+static constexpr VkFormat GetSceneColorFormat(bool needsHighRange)
+{
+	return needsHighRange ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+}
+
+VkFormat CVkRenderer::GetParticleLayerFormat() const
+{
+	auto getFormatProps = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
+		ctx.fn.vkGetInstanceProcAddr(ctx.instance, "vkGetPhysicalDeviceFormatProperties"));
+	VkFormatProperties props{};
+	if (getFormatProps != nullptr)
+		getFormatProps(ctx.physicalDevice, VK_FORMAT_R16G16B16A16_UNORM, &props);
+	constexpr VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+	return ((props.optimalTilingFeatures & needed) == needed) ? VK_FORMAT_R16G16B16A16_UNORM : VK_FORMAT_R16G16B16A16_SFLOAT;
+}
+
+void CVkRenderer::DrawDepthResolve(VkCommandBuffer cb, uint32_t fi, VkPipeline pipe, uint32_t flags)
+{
+	DepthResolvePC pc{};
+	pc.flags = flags & DEPTH_RESOLVE_PARTICLES;
+	if (lastFrameWasGenerated) {
+		CMatrix44f renderedVp;
+		std::memcpy(&renderedVp.m[0], prevViewProjMat, sizeof(prevViewProjMat));
+		const CMatrix44f currentVp = BuildVulkanProjMatrix(camera->GetProjectionMatrix(), 0.0f, 0.0f) * camera->GetViewMatrix();
+		const bool toRendered = (flags & DEPTH_RESOLVE_REUSE) != 0u;
+		CopyMat4(pc.reprojection, toRendered ? ReprojectionMatrix(currentVp, renderedVp) : ReprojectionMatrix(renderedVp, currentVp));
+		pc.flags |= DEPTH_RESOLVE_REPROJECT;
+	}
+	ctx.fn.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+	VkDescriptorSet drBind[2] = { texCache.bindlessSet, depthResolveSets[fi] };
+	ctx.fn.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, depthResolvePipeLayout, 0, 2, drBind, 0, nullptr);
+	ctx.fn.vkCmdPushConstants(cb, depthResolvePipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+	ctx.fn.vkCmdDraw(cb, 3u, 1u, 0u, 0u);
+}
+
+// Smoke has no sharp edges
+static uint32_t GetSmokeShadowSize(uint32_t shadowMapSize) { return std::max(1u, shadowMapSize / 4u); }
+
+void CVkRenderer::RecordSmokeShadow(VkCommandBuffer cb, uint32_t fi, const VkDescriptorSet (&sceneBind)[2])
+{
+	const uint32_t size = GetSmokeShadowSize(curShadowMapSize);
+	ctx.TransitionImage(cb, smokeShadowImg.image, VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
+		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+
+	VkRenderingAttachmentInfo colorAtt{};
+	colorAtt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+	colorAtt.imageView = smokeShadowImg.view;
+	colorAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+	colorAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	colorAtt.clearValue.color = { { 1.0f, 1.0f, 1.0f, 1.0f } };
+
+	VkRenderingInfo rend{};
+	rend.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+	rend.renderArea = { { 0, 0 }, { size, size } };
+	rend.layerCount = 1;
+	rend.colorAttachmentCount = 1;
+	rend.pColorAttachments = &colorAtt;
+
+	const VkViewport viewport{ 0.0f, 0.0f, static_cast<float>(size), static_cast<float>(size), 0.0f, 1.0f };
+	const VkDeviceSize zeroOff = 0;
+	ctx.fn.vkCmdBeginRendering(cb, &rend);
+	ctx.fn.vkCmdSetViewport(cb, 0, 1, &viewport);
+	ctx.fn.vkCmdSetScissor(cb, 0, 1, &rend.renderArea);
+	ctx.fn.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, scenePipeLayout, 0, 2, sceneBind, 0, nullptr);
+	ctx.fn.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, smokeShadowPipe);
+	ctx.fn.vkCmdBindVertexBuffers(cb, 0, 1, &particleVertBufs[fi].buffer, &zeroOff);
+	ctx.fn.vkCmdBindIndexBuffer(cb, particleIndxBufs[fi].buffer, 0, VK_INDEX_TYPE_UINT32);
+	ctx.fn.vkCmdDrawIndexedIndirect(cb, indirectBufs[fi].buffer, SMOKE_SHADOW_CMD * sizeof(VkDrawIndexedIndirectCommand), 1u, sizeof(VkDrawIndexedIndirectCommand));
+	ctx.fn.vkCmdEndRendering(cb);
+
+	ctx.TransitionImage(cb, smokeShadowImg.image, VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+}
+
+// Fills an image behind $map_gbuffer_zvaltex or $model_gbuffer_zvaltex
+void CVkRenderer::ResolveWidgetDepth(VkCommandBuffer cb, uint32_t fi, const VkImageObj& img, VkPipeline pipe, uint32_t flags)
+{
+	if (img.view == VK_NULL_HANDLE || pipe == VK_NULL_HANDLE)
+		return;
+	ctx.TransitionImage(cb, img.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+		VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+		VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+		VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+
+	VkRenderingAttachmentInfo dAtt{};
+	dAtt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+	dAtt.imageView = img.view;
+	dAtt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+	dAtt.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	dAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+	VkRenderingInfo rend{};
+	rend.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+	rend.renderArea = { {0, 0}, img.extent };
+	rend.layerCount = 1;
+	rend.pDepthAttachment = &dAtt;
+
+	ctx.fn.vkCmdBeginRendering(cb, &rend);
+	const VkViewport vp{ 0.0f, 0.0f, static_cast<float>(img.extent.width), static_cast<float>(img.extent.height), 0.0f, 1.0f };
+	ctx.fn.vkCmdSetViewport(cb, 0, 1, &vp);
+	ctx.fn.vkCmdSetScissor(cb, 0, 1, &rend.renderArea);
+	DrawDepthResolve(cb, fi, pipe, flags);
+	ctx.fn.vkCmdEndRendering(cb);
+
+	ctx.TransitionImage(cb, img.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+		VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+		VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+		VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+}
+
+void CVkRenderer::RunGL4DepthResolve(VkCommandBuffer cb, uint32_t fi)
+{
+	ResolveWidgetDepth(cb, fi, gl4DepthCopyImg, gl4DepthResolvePipe, 0u);
+	if (frameCounter - mapDepthUseFrame <= 2u)
+		ResolveWidgetDepth(cb, fi, gl4MapDepthImg, gl4MapDepthResolvePipe, DEPTH_RESOLVE_REUSE);
+}
+
+bool CVkRenderer::HasWidgetGbuffer() const
+{
+	return rtxPathTracingConfig <= 0 || !rt.supported || !GetQualityProfile(qualityConfig).allowExtraEffects;
+}
+
+bool CVkRenderer::WillHaveWidgetGbuffer() const
+{
+	const int quality = std::clamp(configHandler->GetInt("VulkanQuality"), 0, 3);
+	return configHandler->GetInt("VulkanRTXPathTracing") <= 0 || !rt.supported || !GetQualityProfile(quality).allowExtraEffects;
+}
+
+bool CVkRenderer::CreateWidgetGbufferPipeline(uint32_t outputs)
+{
+	VkShaderModule vs = VK_NULL_HANDLE;
+	VkShaderModule fs = VK_NULL_HANDLE;
+	if (CreateShaderModule(ctx, kVkSkyVertSpv, kVkSkyVertSpvWords, vs) && CreateShaderModule(ctx, kVkWidgetGbufferFragSpv, kVkWidgetGbufferFragSpvWords, fs)) {
+		VkPipelineShaderStageCreateInfo stages[2]{};
+		stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT; stages[0].module = vs; stages[0].pName = "main";
+		stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; stages[1].module = fs; stages[1].pName = "main";
+
+		const VkPipelineVertexInputStateCreateInfo vi{ VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+		VkPipelineInputAssemblyStateCreateInfo ia{ VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+		ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+		VkPipelineViewportStateCreateInfo vp{ VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+		vp.viewportCount = 1; vp.scissorCount = 1;
+		VkPipelineRasterizationStateCreateInfo rs{ VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+		rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = VK_CULL_MODE_NONE; rs.lineWidth = 1.0f;
+		VkPipelineMultisampleStateCreateInfo msState{ VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+		msState.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+		const VkBool32 writeDepth = (outputs >> WIDGET_GBUFFER_COUNT) & 1u;
+		const VkSpecializationMapEntry writeDepthEntry{ 0u, 0u, sizeof(writeDepth) };
+		const VkSpecializationInfo writeDepthSpec{ 1u, &writeDepthEntry, sizeof(writeDepth), &writeDepth };
+		stages[1].pSpecializationInfo = &writeDepthSpec;
+		VkPipelineDepthStencilStateCreateInfo ds{ VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+		ds.depthTestEnable = writeDepth; ds.depthWriteEnable = writeDepth; ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+
+		VkFormat formats[WIDGET_GBUFFER_COUNT];
+		VkPipelineColorBlendAttachmentState blends[WIDGET_GBUFFER_COUNT]{};
+		for (uint32_t i = 0; i < WIDGET_GBUFFER_COUNT; ++i) {
+			formats[i] = ((outputs & (1u << i)) != 0u) ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_UNDEFINED;
+			blends[i].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+		}
+		VkPipelineColorBlendStateCreateInfo cb{ VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+		cb.attachmentCount = WIDGET_GBUFFER_COUNT; cb.pAttachments = blends;
+		const VkDynamicState dynStates[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+		VkPipelineDynamicStateCreateInfo dyn{ VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+		dyn.dynamicStateCount = 2; dyn.pDynamicStates = dynStates;
+		VkPipelineRenderingCreateInfo rendCi{ VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO };
+		rendCi.colorAttachmentCount = WIDGET_GBUFFER_COUNT; rendCi.pColorAttachmentFormats = formats;
+		rendCi.depthAttachmentFormat = (writeDepth == VK_TRUE) ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_UNDEFINED;
+
+		VkGraphicsPipelineCreateInfo gpCi{ VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+		gpCi.pNext = &rendCi;
+		gpCi.stageCount = 2; gpCi.pStages = stages;
+		gpCi.pVertexInputState = &vi; gpCi.pInputAssemblyState = &ia; gpCi.pViewportState = &vp;
+		gpCi.pRasterizationState = &rs; gpCi.pMultisampleState = &msState; gpCi.pDepthStencilState = &ds; gpCi.pColorBlendState = &cb; gpCi.pDynamicState = &dyn;
+		gpCi.layout = depthResolvePipeLayout;
+		if (ctx.fn.vkCreateGraphicsPipelines(ctx.device, ctx.pipelineCache, 1, &gpCi, nullptr, &widgetGbufferPipes[outputs]) != VK_SUCCESS)
+			widgetGbufferPipes[outputs] = VK_NULL_HANDLE;
+	}
+	if (vs != VK_NULL_HANDLE) ctx.fn.vkDestroyShaderModule(ctx.device, vs, nullptr);
+	if (fs != VK_NULL_HANDLE) ctx.fn.vkDestroyShaderModule(ctx.device, fs, nullptr);
+	return widgetGbufferPipes[outputs] != VK_NULL_HANDLE;
+}
+
+// Runs right after the opaque pass, with its colour attachments still in that layout. The bit after those of
+// WidgetGbufferOutput stands for gl4DepthCopyImg, which needs gl4MapDepthImg and gDepth in the read-only layout.
+void CVkRenderer::RunWidgetGbufferPass(VkCommandBuffer cb, uint32_t fi, uint32_t outputs)
+{
+	if (widgetGbufferPipes[outputs] == VK_NULL_HANDLE && !CreateWidgetGbufferPipeline(outputs))
+		return;
+
+	constexpr VkImageLayout attLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	constexpr VkImageLayout readLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	constexpr VkPipelineStageFlags2 attStage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+	constexpr VkPipelineStageFlags2 readStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+	const bool writeDepth = ((outputs >> WIDGET_GBUFFER_COUNT) & 1u) != 0u;
+	VkImageMemoryBarrier2 bars[3u + WIDGET_GBUFFER_COUNT + 1u]{};
+	uint32_t numBars = 0u;
+	const auto addBarrier = [&](VkImage img, VkImageLayout from, VkImageLayout to, bool toRead, VkAccessFlags2 attAccess) {
+		VkImageMemoryBarrier2& b = bars[numBars++];
+		b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+		b.srcStageMask = toRead ? attStage : readStage;
+		b.srcAccessMask = toRead ? attAccess : 0;
+		b.dstStageMask = toRead ? readStage : attStage;
+		b.dstAccessMask = toRead ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : attAccess;
+		b.oldLayout = from; b.newLayout = to;
+		b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.image = img;
+		b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u };
+	};
+	const auto submitBarriers = [&]() {
+		VkDependencyInfo dep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+		dep.imageMemoryBarrierCount = numBars;
+		dep.pImageMemoryBarriers = bars;
+		ctx.fn.vkCmdPipelineBarrier2(cb, &dep);
+		numBars = 0u;
+	};
+	const VkImage sources[3] = { hdrA.image, gAlbedo.image, gNormal.image };
+
+	for (VkImage src : sources)
+		addBarrier(src, attLayout, readLayout, true, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+	VkRenderingAttachmentInfo atts[WIDGET_GBUFFER_COUNT]{};
+	for (uint32_t i = 0; i < WIDGET_GBUFFER_COUNT; ++i) {
+		atts[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+		if ((outputs & (1u << i)) == 0u)
+			continue;
+		addBarrier(widgetGbufferImgs[i].image, VK_IMAGE_LAYOUT_UNDEFINED, attLayout, false, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+		atts[i].imageView = widgetGbufferImgs[i].view;
+		atts[i].imageLayout = attLayout;
+		atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		atts[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	}
+	const auto addDepthBarrier = [&](VkImageLayout from, VkImageLayout to, bool toRead) {
+		constexpr VkPipelineStageFlags2 testStages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+		constexpr VkAccessFlags2 testAccess = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+		addBarrier(gl4DepthCopyImg.image, from, to, toRead, testAccess);
+		VkImageMemoryBarrier2& b = bars[numBars - 1u];
+		(toRead ? b.srcStageMask : b.dstStageMask) = testStages;
+		b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+	};
+	VkRenderingAttachmentInfo depthAtt{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+	if (writeDepth) {
+		addDepthBarrier(VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, false);
+		depthAtt.imageView = gl4DepthCopyImg.view;
+		depthAtt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+		depthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		depthAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	}
+	submitBarriers();
+
+	const VkExtent2D extent = widgetGbufferImgs[0].extent;
+	VkRenderingInfo rend{ VK_STRUCTURE_TYPE_RENDERING_INFO };
+	rend.renderArea = { {0, 0}, extent };
+	rend.layerCount = 1;
+	rend.colorAttachmentCount = WIDGET_GBUFFER_COUNT;
+	rend.pColorAttachments = atts;
+	rend.pDepthAttachment = &depthAtt;
+	ctx.fn.vkCmdBeginRendering(cb, &rend);
+	const VkViewport vp{ 0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f };
+	ctx.fn.vkCmdSetViewport(cb, 0, 1, &vp);
+	ctx.fn.vkCmdSetScissor(cb, 0, 1, &rend.renderArea);
+	ctx.fn.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, widgetGbufferPipes[outputs]);
+	const VkDescriptorSet sets[2] = { texCache.bindlessSet, depthResolveSets[fi] };
+	ctx.fn.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, depthResolvePipeLayout, 0, 2, sets, 0, nullptr);
+	ctx.fn.vkCmdDraw(cb, 3u, 1u, 0u, 0u);
+	ctx.fn.vkCmdEndRendering(cb);
+
+	for (VkImage src : sources)
+		addBarrier(src, readLayout, attLayout, false, VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+	for (uint32_t i = 0; i < WIDGET_GBUFFER_COUNT; ++i) {
+		if ((outputs & (1u << i)) != 0u)
+			addBarrier(widgetGbufferImgs[i].image, attLayout, readLayout, true, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+	}
+	if (writeDepth)
+		addDepthBarrier(VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, true);
+	submitBarriers();
+}
+
+// The world covers worldViewRect of the present image, or all of it when that rectangle is unset or invalid
+void CVkRenderer::SetWorldViewport(VkCommandBuffer cb, VkExtent2D targetExtent)
+{
+	VkRect2D sc = { {0, 0}, targetExtent };
+	if (worldViewRect.extent.width > 0u && worldViewRect.extent.height > 0u
+	 && worldViewRect.offset.x >= 0 && worldViewRect.offset.y >= 0
+	 && static_cast<uint32_t>(worldViewRect.offset.x) + worldViewRect.extent.width <= targetExtent.width
+	 && static_cast<uint32_t>(worldViewRect.offset.y) + worldViewRect.extent.height <= targetExtent.height) {
+		sc = worldViewRect;
+	}
+	const VkViewport vp{
+		static_cast<float>(sc.offset.x), static_cast<float>(sc.offset.y),
+		static_cast<float>(sc.extent.width), static_cast<float>(sc.extent.height),
+		0.0f, 1.0f
+	};
+	ctx.fn.vkCmdSetViewport(cb, 0, 1, &vp);
+	ctx.fn.vkCmdSetScissor(cb, 0, 1, &sc);
+}
+
 void CVkRenderer::RunDepthResolve(
 	VkCommandBuffer cb,
 	uint32_t fi,
@@ -571,10 +1074,13 @@ void CVkRenderer::RunDepthResolve(
 )
 {
 	if (firstPass) {
+		RunGL4DepthResolve(cb, fi);
+		// One image serves all frames in flight, so this has to wait for the previous frame's depth writes
 		ctx.TransitionImage(cb, screenDepthStencilImg.image,
 			VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
 			VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-			VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+			VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+			VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
 			VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
 			VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 	} else {
@@ -611,25 +1117,8 @@ void CVkRenderer::RunDepthResolve(
 	drRend.pStencilAttachment = &sAtt;
 
 	ctx.fn.vkCmdBeginRendering(cb, &drRend);
-	VkRect2D drSc = { {0, 0}, curPresentImg.extent };
-	if (isSubRect
-	 && worldViewRect.offset.x >= 0 && worldViewRect.offset.y >= 0
-	 && static_cast<uint32_t>(worldViewRect.offset.x) + worldViewRect.extent.width <= curPresentImg.extent.width
-	 && static_cast<uint32_t>(worldViewRect.offset.y) + worldViewRect.extent.height <= curPresentImg.extent.height) {
-		drSc = worldViewRect;
-	}
-	VkViewport drVp{
-		static_cast<float>(drSc.offset.x), static_cast<float>(drSc.offset.y),
-		static_cast<float>(drSc.extent.width), static_cast<float>(drSc.extent.height),
-		0.0f, 1.0f
-	};
-	ctx.fn.vkCmdSetViewport(cb, 0, 1, &drVp);
-	ctx.fn.vkCmdSetScissor(cb, 0, 1, &drSc);
-	ctx.fn.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, depthResolvePipe);
-	VkDescriptorSet drBind[2] = { texCache.bindlessSet, depthResolveSets[fi] };
-	ctx.fn.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, depthResolvePipeLayout, 0, 2, drBind, 0, nullptr);
-	ctx.fn.vkCmdPushConstants(cb, depthResolvePipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(uint32_t), &occludeModels);
-	ctx.fn.vkCmdDraw(cb, 3u, 1u, 0u, 0u);
+	SetWorldViewport(cb, curPresentImg.extent);
+	DrawDepthResolve(cb, fi, (occludeModels != 0u) ? depthResolveOccluderPipe : depthResolvePipe, DEPTH_RESOLVE_REUSE);
 	ctx.fn.vkCmdEndRendering(cb);
 	ctx.TransitionImage(cb, screenDepthStencilImg.image,
 		VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
@@ -640,15 +1129,591 @@ void CVkRenderer::RunDepthResolve(
 		VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 }
 
+void CVkRenderer::UpdatePresentTargetDescriptors()
+{
+	for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+		if (presentHdrAllocated && presentUiImgs[i].view != VK_NULL_HANDLE) {
+			const uint32_t slot = texCache.BindExternalView(ctx, presentUiImgs[i].view, (uiLayerSlots[i] != 0u) ? uiLayerSlots[i] : UINT32_MAX);
+			uiLayerSlots[i] = (slot != UINT32_MAX) ? slot : 0u;
+		}
+		overlay.uiLayerSlots[i] = presentHdrAllocated ? uiLayerSlots[i] : 0u;
+
+		if (depthResolveSets[i] == VK_NULL_HANDLE || coveredOverlayImg.view == VK_NULL_HANDLE)
+			continue;
+		const VkDescriptorImageInfo info{ texCache.nearestClampSampler, coveredOverlayImg.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+		VkWriteDescriptorSet write{};
+		write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		write.dstSet = depthResolveSets[i];
+		write.dstBinding = 6u;
+		write.descriptorCount = 1;
+		write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		write.pImageInfo = &info;
+		ctx.fn.vkUpdateDescriptorSets(ctx.device, 1, &write, 0, nullptr);
+	}
+}
+
+void CVkRenderer::CopyPresentImage(VkCommandBuffer cb, const VkImageObj& presentImg, const VkImageObj& dst, std::span<const VkRect2D> areas)
+{
+	ctx.TransitionImage(cb, presentImg.image, VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+	ctx.TransitionImage(cb, dst.image, VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
+		VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+	for (const VkRect2D& area : areas) {
+		VkImageBlit blit{};
+		blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u };
+		blit.srcOffsets[0] = { area.offset.x, area.offset.y, 0 };
+		blit.srcOffsets[1] = { area.offset.x + static_cast<int32_t>(area.extent.width), area.offset.y + static_cast<int32_t>(area.extent.height), 1 };
+		blit.dstSubresource = blit.srcSubresource;
+		blit.dstOffsets[0] = blit.srcOffsets[0];
+		blit.dstOffsets[1] = blit.srcOffsets[1];
+		ctx.fn.vkCmdBlitImage(cb,
+			presentImg.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+			dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			1u, &blit, VK_FILTER_NEAREST);
+	}
+	ctx.TransitionImage(cb, dst.image, VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+	ctx.TransitionImage(cb, presentImg.image, VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+		VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
+		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+}
+
+// False only when everything in view at sea level is inside the map and above water
+bool CVkRenderer::MayWaterBeOnScreen()
+{
+	const CMatrix44f invVp = InvertPrecise(camera->GetProjectionMatrix() * camera->GetViewMatrix());
+	const float3& camPos = camera->GetPos();
+	if (camPos.y <= 0.0f)
+		return true;
+	for (int c = 0; c < 4; ++c) {
+		const float nx = (c & 1) ? 1.0f : -1.0f;
+		const float ny = (c >> 1) ? 1.0f : -1.0f;
+		const float w = invVp.m[3] * nx + invVp.m[7] * ny + invVp.m[11] * 0.5f + invVp.m[15];
+		if (std::abs(w) < 1e-12f)
+			return true;
+		const float3 p{
+			(invVp.m[0] * nx + invVp.m[4] * ny + invVp.m[ 8] * 0.5f + invVp.m[12]) / w,
+			(invVp.m[1] * nx + invVp.m[5] * ny + invVp.m[ 9] * 0.5f + invVp.m[13]) / w,
+			(invVp.m[2] * nx + invVp.m[6] * ny + invVp.m[10] * 0.5f + invVp.m[14]) / w
+		};
+		const float3 dir = p - camPos;
+		if (dir.y >= -1e-6f * dir.Length())
+			return true; // sees the horizon
+		const float3 hit = camPos - dir * (camPos.y / dir.y);
+		if (hit.x < 0.0f || hit.z < 0.0f || hit.x > float3::maxxpos || hit.z > float3::maxzpos)
+			return true;
+	}
+	const float4 bounds = GetWaterScreenBounds();
+	return (bounds.x <= bounds.z && bounds.y <= bounds.w);
+}
+
+// How far away vk_terrain.task may leave out a patch's vertices, for the heightmap corners in the given rectangle
+void CVkRenderer::UpdateTerrainPatches(int x1, int z1, int x2, int z2)
+{
+	constexpr int QUADS = 8;
+	constexpr float PATCH_ELMOS = QUADS * SQUARE_SIZE;
+	// A vertex that is left out moves the surface by at most three pixels at 1440p, or a cliff would jump while zooming
+	constexpr float DIST_PER_ELMO = 600.0f;
+	constexpr float MIN_FULL_DETAIL_DIST = 1500.0f;
+	constexpr float MIN_HALF_DETAIL_DIST = 3100.0f;
+
+	const float* heights = readMap->GetCornerHeightMapUnsynced();
+	const int numX = (mapDims.mapx + QUADS - 1) / QUADS;
+	const int numZ = (mapDims.mapy + QUADS - 1) / QUADS;
+	auto* gpuPatches = static_cast<VkTerrainPatch*>(terrainPatchBuf.mapped);
+	if (heights == nullptr || gpuPatches == nullptr || numX <= 0 || numZ <= 0)
+		return;
+	if (terrainPatches.size() != static_cast<size_t>(numX * numZ)) {
+		terrainPatches.assign(numX * numZ, {});
+		x1 = z1 = 0;
+		x2 = mapDims.mapx;
+		z2 = mapDims.mapy;
+	}
+	const int px1 = std::clamp((x1 - 1) / QUADS, 0, numX - 1);
+	const int pz1 = std::clamp((z1 - 1) / QUADS, 0, numZ - 1);
+	const int px2 = std::clamp(x2 / QUADS, px1, numX - 1);
+	const int pz2 = std::clamp(z2 / QUADS, pz1, numZ - 1);
+
+	const auto analyzeRow = [&](int pz) {
+		for (int px = px1; px <= px2; ++px) {
+			float h[QUADS + 1][QUADS + 1];
+			float minH = std::numeric_limits<float>::max();
+			float maxH = std::numeric_limits<float>::lowest();
+			for (int z = 0; z <= QUADS; ++z) {
+				const float* row = heights + static_cast<size_t>(std::min(pz * QUADS + z, mapDims.mapy)) * mapDims.mapxp1;
+				for (int x = 0; x <= QUADS; ++x) {
+					h[z][x] = row[std::min(px * QUADS + x, mapDims.mapx)];
+					minH = std::min(minH, h[z][x]);
+					maxH = std::max(maxH, h[z][x]);
+				}
+			}
+			// Largest distance between the surface and what is left of it with only every step-th vertex
+			const auto deviation = [&](int step) {
+				float dev = 0.0f;
+				for (int z = 0; z <= QUADS; ++z) {
+					const int cz = std::min(z - z % step, QUADS - step);
+					const float fz = static_cast<float>(z - cz) / step;
+					for (int x = 0; x <= QUADS; ++x) {
+						const int cx = std::min(x - x % step, QUADS - step);
+						const float fx = static_cast<float>(x - cx) / step;
+						const float top    = h[cz       ][cx] + (h[cz       ][cx + step] - h[cz       ][cx]) * fx;
+						const float bottom = h[cz + step][cx] + (h[cz + step][cx + step] - h[cz + step][cx]) * fx;
+						dev = std::max(dev, std::abs(top + (bottom - top) * fz - h[z][x]));
+					}
+				}
+				return dev;
+			};
+			VkTerrainPatch& p = terrainPatches[pz * numX + px];
+			p.fullDetailDist = MIN_FULL_DETAIL_DIST + deviation(2) * DIST_PER_ELMO;
+			p.halfDetailDist = std::max(MIN_HALF_DETAIL_DIST, MIN_FULL_DETAIL_DIST + deviation(4) * DIST_PER_ELMO);
+			p.minHeight = minH;
+			p.maxHeight = maxH;
+		}
+	};
+	if ((px2 - px1) * (pz2 - pz1) > 4096 && ThreadPool::HasThreads() && !ThreadPool::IsInMultiThreadedSection()) {
+		for_mt(pz1, pz2 + 1, analyzeRow);
+	} else {
+		for (int pz = pz1; pz <= pz2; ++pz)
+			analyzeRow(pz);
+	}
+
+	// Stitching closes the gap between neighbours one level apart, so next to full detail there has to be half detail
+	const size_t maxPatches = terrainPatchBuf.size / sizeof(VkTerrainPatch);
+	for (int pz = std::max(0, pz1 - 1); pz <= std::min(numZ - 1, pz2 + 1); ++pz) {
+		for (int px = std::max(0, px1 - 1); px <= std::min(numX - 1, px2 + 1); ++px) {
+			const size_t idx = static_cast<size_t>(pz) * numX + px;
+			if (idx >= maxPatches)
+				return;
+			VkTerrainPatch p = terrainPatches[idx];
+			const auto keepUpWith = [&](int nx, int nz) {
+				if (nx < 0 || nz < 0 || nx >= numX || nz >= numZ)
+					return;
+				const VkTerrainPatch& n = terrainPatches[nz * numX + nx];
+				const float heightDiff = 0.5f * std::abs(n.minHeight + n.maxHeight - p.minHeight - p.maxHeight);
+				p.halfDetailDist = std::max(p.halfDetailDist, n.fullDetailDist + std::hypot(PATCH_ELMOS, heightDiff) + 1.0f);
+			};
+			keepUpWith(px - 1, pz);
+			keepUpWith(px + 1, pz);
+			keepUpWith(px, pz - 1);
+			keepUpWith(px, pz + 1);
+			gpuPatches[idx] = p;
+		}
+	}
+}
+
+// Which of a patch's 8x8 cells of 16 squares reach below the water, one bit each
+uint64_t CVkRenderer::GetWaterCells(int patchX, int patchZ)
+{
+	constexpr int CELL = CReadMap::PATCH_SIZE / 8;
+	const int numX = mapDims.mapx / CReadMap::PATCH_SIZE;
+	const int numZ = mapDims.mapy / CReadMap::PATCH_SIZE;
+	if (waterCells.size() != static_cast<size_t>(numX * numZ)) {
+		waterCells.assign(numX * numZ, 0u);
+		waterCellsDirty.assign(numX * numZ, 1u);
+	}
+	const int idx = patchZ * numX + patchX;
+	if (waterCellsDirty[idx] == 0u)
+		return waterCells[idx];
+
+	const float* heights = readMap->GetCornerHeightMapUnsynced();
+	uint64_t cells = 0u;
+	for (int z = 0; z <= CReadMap::PATCH_SIZE; ++z) {
+		const float* row = heights + static_cast<size_t>(patchZ * CReadMap::PATCH_SIZE + z) * mapDims.mapxp1 + patchX * CReadMap::PATCH_SIZE;
+		for (int x = 0; x <= CReadMap::PATCH_SIZE; ++x) {
+			if (row[x] >= 0.0f)
+				continue;
+			// A corner belongs to all cells that touch it
+			for (int cz = std::max(0, (z - 1) / CELL); cz <= std::min(7, z / CELL); ++cz) {
+				for (int cx = std::max(0, (x - 1) / CELL); cx <= std::min(7, x / CELL); ++cx)
+					cells |= uint64_t(1) << (cz * 8 + cx);
+			}
+		}
+	}
+	waterCells[idx] = cells;
+	waterCellsDirty[idx] = 0u;
+	return cells;
+}
+
+// The screen edges that a point in clip space lies beyond, one bit each. What has a bit in common for all its corners is out of view.
+static uint32_t GetOutsideMask(float x, float y, float w)
+{
+	return uint32_t(x < -w) | (uint32_t(x > w) << 1) | (uint32_t(y < -w) << 2) | (uint32_t(y > w) << 3);
+}
+
+// Bounds the water on screen by the parts of the map that reach below it, and their mirror images around the map, where
+// widgets extend the terrain. The result is x1, y1, x2, y2 in clip space, with x1 > x2 when there is none.
+float4 CVkRenderer::GetWaterScreenBounds()
+{
+	constexpr float patchSize = CReadMap::PATCH_SIZE * SQUARE_SIZE;
+	const int numX = mapDims.mapx / CReadMap::PATCH_SIZE;
+	const int numZ = mapDims.mapy / CReadMap::PATCH_SIZE;
+	const CMatrix44f vp = camera->GetProjectionMatrix() * camera->GetViewMatrix();
+	if (waterBoundsValid && std::memcmp(vp.m, waterBoundsViewProj.m, sizeof(vp.m)) == 0)
+		return waterBounds;
+	waterBoundsViewProj = vp;
+	waterBoundsValid = true;
+
+	float4& total = waterBounds;
+	total = { 1.0f, 1.0f, -1.0f, -1.0f };
+	enum { OFFSCREEN, BOUNDED, UNBOUNDED };
+	const auto projectQuad = [&vp](float wx0, float wz0, float size, float4& box) {
+		box = { 1e9f, 1e9f, -1e9f, -1e9f };
+		int numBehind = 0;
+		uint32_t outside = ~0u;
+		for (int c = 0; c < 4; ++c) {
+			const float wx = wx0 + (c & 1) * size;
+			const float wz = wz0 + (c >> 1) * size;
+			const float x = vp.m[0] * wx + vp.m[8] * wz + vp.m[12];
+			const float y = vp.m[1] * wx + vp.m[9] * wz + vp.m[13];
+			const float w = vp.m[3] * wx + vp.m[11] * wz + vp.m[15];
+			outside &= GetOutsideMask(x, y, w);
+			if (w <= 1.0f) {
+				++numBehind;
+				continue;
+			}
+			const float nx = x / w;
+			const float ny = y / w;
+			box = { std::min(box.x, nx), std::min(box.y, ny), std::max(box.z, nx), std::max(box.w, ny) };
+		}
+		if (numBehind == 4 || outside != 0u)
+			return OFFSCREEN;
+		if (numBehind > 0)
+			return UNBOUNDED;
+		box = { std::max(box.x, -1.0f), std::max(box.y, -1.0f), std::min(box.z, 1.0f), std::min(box.w, 1.0f) };
+		return (box.x > box.z || box.y > box.w) ? OFFSCREEN : BOUNDED;
+	};
+	const auto isCovered = [&total](const float4& box) {
+		return box.x >= total.x && box.y >= total.y && box.z <= total.z && box.w <= total.w;
+	};
+	const auto addBox = [&total](const float4& box) {
+		total = { std::min(total.x, box.x), std::min(total.y, box.y), std::max(total.z, box.z), std::max(total.w, box.w) };
+	};
+	constexpr float4 fullScreen{ -1.0f, -1.0f, 1.0f, 1.0f };
+
+	for (int pz = -numZ; pz < numZ * 2; ++pz) {
+		const bool flipZ = (pz < 0 || pz >= numZ);
+		const int mapPZ = (pz < 0) ? (-1 - pz) : (flipZ ? (2 * numZ - 1 - pz) : pz);
+		for (int px = -numX; px < numX * 2; ++px) {
+			const bool flipX = (px < 0 || px >= numX);
+			const int mapPX = (px < 0) ? (-1 - px) : (flipX ? (2 * numX - 1 - px) : px);
+			if (readMap->GetUnsyncedHeightInfo(mapPX, mapPZ).x >= 0.0f)
+				continue;
+			float4 box;
+			const auto patchView = projectQuad(px * patchSize, pz * patchSize, patchSize, box);
+			if (patchView == OFFSCREEN || (patchView == BOUNDED && isCovered(box)))
+				continue;
+			uint64_t cells = GetWaterCells(mapPX, mapPZ);
+			if (patchView == BOUNDED && cells == ~uint64_t(0)) {
+				addBox(box);
+				cells = 0u;
+			}
+			for (; cells != 0u; cells &= cells - 1u) {
+				const int bit = std::countr_zero(cells);
+				const int cx = flipX ? (7 - (bit & 7)) : (bit & 7);
+				const int cz = flipZ ? (7 - (bit >> 3)) : (bit >> 3);
+				const auto cellView = projectQuad(px * patchSize + cx * patchSize * 0.125f, pz * patchSize + cz * patchSize * 0.125f, patchSize * 0.125f, box);
+				if (cellView == UNBOUNDED)
+					return total = fullScreen;
+				if (cellView == BOUNDED)
+					addBox(box);
+			}
+			if (isCovered(fullScreen))
+				return total;
+		}
+	}
+	return total;
+}
+
+// Screen area of the box in normalized device coordinates (left, bottom, right, top); everything if it reaches behind the camera
+static float4 GetScreenBounds(const AABB& box, const CMatrix44f& viewProj)
+{
+	constexpr float4 nothing{ 1.0f, 1.0f, -1.0f, -1.0f };
+	if (box.IsReset())
+		return nothing;
+	float4 bounds = nothing;
+	uint32_t outside = ~0u;
+	bool isBehind = false;
+	for (const float3& corner : box.GetCorners()) {
+		const float4 clip = viewProj * float4(corner, 1.0f);
+		outside &= GetOutsideMask(clip.x, clip.y, clip.w);
+		if (clip.w <= 1.0f) {
+			isBehind = true;
+			continue;
+		}
+		const float nx = clip.x / clip.w;
+		const float ny = clip.y / clip.w;
+		bounds = { std::min(bounds.x, nx), std::min(bounds.y, ny), std::max(bounds.z, nx), std::max(bounds.w, ny) };
+	}
+	if (outside != 0u)
+		return nothing;
+	return isBehind ? float4{ -1.0f, -1.0f, 1.0f, 1.0f } : bounds;
+}
+
+static VkRect2D UnionRect(const VkRect2D& a, const VkRect2D& b)
+{
+	const int32_t left   = std::min(a.offset.x, b.offset.x);
+	const int32_t top    = std::min(a.offset.y, b.offset.y);
+	const int32_t right  = std::max(a.offset.x + static_cast<int32_t>(a.extent.width),  b.offset.x + static_cast<int32_t>(b.extent.width));
+	const int32_t bottom = std::max(a.offset.y + static_cast<int32_t>(a.extent.height), b.offset.y + static_cast<int32_t>(b.extent.height));
+	return { { left, top }, { static_cast<uint32_t>(right - left), static_cast<uint32_t>(bottom - top) } };
+}
+
+// Fills coveredOverlayAreas with the parts of the screen where water or particles were drawn, which never overlap
+void CVkRenderer::UpdateCoveredOverlayAreas(VkExtent2D targetExtent, bool drewWater)
+{
+	numCoveredOverlayAreas = 0u;
+	const bool isSubRect = (worldViewRect.extent.width > 0u && worldViewRect.extent.height > 0u)
+		&& (worldViewRect.offset.x != 0 || worldViewRect.offset.y != 0
+		 || worldViewRect.extent.width != targetExtent.width || worldViewRect.extent.height != targetExtent.height);
+	if (isSubRect) {
+		coveredOverlayAreas[numCoveredOverlayAreas++] = { {0, 0}, targetExtent };
+		return;
+	}
+
+	const float w = static_cast<float>(targetExtent.width);
+	const float h = static_cast<float>(targetExtent.height);
+	const float margin = 4.0f * w / std::max(1.0f, static_cast<float>(curRenderExtent.width));
+	const auto addArea = [&](const float4& bounds) {
+		const int32_t left   = static_cast<int32_t>(std::clamp((bounds.x * 0.5f + 0.5f) * w - margin, 0.0f, w));
+		const int32_t right  = static_cast<int32_t>(std::clamp((bounds.z * 0.5f + 0.5f) * w + margin, 0.0f, w));
+		const int32_t top    = static_cast<int32_t>(std::clamp((0.5f - bounds.w * 0.5f) * h - margin, 0.0f, h));
+		const int32_t bottom = static_cast<int32_t>(std::clamp((0.5f - bounds.y * 0.5f) * h + margin, 0.0f, h));
+		if (bounds.x > bounds.z || bounds.y > bounds.w || left >= right || top >= bottom)
+			return;
+		const VkRect2D area{ { left, top }, { static_cast<uint32_t>(right - left), static_cast<uint32_t>(bottom - top) } };
+		if (numCoveredOverlayAreas > 0u) {
+			VkRect2D& other = coveredOverlayAreas[0];
+			const VkRect2D both = UnionRect(area, other);
+			if (both.extent.width < area.extent.width + other.extent.width && both.extent.height < area.extent.height + other.extent.height) {
+				other = both;
+				return;
+			}
+		}
+		coveredOverlayAreas[numCoveredOverlayAreas++] = area;
+	};
+
+	if (drewWater)
+		addArea(GetWaterScreenBounds());
+	if (particlesDrawnLastRender) {
+		// Generated frames look the particles up where the rendered frame had them
+		const float4& a = particleScreenBounds;
+		const float4 b = GetScreenBounds(particleBounds, camera->GetProjectionMatrix() * camera->GetViewMatrix());
+		addArea({ std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.z, b.z), std::max(a.w, b.w) });
+	}
+}
+
+void CVkRenderer::BeginCoveredOverlays(VkCommandBuffer cb, const VkImageObj& curPresentImg)
+{
+	if (coveredOverlayPending || didPostUnitThisFrame || coveredOverlayPipes[frameHdrActive ? 1 : 0] == VK_NULL_HANDLE)
+		return;
+	const bool drewWater = globalRendering->drawWater && readMap->HasVisibleWater();
+	if ((!drewWater && !particlesDrawnLastRender) || !overlay.HasPreUnitDraws())
+		return;
+	if (coveredOverlayImg.extent.width != curPresentImg.extent.width || coveredOverlayImg.extent.height != curPresentImg.extent.height)
+		return;
+	UpdateCoveredOverlayAreas(curPresentImg.extent, drewWater);
+	if (numCoveredOverlayAreas == 0u)
+		return;
+	CopyPresentImage(cb, curPresentImg, coveredOverlayImg, { coveredOverlayAreas.data(), numCoveredOverlayAreas });
+	coveredOverlayPending = true;
+}
+
+void CVkRenderer::FinishCoveredOverlays(VkCommandBuffer cb, uint32_t fi, const VkImageObj& curPresentImg)
+{
+	if (!coveredOverlayPending)
+		return;
+	coveredOverlayPending = false;
+	ctx.TransitionImage(cb, screenDepthStencilImg.image,
+		VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+		VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+		VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+		VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
+
+	VkRenderingAttachmentInfo cAtt{};
+	cAtt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+	cAtt.imageView = curPresentImg.view;
+	cAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	cAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	cAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	VkRenderingAttachmentInfo dsAtt = cAtt;
+	dsAtt.imageView = screenDepthStencilImg.view;
+	dsAtt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	VkRenderingInfo rend{};
+	rend.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+	rend.renderArea = (numCoveredOverlayAreas > 1u) ? UnionRect(coveredOverlayAreas[0], coveredOverlayAreas[1]) : coveredOverlayAreas[0];
+	rend.layerCount = 1;
+	rend.colorAttachmentCount = 1;
+	rend.pColorAttachments = &cAtt;
+	rend.pDepthAttachment = &dsAtt;
+	rend.pStencilAttachment = &dsAtt;
+	ctx.fn.vkCmdBeginRendering(cb, &rend);
+	SetWorldViewport(cb, curPresentImg.extent);
+	for (uint32_t i = 0; i < numCoveredOverlayAreas; ++i) {
+		ctx.fn.vkCmdSetScissor(cb, 0, 1, &coveredOverlayAreas[i]);
+		DrawDepthResolve(cb, fi, coveredOverlayPipes[frameHdrActive ? 1 : 0], particlesDrawnLastRender ? DEPTH_RESOLVE_PARTICLES : 0u);
+	}
+	ctx.fn.vkCmdEndRendering(cb);
+}
+
+// Workers may still be writing this frame's particles; they have to be done before the GPU may read them
+static void WaitForParticleCopy()
+{
+	if (projectileDrawer != nullptr)
+		projectileDrawer->WaitForAlphaCopy();
+}
+
+static std::array<VkCommandBufferSubmitInfo, VkFrameSlot::MAX_CMD_BUFS> GetSubmitInfos(const VkFrameSlot& slot)
+{
+	std::array<VkCommandBufferSubmitInfo, VkFrameSlot::MAX_CMD_BUFS> infos{};
+	for (uint32_t i = 0; i <= slot.numFinishedCmdBufs; ++i) {
+		infos[i].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+		infos[i].commandBuffer = (i < slot.numFinishedCmdBufs) ? slot.finishedCmdBufs[i] : slot.cmdBuf;
+	}
+	return infos;
+}
+
+// Ends and submits what was recorded for the frame, without presenting it
+void CVkRenderer::SubmitFrame(VkFrameSlot& slot)
+{
+	ctx.fn.vkEndCommandBuffer(slot.cmdBuf);
+	WaitForParticleCopy();
+	const auto cmdBufs = GetSubmitInfos(slot);
+	VkSubmitInfo2 submit{ VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
+	submit.commandBufferInfoCount = slot.numFinishedCmdBufs + 1u;
+	submit.pCommandBufferInfos = cmdBufs.data();
+	ctx.fn.vkQueueSubmit2(ctx.graphicsQueue, 1, &submit, slot.inFlight);
+	slot.numFinishedCmdBufs = 0u;
+}
+
+// What the widgets queued before the units has to be drawn after the ground and before the units, but RenderWorld() has
+// already recorded both. This goes into a command buffer that is submitted between theirs.
+void CVkRenderer::RecordGroundOverlays(VkFrameSlot& slot)
+{
+	if (!overlaysInScene || !presentImgHasWorld || midFrameFlushedThisFrame || !overlay.HasPreUnitDraws())
+		return;
+	VkCommandBuffer cmd = slot.cmdBufs[slot.numFinishedCmdBufs];
+	VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	ctx.fn.vkBeginCommandBuffer(cmd, &bi);
+	texCache.RecordPendingUploads(ctx, cmd);
+	overlay.RecordGroundPass(ctx, texCache, cmd, hdrA.image, hdrA.view, hdrA.format, gDepth.view, hdrA.extent, &gl4Runtime);
+	ctx.TransitionImage(cmd, hdrA.image, VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+	constexpr VkPipelineStageFlags2 depthStages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+	ctx.TransitionImage(cmd, gDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+		VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		depthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+		depthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+	ctx.fn.vkEndCommandBuffer(cmd);
+	slot.finishedCmdBufs[slot.numFinishedCmdBufs++] = cmd;
+	sceneStencilCleared = true;
+}
+
+// Records the overlays and the UI that are queued so far, on top of the world if there is one
+void CVkRenderer::RecordQueuedOverlays(VkCommandBuffer cmd, uint32_t fi, bool endOfFrame)
+{
+	VkImageObj& curPresentImg = frameHdrActive ? presentHdrImgs[fi] : presentColorImgs[fi];
+	constexpr float unusedClear[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+	if (!presentImgHasWorld && frameHdrActive) {
+		overlay.RecordScreenPass(ctx, texCache, cmd, presentUiImgs[fi].view, VK_NULL_HANDLE,
+			presentUiImgs[fi].extent, false, unusedClear, &gl4Runtime, false, {}, VK_FORMAT_R8G8B8A8_UNORM,
+			VK_NULL_HANDLE, presentUiImgs[fi].image, VK_NULL_HANDLE, midFrameFlushedThisFrame,
+			&didPostUnitThisFrame, &didScreenUiThisFrame);
+		if (endOfFrame)
+			queuedGhosts.clear();
+		return;
+	}
+
+	VkImageView depthView = VK_NULL_HANDLE;
+	bool clearDepth = false;
+	bool keepStencil = true;
+	bool resolvesDepth = false;
+	std::function<void(VkCommandBuffer)> onPostUnitPhase;
+	const auto drawGhosts = [this, fi, &curPresentImg, &depthView](VkCommandBuffer cb) {
+		if (drewGhostsThisFrame || queuedGhosts.empty())
+			return;
+		RecordDrawGhostModels(cb, fi, curPresentImg, depthView);
+		drewGhostsThisFrame = true;
+		queuedGhosts.clear();
+	};
+	if (presentImgHasWorld && overlaysInScene) {
+		depthView = gDepth.view;
+		keepStencil = sceneStencilCleared;
+		sceneStencilCleared |= overlay.HasWork();
+		if (gDepthLayout != VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL) {
+			ctx.TransitionImage(cmd, gDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+				gDepthLayout, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+				VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+				VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+				VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+			gDepthLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+		}
+		if (!queuedGhosts.empty())
+			onPostUnitPhase = drawGhosts;
+	} else if (presentImgHasWorld && screenDepthStencilImg.view != VK_NULL_HANDLE
+	 && screenDepthStencilImg.extent.width == curPresentImg.extent.width
+	 && screenDepthStencilImg.extent.height == curPresentImg.extent.height) {
+		depthView = screenDepthStencilImg.view;
+		resolvesDepth = (depthResolvePipe != VK_NULL_HANDLE) && (depthResolveOccluderPipe != VK_NULL_HANDLE)
+			&& (gl4DepthResolvePipe != VK_NULL_HANDLE) && (depthResolveSets[fi] != VK_NULL_HANDLE)
+			&& (gDepth.image != VK_NULL_HANDLE) && (gNormal.image != VK_NULL_HANDLE);
+		if (resolvesDepth) {
+			// Before the units everything they cover is nearest, so that the ground overlays never clip over them
+			if (!depthResolvedThisFrame)
+				RunDepthResolve(cmd, fi, curPresentImg, didPostUnitThisFrame ? 0u : 1u, true);
+			BeginCoveredOverlays(cmd, curPresentImg);
+			onPostUnitPhase = [this, fi, &curPresentImg, &drawGhosts](VkCommandBuffer cb) {
+				FinishCoveredOverlays(cb, fi, curPresentImg);
+				RunDepthResolve(cb, fi, curPresentImg, 0u, false);
+				drawGhosts(cb);
+			};
+		} else if (!depthResolvedThisFrame) {
+			clearDepth = true;
+			keepStencil = false;
+			ctx.TransitionImage(cmd, screenDepthStencilImg.image,
+				VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+				VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+				VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+				VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+				VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+				VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+		}
+		depthResolvedThisFrame = true;
+	}
+	overlay.RecordScreenPass(ctx, texCache, cmd, curPresentImg.view, depthView,
+		curPresentImg.extent, false, unusedClear, &gl4Runtime, clearDepth, onPostUnitPhase, curPresentImg.format,
+		frameHdrActive ? presentUiImgs[fi].view : VK_NULL_HANDLE,
+		curPresentImg.image,
+		frameHdrActive ? presentUiImgs[fi].image : VK_NULL_HANDLE,
+		keepStencil,
+		&didPostUnitThisFrame, &didScreenUiThisFrame);
+	if (!endOfFrame)
+		return;
+	if (!drewGhostsThisFrame && !queuedGhosts.empty() && (resolvesDepth || overlaysInScene)) {
+		if (resolvesDepth)
+			RunDepthResolve(cmd, fi, curPresentImg, 0u, false);
+		drawGhosts(cmd);
+	}
+	queuedGhosts.clear();
+}
+
 void CVkRenderer::CloseOpenFrameBeforeWorld()
 {
 	if (!cmdOpenThisFrame)
 		return;
 	VkFrameSlot& prevSlot = ctx.frames[openFrameIdx];
-	ctx.fn.vkEndCommandBuffer(prevSlot.cmdBuf);
-	VkCommandBufferSubmitInfo cbi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, prevSlot.cmdBuf, 0 };
-	VkSubmitInfo2 sub{ VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbi, 0, nullptr };
-	ctx.fn.vkQueueSubmit2(ctx.graphicsQueue, 1, &sub, prevSlot.inFlight);
+	SubmitFrame(prevSlot);
 	ctx.fn.vkWaitForFences(ctx.device, 1, &prevSlot.inFlight, VK_TRUE, UINT64_MAX);
 	cmdOpenThisFrame = false;
 	presentImgHasWorld = false;
@@ -656,6 +1721,7 @@ void CVkRenderer::CloseOpenFrameBeforeWorld()
 	uiImgClearedThisFrame = false;
 	depthResolvedThisFrame = false;
 	didPostUnitThisFrame = false;
+	coveredOverlayPending = false;
 	didScreenUiThisFrame = false;
 	drewGhostsThisFrame = false;
 }
@@ -773,10 +1839,7 @@ bool CVkRenderer::FlushCurrentFrameForReadback(bool forOffscreenFbo)
 			uiSlotLayouts[fi] = VK_IMAGE_LAYOUT_UNDEFINED;
 		}
 
-		ctx.fn.vkEndCommandBuffer(cmd);
-		VkCommandBufferSubmitInfo cbi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cmd, 0 };
-		VkSubmitInfo2 sub{ VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbi, 0, nullptr };
-		ctx.fn.vkQueueSubmit2(ctx.graphicsQueue, 1, &sub, slot.inFlight);
+		SubmitFrame(slot);
 		ctx.fn.vkWaitForFences(ctx.device, 1, &slot.inFlight, VK_TRUE, UINT64_MAX);
 		ctx.fn.vkResetFences(ctx.device, 1, &slot.inFlight);
 		ctx.fn.vkResetCommandPool(ctx.device, slot.cmdPool, 0);
@@ -799,6 +1862,7 @@ bool CVkRenderer::FlushCurrentFrameForReadback(bool forOffscreenFbo)
 	// offscreen/screen overlays into the current command buffer, submit, wait, and reopen for the rest of the frame.
 	const uint32_t fi = openFrameIdx;
 	VkFrameSlot& slot = ctx.frames[fi];
+	RecordGroundOverlays(slot);
 	VkCommandBuffer cmd = slot.cmdBuf;
 	VkImageObj& curPresentImg = frameHdrActive ? presentHdrImgs[fi] : presentColorImgs[fi];
 
@@ -828,66 +1892,14 @@ bool CVkRenderer::FlushCurrentFrameForReadback(bool forOffscreenFbo)
 		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
 		VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
 
-	const bool canUseDepthStencil = presentImgHasWorld && (screenDepthStencilImg.view != VK_NULL_HANDLE)
-		&& (screenDepthStencilImg.extent.width == curPresentImg.extent.width)
-		&& (screenDepthStencilImg.extent.height == curPresentImg.extent.height);
-	const bool canResolveDepth = canUseDepthStencil
-		&& (depthResolvePipe != VK_NULL_HANDLE) && (depthResolveSets[fi] != VK_NULL_HANDLE)
-		&& (gDepth.image != VK_NULL_HANDLE) && (gNormal.image != VK_NULL_HANDLE);
-	bool clearScreenDepth = false;
-	std::function<void(VkCommandBuffer)> onPostUnitPhase;
-	if (canUseDepthStencil) {
-		if (canResolveDepth) {
-			if (!depthResolvedThisFrame) {
-				RunDepthResolve(cmd, fi, curPresentImg, didPostUnitThisFrame ? 0u : 1u, true);
-				depthResolvedThisFrame = true;
-			}
-			onPostUnitPhase = [this, fi, &curPresentImg](VkCommandBuffer cb) {
-				RunDepthResolve(cb, fi, curPresentImg, 0u, false);
-				if (!drewGhostsThisFrame && !queuedGhosts.empty()) {
-					RecordDrawGhostModels(cb, fi, curPresentImg);
-					drewGhostsThisFrame = true;
-					queuedGhosts.clear();
-				}
-			};
-		} else if (!depthResolvedThisFrame) {
-			clearScreenDepth = true;
-			ctx.TransitionImage(cmd, screenDepthStencilImg.image,
-				VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
-				VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-				VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
-				VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-				VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-			depthResolvedThisFrame = true;
-		}
-	}
-
-	const float dummyClear[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-	if (!presentImgHasWorld && frameHdrActive) {
-		overlay.RecordScreenPass(ctx, texCache, cmd, presentUiImgs[fi].view, VK_NULL_HANDLE,
-			presentUiImgs[fi].extent, false, dummyClear, &gl4Runtime, false, {}, VK_FORMAT_R8G8B8A8_UNORM,
-			VK_NULL_HANDLE, presentUiImgs[fi].image, VK_NULL_HANDLE, midFrameFlushedThisFrame,
-			&didPostUnitThisFrame, &didScreenUiThisFrame);
-	} else {
-		overlay.RecordScreenPass(ctx, texCache, cmd, curPresentImg.view,
-			canUseDepthStencil ? screenDepthStencilImg.view : VK_NULL_HANDLE,
-			curPresentImg.extent, false, dummyClear, &gl4Runtime, clearScreenDepth, onPostUnitPhase, curPresentImg.format,
-			frameHdrActive ? presentUiImgs[fi].view : VK_NULL_HANDLE,
-			curPresentImg.image,
-			frameHdrActive ? presentUiImgs[fi].image : VK_NULL_HANDLE,
-			midFrameFlushedThisFrame,
-			&didPostUnitThisFrame, &didScreenUiThisFrame);
-	}
+	RecordQueuedOverlays(cmd, fi, false);
 
 	ctx.TransitionImage(cmd, curPresentImg.image, VK_IMAGE_ASPECT_COLOR_BIT,
 		VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
 		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
 		VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
 
-	ctx.fn.vkEndCommandBuffer(cmd);
-	VkCommandBufferSubmitInfo cbi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cmd, 0 };
-	VkSubmitInfo2 sub{ VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbi, 0, nullptr };
-	ctx.fn.vkQueueSubmit2(ctx.graphicsQueue, 1, &sub, slot.inFlight);
+	SubmitFrame(slot);
 	ctx.fn.vkWaitForFences(ctx.device, 1, &slot.inFlight, VK_TRUE, UINT64_MAX);
 	ctx.fn.vkResetFences(ctx.device, 1, &slot.inFlight);
 	ctx.fn.vkResetCommandPool(ctx.device, slot.cmdPool, 0);
@@ -1238,7 +2250,7 @@ bool CVkRenderer::ReadbackScreenDepth(int x, int y, uint32_t w, uint32_t h, floa
 	bool ok = false;
 	if (cmd != VK_NULL_HANDLE) {
 		ctx.TransitionImage(cmd, gDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT,
-			VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+			gDepthLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 			VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
 			VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
 		VkBufferImageCopy reg{};
@@ -1246,15 +2258,17 @@ bool CVkRenderer::ReadbackScreenDepth(int x, int y, uint32_t w, uint32_t h, floa
 		reg.imageExtent = { imgW, imgH, 1u };
 		ctx.fn.vkCmdCopyImageToBuffer(cmd, gDepth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging.buffer, 1u, &reg);
 		ctx.TransitionImage(cmd, gDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT,
-			VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+			VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, gDepthLayout,
 			VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
-			VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-			VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+			VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
 		ok = ctx.EndOneShot(cmd);
 	}
 
 	if (ok && staging.mapped != nullptr) {
-		const auto* src = static_cast<const float*>(staging.mapped);
+		const auto* src = static_cast<const uint32_t*>(staging.mapped);
+		const auto decodeDepth = [this](uint32_t bits) {
+			return (sceneDepthFmt == VK_FORMAT_D24_UNORM_S8_UINT) ? static_cast<float>(bits & 0xFFFFFFu) / static_cast<float>(0xFFFFFFu) : std::bit_cast<float>(bits);
+		};
 		const uint32_t dispW = std::max(1u, curDisplayExtent.width > 0u ? curDisplayExtent.width : imgW);
 		const uint32_t dispH = std::max(1u, curDisplayExtent.height > 0u ? curDisplayExtent.height : imgH);
 		for (uint32_t ry = 0; ry < h; ++ry) {
@@ -1266,7 +2280,7 @@ bool CVkRenderer::ReadbackScreenDepth(int x, int y, uint32_t w, uint32_t h, floa
 					const uint32_t sx = std::min(imgW - 1u, static_cast<uint32_t>((glX * imgW) / dispW));
 					const uint32_t syBottom = std::min(imgH - 1u, static_cast<uint32_t>((glY * imgH) / dispH));
 					const uint32_t srcRow = (imgH - 1u) - syBottom;
-					d = src[static_cast<size_t>(srcRow) * imgW + sx];
+					d = decodeDepth(src[static_cast<size_t>(srcRow) * imgW + sx]);
 				}
 				outDepthBottomUp[static_cast<size_t>(ry) * w + rx] = d;
 			}
@@ -1293,16 +2307,14 @@ bool CVkRenderer::PresentSwapchain()
 		if (cmdOpenThisFrame) {
 			VkFrameSlot& slot = ctx.frames[openFrameIdx];
 			texCache.RecordPendingUploads(ctx, slot.cmdBuf);
-			ctx.fn.vkEndCommandBuffer(slot.cmdBuf);
-			VkCommandBufferSubmitInfo cbi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, slot.cmdBuf, 0 };
-			VkSubmitInfo2 sub{ VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbi, 0, nullptr };
-			ctx.fn.vkQueueSubmit2(ctx.graphicsQueue, 1, &sub, slot.inFlight);
+			SubmitFrame(slot);
 			cmdOpenThisFrame = false;
 			presentImgHasWorld = false;
 			midFrameFlushedThisFrame = false;
 			uiImgClearedThisFrame = false;
 			depthResolvedThisFrame = false;
 			didPostUnitThisFrame = false;
+			coveredOverlayPending = false;
 			didScreenUiThisFrame = false;
 			drewGhostsThisFrame = false;
 			ctx.frameIndex = (openFrameIdx + 1u) % MAX_FRAMES_IN_FLIGHT;
@@ -1318,6 +2330,8 @@ bool CVkRenderer::PresentSwapchain()
 
 	const uint32_t fi = cmdOpenThisFrame ? openFrameIdx : ctx.frameIndex;
 	VkFrameSlot& slot = ctx.frames[fi];
+	if (cmdOpenThisFrame)
+		RecordGroundOverlays(slot);
 	VkCommandBuffer cmd = slot.cmdBuf;
 
 	if (!cmdOpenThisFrame) {
@@ -1407,77 +2421,7 @@ bool CVkRenderer::PresentSwapchain()
 			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
 			VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
 
-		// Render all queued 3D world overlays + GL4 shaders (depth-tested/stenciled against screenDepthStencilImg) + 2D HUD + Fonts + RmlUi + Cursor in ONE pass!
-		const bool canUseDepthStencil = presentImgHasWorld && (screenDepthStencilImg.view != VK_NULL_HANDLE)
-			&& (screenDepthStencilImg.extent.width == curPresentImg.extent.width)
-			&& (screenDepthStencilImg.extent.height == curPresentImg.extent.height);
-		bool clearScreenDepth = false;
-		std::function<void(VkCommandBuffer)> onPostUnitPhase;
-		if (canUseDepthStencil) {
-			const bool canResolveDepth = (depthResolvePipe != VK_NULL_HANDLE) && (depthResolveSets[fi] != VK_NULL_HANDLE)
-				&& (gDepth.image != VK_NULL_HANDLE) && (gNormal.image != VK_NULL_HANDLE);
-			if (canResolveDepth) {
-				// Pass A: PreUnit un-jittered depth (opaque models clamped to 0.0 so selection rings never clip over units)
-				if (!depthResolvedThisFrame) {
-					RunDepthResolve(cmd, fi, curPresentImg, didPostUnitThisFrame ? 0u : 1u, true);
-					depthResolvedThisFrame = true;
-				}
-				// Pass B: PostUnit un-jittered depth (true scene depth, stencil preserved across split)
-				onPostUnitPhase = [this, fi, &curPresentImg](VkCommandBuffer cb) {
-					RunDepthResolve(cb, fi, curPresentImg, 0u, false);
-					if (!drewGhostsThisFrame && !queuedGhosts.empty()) {
-						RecordDrawGhostModels(cb, fi, curPresentImg);
-						drewGhostsThisFrame = true;
-						queuedGhosts.clear();
-					}
-				};
-				const float dummyClear[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-				overlay.RecordScreenPass(ctx, texCache, cmd, curPresentImg.view,
-					canUseDepthStencil ? screenDepthStencilImg.view : VK_NULL_HANDLE,
-					curPresentImg.extent, false, dummyClear, &gl4Runtime, clearScreenDepth, onPostUnitPhase, curPresentImg.format,
-					frameHdrActive ? presentUiImgs[fi].view : VK_NULL_HANDLE,
-					curPresentImg.image,
-					frameHdrActive ? presentUiImgs[fi].image : VK_NULL_HANDLE,
-					midFrameFlushedThisFrame,
-					&didPostUnitThisFrame, &didScreenUiThisFrame);
-				if (!drewGhostsThisFrame && !queuedGhosts.empty()) {
-					RunDepthResolve(cmd, fi, curPresentImg, 0u, false);
-					RecordDrawGhostModels(cmd, fi, curPresentImg);
-					drewGhostsThisFrame = true;
-				}
-				queuedGhosts.clear();
-				goto ghostsHandled;
-			} else if (!depthResolvedThisFrame) {
-				clearScreenDepth = true;
-				ctx.TransitionImage(cmd, screenDepthStencilImg.image,
-					VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
-					VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-					VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
-					VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-					VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-				depthResolvedThisFrame = true;
-			}
-		}
-		{
-			const float dummyClear[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-			if (!presentImgHasWorld && frameHdrActive) {
-				overlay.RecordScreenPass(ctx, texCache, cmd, presentUiImgs[fi].view, VK_NULL_HANDLE,
-					presentUiImgs[fi].extent, false, dummyClear, &gl4Runtime, false, {}, VK_FORMAT_R8G8B8A8_UNORM,
-					VK_NULL_HANDLE, presentUiImgs[fi].image, VK_NULL_HANDLE, midFrameFlushedThisFrame,
-					&didPostUnitThisFrame, &didScreenUiThisFrame);
-			} else {
-				overlay.RecordScreenPass(ctx, texCache, cmd, curPresentImg.view,
-					canUseDepthStencil ? screenDepthStencilImg.view : VK_NULL_HANDLE,
-					curPresentImg.extent, false, dummyClear, &gl4Runtime, clearScreenDepth, onPostUnitPhase, curPresentImg.format,
-					frameHdrActive ? presentUiImgs[fi].view : VK_NULL_HANDLE,
-					curPresentImg.image,
-					frameHdrActive ? presentUiImgs[fi].image : VK_NULL_HANDLE,
-					midFrameFlushedThisFrame,
-					&didPostUnitThisFrame, &didScreenUiThisFrame);
-			}
-		}
-		queuedGhosts.clear();
-	ghostsHandled:;
+		RecordQueuedOverlays(cmd, fi, true);
 	}
 
 	VkImageObj& curPresentImg = frameHdrActive ? presentHdrImgs[fi] : presentColorImgs[fi];
@@ -1485,10 +2429,7 @@ bool CVkRenderer::PresentSwapchain()
 	uint32_t imgIdx = 0;
 	VkSemaphore imgAvailSem = VK_NULL_HANDLE;
 	if (!swapchain.AcquireZeroGL(ctx, fi, winW, winH, vsync, imgIdx, imgAvailSem)) {
-		ctx.fn.vkEndCommandBuffer(cmd);
-		VkCommandBufferSubmitInfo cbi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cmd, 0 };
-		VkSubmitInfo2 sub{ VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbi, 0, nullptr };
-		ctx.fn.vkQueueSubmit2(ctx.graphicsQueue, 1, &sub, slot.inFlight);
+		SubmitFrame(slot);
 		if (presentImgHasWorld)
 			gDepthValid = true;
 		cmdOpenThisFrame = false;
@@ -1497,6 +2438,7 @@ bool CVkRenderer::PresentSwapchain()
 		uiImgClearedThisFrame = false;
 		depthResolvedThisFrame = false;
 		didPostUnitThisFrame = false;
+		coveredOverlayPending = false;
 		didScreenUiThisFrame = false;
 		drewGhostsThisFrame = false;
 		ctx.frameIndex = (fi + 1u) % MAX_FRAMES_IN_FLIGHT;
@@ -1633,7 +2575,10 @@ bool CVkRenderer::PresentSwapchain()
 
 	ctx.fn.vkEndCommandBuffer(cmd);
 
-	const bool presented = swapchain.SubmitAndPresentZeroGL(ctx, imgIdx, imgAvailSem, cmd, slot.inFlight, winW, winH, vsync);
+	WaitForParticleCopy();
+	const auto cmdBufs = GetSubmitInfos(slot);
+	const bool presented = swapchain.SubmitAndPresentZeroGL(ctx, imgIdx, imgAvailSem, { cmdBufs.data(), slot.numFinishedCmdBufs + 1u }, slot.inFlight, winW, winH, vsync);
+	slot.numFinishedCmdBufs = 0u;
 	if (presented) {
 		lastPresentedSlot = fi;
 		lastPresentedWasHdr = useHdrPresent;
@@ -1650,6 +2595,7 @@ bool CVkRenderer::PresentSwapchain()
 	uiImgClearedThisFrame = false;
 	depthResolvedThisFrame = false;
 	didPostUnitThisFrame = false;
+	coveredOverlayPending = false;
 	didScreenUiThisFrame = false;
 	drewGhostsThisFrame = false;
 	ctx.frameIndex = (fi + 1u) % MAX_FRAMES_IN_FLIGHT;
@@ -1687,9 +2633,8 @@ bool CVkRenderer::GetZeroGLShadowViewMatrix(CMatrix44f& outMat) const
 			? sky->GetLight()->GetLightDir()
 			: float4(0.4f, 0.8f, 0.4f, 1.0f);
 		const float3 sunDir3 = float3(sunDir4.x, sunDir4.y, sunDir4.z).SafeNormalize();
-		const float midGroundH = 0.5f * (readMap->GetCurrMinHeight() + readMap->GetCurrMaxHeight());
 		const uint32_t shRes = (curShadowMapSize > 1u) ? curShadowMapSize : qp.shadowMapSize;
-		outMat = BuildShadowViewProj(camera->GetPos(), camera->GetDir(), sunDir3, midGroundH, shRes);
+		outMat = FitShadowMap(camera, sunDir3, shRes).viewProj;
 	} else {
 		return false;
 	}
@@ -1698,8 +2643,8 @@ bool CVkRenderer::GetZeroGLShadowViewMatrix(CMatrix44f& outMat) const
 		outMat.m[col * 4 + 0] *= 0.5f;
 		outMat.m[col * 4 + 1] *= 0.5f;
 	}
-	// Small bias (~1.4 elmos for zf-zn=7400) prevents peter-panning on short grass blades
-	outMat.m[14] -= 0.00025f;
+	// A bias of 1.4 elmos, small enough for the shadows of short grass blades
+	outMat.m[14] -= 1.4f * float3(outMat.m[2], outMat.m[6], outMat.m[10]).Length();
 	return true;
 }
 
@@ -1944,10 +2889,10 @@ void CVkRenderer::EnsureGhostPipeline(VkFormat colorFmt)
 	ctx.fn.vkDestroyShaderModule(ctx.device, fs, nullptr);
 }
 
-void CVkRenderer::RecordDrawGhostModels(VkCommandBuffer cb, uint32_t fi, const RecoilVk::VkImageObj& colorTarget)
+void CVkRenderer::RecordDrawGhostModels(VkCommandBuffer cb, uint32_t fi, const RecoilVk::VkImageObj& colorTarget, VkImageView depthView)
 {
 	if (queuedGhosts.empty() || modelVertBuf.buffer == VK_NULL_HANDLE || modelIndxBuf.buffer == VK_NULL_HANDLE
-	 || screenDepthStencilImg.view == VK_NULL_HANDLE || colorTarget.view == VK_NULL_HANDLE
+	 || depthView == VK_NULL_HANDLE || colorTarget.view == VK_NULL_HANDLE
 	 || mirroredVertCount == 0 || mirroredIndxCount == 0)
 		return;
 	static VkDevice sBlendDev = VK_NULL_HANDLE;
@@ -1965,10 +2910,9 @@ void CVkRenderer::RecordDrawGhostModels(VkCommandBuffer cb, uint32_t fi, const R
 	if (ghostPipe == VK_NULL_HANDLE)
 		return;
 
-	auto* dstTra = static_cast<Transform*>(transformBufs[fi].mapped);
+	const uint32_t frameTransformBase = GetFrameTransformBase(fi);
+	auto* dstTra = static_cast<Transform*>(transformBuf.mapped) + frameTransformBase;
 	auto* dstInst = static_cast<VkModelInstance*>(instanceBufs[fi].mapped);
-	if (dstTra == nullptr || dstInst == nullptr)
-		return;
 
 	const auto& traDataRef = transformsMemStorage.GetData();
 	const size_t totalTraCount = transformsMemStorage.GetSize();
@@ -1986,7 +2930,7 @@ void CVkRenderer::RecordDrawGhostModels(VkCommandBuffer cb, uint32_t fi, const R
 
 	VkRenderingAttachmentInfo depthAtt{};
 	depthAtt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-	depthAtt.imageView = screenDepthStencilImg.view;
+	depthAtt.imageView = depthView;
 	depthAtt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 	depthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
 	depthAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -2065,8 +3009,8 @@ void CVkRenderer::RecordDrawGhostModels(VkCommandBuffer cb, uint32_t fi, const R
 
 		const float4 teamCol = CModelDrawerHelper::GetTeamColor(g.team, 1.0f);
 		VkModelInstance inst{};
-		inst.matOffset = packedWorld;
-		inst.bposeOffset = packedBpose;
+		inst.matOffset = frameTransformBase + packedWorld;
+		inst.bposeOffset = frameTransformBase + packedBpose;
 		inst.tex1Slot = tex1Slot;
 		inst.tex2Slot = tex2Slot;
 		inst.teamColor[0] = teamCol.x;
@@ -2185,16 +3129,19 @@ void CVkRenderer::OnMapChanged()
 		return;
 	cachedReadMapPtr = nullptr;
 	heightTexSlot = UINT32_MAX;
+	waterCells.clear();
+	waterBoundsValid = false;
 	envCubeSlot = UINT32_MAX;
 	lastEnvCubeFrame = 0;
-	infoTexSlot = UINT32_MAX;
-	infoTexSupported = false;
 	waterNormalSlot = VkTextureCache::FALLBACK_NORMAL;
 	waterFoamSlot = VkTextureCache::FALLBACK_BLACK;
 	waterWaveRandSlot = VkTextureCache::FALLBACK_WHITE;
 	waterCoastSlot = UINT32_MAX;
 	grassDensityTexSlot = VkTextureCache::FALLBACK_BLACK;
 	nuclearAfterglows.clear();
+	crystalGlows.clear();
+	crystalFeatures.clear();
+	nextCrystalScanFrame = 0u;
 	waterTexturesLoaded = false;
 	terrainBlasBuilt = false;
 	terrainBlasDirty = false;
@@ -2211,13 +3158,16 @@ void CVkRenderer::OnMapChanged()
 	lastInfoSimFrame = -999;
 	lastInfoAllyTeam = -999;
 	lastInfoFullView = false;
-	lastInfoColorsHash = 0;
 	triedBuildDecalAtlas = false;
 	modelTexCache.clear();
 	cached3doValid = false;
 	unitDefNormalSlots.clear();
 	featureDefNormalSlots.clear();
+	featureDefKinds.clear();
+	unitDefMaterials.clear();
+	damageNoiseSlot = 0u;
 	modelIdToBatch.clear();
+	pieceToBatch.clear();
 	buildModelIdToBatch.clear();
 	meshBatches.clear();
 	activeBatchIds.clear();
@@ -2257,6 +3207,8 @@ void CVkRenderer::NotifyHeightMapChanged()
 	terrainBlasDirty = true;
 	hasDirtyBlasRect = false;
 	waterCoastDirty = true;
+	waterCells.clear();
+	waterBoundsValid = false;
 }
 
 void CVkRenderer::NotifyHeightMapChanged(int x1, int z1, int x2, int z2)
@@ -2280,6 +3232,17 @@ void CVkRenderer::NotifyHeightMapChanged(int x1, int z1, int x2, int z2)
 		dirtyHmZ1 = std::min(dirtyHmZ1, cz1);
 		dirtyHmX2 = std::max(dirtyHmX2, cx2);
 		dirtyHmZ2 = std::max(dirtyHmZ2, cz2);
+	}
+
+	const int numPatchesX = mapDims.mapx / CReadMap::PATCH_SIZE;
+	const int numPatchesZ = mapDims.mapy / CReadMap::PATCH_SIZE;
+	waterBoundsValid = false;
+	if (waterCellsDirty.size() == static_cast<size_t>(numPatchesX * numPatchesZ)) {
+		// Patches share their border corners
+		for (int pz = std::max(0, cz1 - 1) / CReadMap::PATCH_SIZE; pz <= std::min(numPatchesZ - 1, cz2 / CReadMap::PATCH_SIZE); ++pz) {
+			for (int px = std::max(0, cx1 - 1) / CReadMap::PATCH_SIZE; px <= std::min(numPatchesX - 1, cx2 / CReadMap::PATCH_SIZE); ++px)
+				waterCellsDirty[pz * numPatchesX + px] = 1u;
+		}
 	}
 
 	if (!terrainBlasDirty) {
@@ -2427,16 +3390,14 @@ void CVkRenderer::Kill()
 			return;
 		if (cmdOpenThisFrame) {
 			VkFrameSlot& slot = ctx.frames[openFrameIdx];
-			ctx.fn.vkEndCommandBuffer(slot.cmdBuf);
-			VkCommandBufferSubmitInfo cbi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, slot.cmdBuf, 0 };
-			VkSubmitInfo2 sub{ VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbi, 0, nullptr };
-			ctx.fn.vkQueueSubmit2(ctx.graphicsQueue, 1, &sub, slot.inFlight);
+			SubmitFrame(slot);
 			cmdOpenThisFrame = false;
 			presentImgHasWorld = false;
 			midFrameFlushedThisFrame = false;
 			uiImgClearedThisFrame = false;
 			depthResolvedThisFrame = false;
 			didPostUnitThisFrame = false;
+			coveredOverlayPending = false;
 			didScreenUiThisFrame = false;
 			drewGhostsThisFrame = false;
 			ctx.frameIndex = (openFrameIdx + 1u) % MAX_FRAMES_IN_FLIGHT;
@@ -2473,6 +3434,9 @@ void CVkRenderer::ShutdownAll()
 	presentHdrAllocated = false;
 	frameHdrActive = false;
 	lastPresentedWasHdr = false;
+	std::fill(std::begin(uiLayerSlots), std::end(uiLayerSlots), 0u);
+	std::fill(std::begin(widgetGbufferSlots), std::end(widgetGbufferSlots), 0u);
+	DestroyImage(ctx, coveredOverlayImg);
 	DestroyImage(ctx, dummyZeroGlDepthImg);
 	DestroyImage(ctx, dummyZeroGlNormImg);
 	DestroyImage(ctx, subViewColorImg);
@@ -2491,12 +3455,20 @@ void CVkRenderer::ShutdownAll()
 	cpuModelIndcs.clear();
 	unitDefNormalSlots.clear();
 	featureDefNormalSlots.clear();
+	featureDefKinds.clear();
+	unitDefMaterials.clear();
+	damageNoiseSlot = 0u;
 	DestroyBuffer(ctx, terrainSquareBuf);
+	DestroyBuffer(ctx, terrainPatchBuf);
 	DestroyBuffer(ctx, recoilLightTileBuf);
 	recoilLightTileCapacity = 0u;
 	DestroyImage(ctx, waterReflColorImg);
 	DestroyImage(ctx, waterReflDepthImg);
 	DestroyImage(ctx, shadowMap);
+	DestroyImage(ctx, smokeShadowImg);
+	smokeShadowSlot = 0u;
+	smokeShadowIndxCount = 0u;
+	smokeShadowValid = false;
 	curShadowMapSize = 0;
 	curWaterReflSize = 0;
 	shadowMapValid = false;
@@ -2504,7 +3476,7 @@ void CVkRenderer::ShutdownAll()
 		DestroyBuffer(ctx, uboBufs[i]);
 		DestroyBuffer(ctx, fgUboBufs[i]);
 		DestroyBuffer(ctx, waterReflUboBufs[i]);
-		DestroyBuffer(ctx, transformBufs[i]);
+		DestroyBuffer(ctx, transformStagingBufs[i]);
 		DestroyBuffer(ctx, instanceBufs[i]);
 		DestroyBuffer(ctx, indirectBufs[i]);
 		DestroyBuffer(ctx, particleVertBufs[i]);
@@ -2515,34 +3487,19 @@ void CVkRenderer::ShutdownAll()
 		DestroyBuffer(ctx, dynLightBufs[i]);
 		DestroyBuffer(ctx, decalBufs[i]);
 	}
+	DestroyBuffer(ctx, transformBuf);
+	DestroyBuffer(ctx, terrainPatchIndxBuf);
 
 	auto destroyPipe = [&](VkPipeline& p) {
 		if (p != VK_NULL_HANDLE) { ctx.fn.vkDestroyPipeline(ctx.device, p, nullptr); p = VK_NULL_HANDLE; }
 	};
-	destroyPipe(shadowPipe);
-	destroyPipe(terrainShadowPipe);
-	destroyPipe(skyPipe);
-	destroyPipe(terrainPipe);
-	destroyPipe(terrainMeshPipe);
-	destroyPipe(modelUnitPipe);
-	destroyPipe(modelPipe);
-	destroyPipe(modelBuildPipe);
+	DestroyPipelines();
 	destroyPipe(ghostPipe);
 	ghostPipeColorFmt = VK_FORMAT_UNDEFINED;
 	queuedGhosts.clear();
 	nuclearAfterglows.clear();
-	destroyPipe(waterPipe);
-	destroyPipe(skyPipe1);
-	destroyPipe(terrainPipe1);
-	destroyPipe(terrainMeshPipe1);
-	destroyPipe(modelUnitPipe1);
-	destroyPipe(modelPipe1);
-	destroyPipe(waterPipe1);
-	destroyPipe(depthResolvePipe);
-	destroyPipe(particlePipe);
-	destroyPipe(groundFlashPipe);
-	destroyPipe(nanoPipe);
-	destroyPipe(decalPipe);
+	for (VkPipeline& pipe : widgetGbufferPipes)
+		destroyPipe(pipe);
 	destroyPipe(rtxShadowsPipe);
 	destroyPipe(rtxGiPipe);
 	destroyPipe(rtxRecoilLightsCullPipe);
@@ -2552,7 +3509,6 @@ void CVkRenderer::ShutdownAll()
 	destroyPipe(rtxSvgfCompositePipe);
 	destroyPipe(rtxDenoisePipe);
 	destroyPipe(taauPipe);
-	destroyPipe(postPipe);
 	destroyPipe(frameGenPipe);
 	destroyPipe(hdrPresentPipe);
 	hdrPresentPipeFmt = VK_FORMAT_UNDEFINED;
@@ -2622,24 +3578,26 @@ bool CVkRenderer::EnsureInitialized()
 	}
 
 	screenDepthStencilFmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
-	screenDepthStencilBlitDst = false;
 	if (ctx.instance != VK_NULL_HANDLE && ctx.physicalDevice != VK_NULL_HANDLE && ctx.fn.vkGetInstanceProcAddr != nullptr) {
 		auto pfnGetFmtProps = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
 			ctx.fn.vkGetInstanceProcAddr(ctx.instance, "vkGetPhysicalDeviceFormatProperties"));
 		if (pfnGetFmtProps != nullptr) {
-			const VkFormat candidates[2] = { VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D24_UNORM_S8_UINT };
+			// They are equally precise in the far half of the depth range, and the first one takes less memory
+			const VkFormat candidates[2] = { VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT };
 			for (VkFormat cand : candidates) {
 				VkFormatProperties fp{};
 				pfnGetFmtProps(ctx.physicalDevice, cand, &fp);
-				if ((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0) {
+				constexpr VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+				if ((fp.optimalTilingFeatures & needed) == needed) {
 					screenDepthStencilFmt = cand;
-					screenDepthStencilBlitDst = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0;
 					break;
 				}
 			}
 		}
 	}
 
+	sceneDepthFmt = ctx.hasSeparateDepthStencilLayouts ? screenDepthStencilFmt : VK_FORMAT_D32_SFLOAT;
+	sceneColorFmt = GetSceneColorFormat(rtxPathTracingConfig > 0 || rtxShadowsConfig || rtxGiConfig || dlssModeConfig > 0 || frameGenConfig || hdrConfig);
 	if (!overlay.Init(ctx, texCache, screenDepthStencilFmt)) {
 		LOG_L(L_ERROR, "[Vulkan] Failed to initialize native Vulkan UI/Overlay renderer");
 		texCache.Destroy(ctx);
@@ -2662,7 +3620,7 @@ bool CVkRenderer::EnsureInitialized()
 		return false;
 	}
 
-	if (!CreateDescriptorLayoutsAndPools() || !CreatePipelines()) {
+	if (!CreateDescriptorLayoutsAndPools() || !CreatePipelineLayouts() || !CreatePipelines()) {
 		LOG_L(L_ERROR, "[Vulkan] Failed to create Vulkan pipelines/descriptors; falling back to OpenGL");
 		initialized = true; // allow Kill() to clean partial state
 		Kill();
@@ -2673,6 +3631,13 @@ bool CVkRenderer::EnsureInitialized()
 	// Allocate per-frame persistently mapped host-visible UBO/SSBO/Indirect buffers
 	bool bufsOk = CreateBuffer(ctx, 4096 * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true, terrainSquareBuf);
+	bufsOk = bufsOk && CreateBuffer(ctx, MAX_TERRAIN_PATCHES * sizeof(VkTerrainPatch), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true, terrainPatchBuf);
+
+	bufsOk = bufsOk && CreateBuffer(ctx, static_cast<VkDeviceSize>(GetFrameTransformBase(MAX_FRAMES_IN_FLIGHT)) * sizeof(VkTransformData),
+		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true, transformBuf);
+	changedTransforms.assign(1, { 0u, static_cast<uint32_t>(transformsMemStorage.GetSize()) });
 
 	for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT && bufsOk; ++i) {
 		bufsOk &= CreateBuffer(ctx, sizeof(VkFrameUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
@@ -2681,17 +3646,14 @@ bool CVkRenderer::EnsureInitialized()
 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true, fgUboBufs[i]);
 		bufsOk &= CreateBuffer(ctx, sizeof(VkFrameUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true, waterReflUboBufs[i]);
-		bufsOk &= CreateBuffer(ctx, static_cast<VkDeviceSize>(MAX_TRANSFORMS) * sizeof(VkTransformData),
-			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true, transformBufs[i]);
 		bufsOk &= CreateBuffer(ctx, static_cast<VkDeviceSize>(MAX_INSTANCES) * sizeof(VkModelInstance),
 			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true, instanceBufs[i]);
-		bufsOk &= CreateBuffer(ctx, static_cast<VkDeviceSize>(MAX_INSTANCES) * sizeof(VkDrawIndexedIndirectCommand),
+		bufsOk &= CreateBuffer(ctx, static_cast<VkDeviceSize>(MAX_INSTANCES + 1u) * sizeof(VkDrawIndexedIndirectCommand), // the last one: SMOKE_SHADOW_CMD
 			VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true, indirectBufs[i]);
 		bufsOk &= CreateBuffer(ctx, static_cast<VkDeviceSize>(MAX_PARTICLE_VERTS) * sizeof(VA_TYPE_PROJ),
-			VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+			VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true, particleVertBufs[i]);
 		bufsOk &= CreateBuffer(ctx, static_cast<VkDeviceSize>(MAX_PARTICLE_INDCS) * sizeof(uint32_t),
 			VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
@@ -2713,6 +3675,21 @@ bool CVkRenderer::EnsureInitialized()
 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true, decalBufs[i]);
 	}
 
+	{
+		constexpr uint32_t PATCH_CELLS = 16u; // same as in vk_terrain_shadow.vert
+		std::vector<uint16_t> patchIndcs;
+		patchIndcs.reserve(PATCH_CELLS * PATCH_CELLS * 6u);
+		for (uint32_t z = 0u; z < PATCH_CELLS; ++z) {
+			for (uint32_t x = 0u; x < PATCH_CELLS; ++x) {
+				const uint16_t tl = static_cast<uint16_t>(z * (PATCH_CELLS + 1u) + x);
+				const uint16_t bl = static_cast<uint16_t>(tl + PATCH_CELLS + 1u);
+				for (const int idx : { tl + 0, tl + 1, bl + 0, tl + 1, bl + 1, bl + 0 })
+					patchIndcs.push_back(static_cast<uint16_t>(idx));
+			}
+		}
+		bufsOk &= UploadBufferStaged(ctx, patchIndcs.data(), patchIndcs.size() * sizeof(uint16_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, terrainPatchIndxBuf);
+	}
+
 	if (!bufsOk) {
 		LOG_L(L_ERROR, "[Vulkan] Failed to allocate per-frame GPU buffers");
 		initialized = true;
@@ -2728,7 +3705,7 @@ bool CVkRenderer::EnsureInitialized()
 	bool fixedImgsOk = CreateImage2D(ctx, { 1u, 1u }, VK_FORMAT_D32_SFLOAT,
 			VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
 			VK_IMAGE_ASPECT_DEPTH_BIT, shadowMap, false, 1);
-	fixedImgsOk &= CreateImage2D(ctx, { 1u, 1u }, VK_FORMAT_R16G16B16A16_SFLOAT,
+	fixedImgsOk &= CreateImage2D(ctx, { 1u, 1u }, sceneColorFmt,
 			reflColorUsage, VK_IMAGE_ASPECT_COLOR_BIT, waterReflColorImg, false, 1);
 	fixedImgsOk &= CreateImage2D(ctx, { 1u, 1u }, VK_FORMAT_D32_SFLOAT,
 			VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, waterReflDepthImg, false, 1);
@@ -2761,9 +3738,10 @@ bool CVkRenderer::EnsureInitialized()
 	for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
 		VkDescriptorBufferInfo uboInfo{ uboBufs[i].buffer, 0, sizeof(VkFrameUBO) };
 		VkDescriptorBufferInfo reflUboInfo{ waterReflUboBufs[i].buffer, 0, sizeof(VkFrameUBO) };
-		VkDescriptorBufferInfo traInfo{ transformBufs[i].buffer, 0, transformBufs[i].size };
+		VkDescriptorBufferInfo traInfo{ transformBuf.buffer, 0, transformBuf.size };
 		VkDescriptorBufferInfo instInfo{ instanceBufs[i].buffer, 0, instanceBufs[i].size };
 		VkDescriptorBufferInfo sqInfo{ terrainSquareBuf.buffer, 0, terrainSquareBuf.size };
+		VkDescriptorBufferInfo patchInfo{ terrainPatchBuf.buffer, 0, terrainPatchBuf.size };
 		VkDescriptorImageInfo shInfo{ texCache.linearClampSampler, shadowMap.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 		VkDescriptorBufferInfo ntcInfo{ neuralTex.materialBuf.buffer, 0, neuralTex.materialBuf.size };
 		VkDescriptorBufferInfo nanoInfo{ nanoInstBufs[i].buffer, 0, nanoInstBufs[i].size };
@@ -2773,7 +3751,7 @@ bool CVkRenderer::EnsureInitialized()
 		VkDescriptorImageInfo reflInitInfo{ texCache.linearClampSampler, waterReflColorImg.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 
 		auto writeSceneSet = [&](VkDescriptorSet dstSet, const VkDescriptorBufferInfo* uboPtr) {
-			VkWriteDescriptorSet writes[13]{};
+			VkWriteDescriptorSet writes[14]{};
 			writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 			writes[0].dstSet = dstSet; writes[0].dstBinding = 0; writes[0].descriptorCount = 1;
 			writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; writes[0].pBufferInfo = uboPtr;
@@ -2826,7 +3804,11 @@ bool CVkRenderer::EnsureInitialized()
 			writes[12].dstSet = dstSet; writes[12].dstBinding = 12; writes[12].descriptorCount = 1;
 			writes[12].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; writes[12].pBufferInfo = &dynLightInfo;
 
-			ctx.fn.vkUpdateDescriptorSets(ctx.device, 13, writes, 0, nullptr);
+			writes[13].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			writes[13].dstSet = dstSet; writes[13].dstBinding = 13; writes[13].descriptorCount = 1;
+			writes[13].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; writes[13].pBufferInfo = &patchInfo;
+
+			ctx.fn.vkUpdateDescriptorSets(ctx.device, ctx.hasMeshShader ? 14 : 13, writes, 0, nullptr);
 		};
 		writeSceneSet(sceneSets[i], &uboInfo);
 		writeSceneSet(waterReflSets[i], &reflUboInfo);
@@ -2849,12 +3831,14 @@ bool CVkRenderer::EnsureInitialized()
 		}
 	}
 
+	UpdatePresentTargetDescriptors();
+
 	cpuIndirectCmds.reserve(512);
 	activeBatchIds.reserve(512);
 	meshBatches.reserve(512);
 	modelIdToBatch.reserve(2048);
 	modelTexCache.reserve(1024);
-	nanoPipelineReady = (nanoPipe != VK_NULL_HANDLE);
+	nanoPipelineReady = (nanoPipes[WATER_SIDE_BOTH] != VK_NULL_HANDLE);
 	initialized = true;
 	LOG("[Vulkan] SIMD acceleration: %s", RecoilSimd::ActiveSimdLevelName());
 	LOG("[Vulkan] CVkRenderer ready on %s (Vulkan %u.%u, RT=%d, MeshTerrain=%d, DLSS=%s, FrameGen=%d)",
@@ -2862,7 +3846,7 @@ bool CVkRenderer::EnsureInitialized()
 		VK_API_VERSION_MAJOR(ctx.apiVersion),
 		VK_API_VERSION_MINOR(ctx.apiVersion),
 		static_cast<int>(rt.supported),
-		static_cast<int>(terrainMeshPipe != VK_NULL_HANDLE),
+		static_cast<int>(terrainMeshPipes[0][0][0] != VK_NULL_HANDLE),
 		VkDlss::ModeName(static_cast<DlssMode>(dlssModeConfig)),
 		static_cast<int>(frameGenConfig));
 	return true;
@@ -2875,10 +3859,10 @@ bool CVkRenderer::CreateDescriptorLayoutsAndPools()
 	if (ctx.hasMeshShader)
 		uboStages |= VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT;
 
-	VkDescriptorSetLayoutBinding sceneBindings[13]{};
+	VkDescriptorSetLayoutBinding sceneBindings[14]{};
 	sceneBindings[0]  = { 0,  VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, uboStages, nullptr };
-	sceneBindings[1]  = { 1,  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr };
-	sceneBindings[2]  = { 2,  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr };
+	sceneBindings[1]  = { 1,  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+	sceneBindings[2]  = { 2,  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
 	sceneBindings[3]  = { 3,  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
 	sceneBindings[4]  = { 4,  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
 	sceneBindings[5]  = { 5,  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
@@ -2889,10 +3873,11 @@ bool CVkRenderer::CreateDescriptorLayoutsAndPools()
 	sceneBindings[10] = { 10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
 	sceneBindings[11] = { 11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr };
 	sceneBindings[12] = { 12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+	sceneBindings[13] = { 13, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_TASK_BIT_EXT, nullptr };
 
 	VkDescriptorSetLayoutCreateInfo dslCi{};
 	dslCi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	dslCi.bindingCount = 13;
+	dslCi.bindingCount = ctx.hasMeshShader ? 14 : 13;
 	dslCi.pBindings = sceneBindings;
 	if (ctx.fn.vkCreateDescriptorSetLayout(ctx.device, &dslCi, nullptr, &sceneSetLayout) != VK_SUCCESS)
 		return false;
@@ -2910,13 +3895,19 @@ bool CVkRenderer::CreateDescriptorLayoutsAndPools()
 	if (ctx.fn.vkCreateDescriptorSetLayout(ctx.device, &dslCi, nullptr, &postSetLayout) != VK_SUCCESS)
 		return false;
 
-	// 2b. Display-res un-jittered PreUnit/PostUnit depth resolve set layout (set 1: binding 0 UBO, 3 uPreWaterDepthIn, 4 uDepthIn, 5 uNormalIn)
-	VkDescriptorSetLayoutBinding drBindings[4]{};
+	// 2b. Display-res un-jittered PreUnit/PostUnit depth resolve set layout (set 1: binding 0 UBO, 3 uPreWaterDepthIn, 4 uDepthIn, 5 uNormalIn, 6 scene before the pre-unit overlays, 7 particle layer, 8 gl4DepthCopyImg, 9 hdrA, 10 gAlbedo, 11 gl4MapDepthImg)
+	VkDescriptorSetLayoutBinding drBindings[10]{};
 	drBindings[0] = { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
 	drBindings[1] = { 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
 	drBindings[2] = { 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
 	drBindings[3] = { 5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
-	dslCi.bindingCount = 4;
+	drBindings[4] = { 6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+	drBindings[5] = { 7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+	drBindings[6] = { 8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+	drBindings[7] = { 9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+	drBindings[8] = { 10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+	drBindings[9] = { 11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+	dslCi.bindingCount = 10;
 	dslCi.pBindings = drBindings;
 	if (ctx.fn.vkCreateDescriptorSetLayout(ctx.device, &dslCi, nullptr, &depthResolveSetLayout) != VK_SUCCESS)
 		return false;
@@ -2971,7 +3962,7 @@ bool CVkRenderer::CreateDescriptorLayoutsAndPools()
 	// Descriptor Pool for all per-frame sets
 	std::vector<VkDescriptorPoolSize> poolSizes = {
 		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         96 },
-		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         96 },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         104 },
 		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 512 },
 		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          256 },
 	};
@@ -3018,7 +4009,7 @@ bool CVkRenderer::CreateDescriptorLayoutsAndPools()
 	return true;
 }
 
-bool CVkRenderer::CreatePipelines()
+bool CVkRenderer::CreatePipelineLayouts()
 {
 	// Pipeline Layouts (all share Set 0 = bindless textures, Set 1 = pass-specific set)
 	auto makePipeLayout = [&](VkDescriptorSetLayout set1, VkPipelineLayout& out) -> bool {
@@ -3046,7 +4037,7 @@ bool CVkRenderer::CreatePipelines()
 	}
 	{
 		VkDescriptorSetLayout drSetPair[2] = { texCache.setLayout, depthResolveSetLayout };
-		VkPushConstantRange drPc{ VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(uint32_t) };
+		VkPushConstantRange drPc{ VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(DepthResolvePC) };
 		VkPipelineLayoutCreateInfo drCi{};
 		drCi.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
 		drCi.setLayoutCount = 2;
@@ -3070,9 +4061,14 @@ bool CVkRenderer::CreatePipelines()
 		if (ctx.fn.vkCreatePipelineLayout(ctx.device, &svgfCi, nullptr, &svgfPipeLayout) != VK_SUCCESS)
 			return false;
 	}
+	return true;
+}
 
+// Those that don't wait for their first use
+bool CVkRenderer::CreatePipelines()
+{
 	const VkFormat gbufFormats[4] = {
-		VK_FORMAT_R16G16B16A16_SFLOAT, // outHdr
+		sceneColorFmt, // outHdr
 		VK_FORMAT_R8G8B8A8_UNORM,      // outAlbedoRough
 		VK_FORMAT_R16G16B16A16_SFLOAT, // outNormalMetal
 		VK_FORMAT_R16G16_SFLOAT        // outMotion
@@ -3101,11 +4097,14 @@ bool CVkRenderer::CreatePipelines()
 		VkCullModeFlags cullMode,
 		bool alphaBlendHdr,
 		uint32_t colorAttCount,
-		VkPipeline& outPipe
+		VkPipeline& outPipe,
+		const VkSpecializationInfo* fsSpec = nullptr,
+		const VkFormat* colorFormats = nullptr, // instead of the G-buffer's
+		bool writeColors = true
 	) -> bool {
 		VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
 		if (!CreateShaderModule(ctx, vsWords, vsLen, vs)
-		 || !CreateShaderModule(ctx, fsWords, fsLen, fs)) {
+		 || (fsWords != nullptr && !CreateShaderModule(ctx, fsWords, fsLen, fs))) {
 			if (vs) ctx.fn.vkDestroyShaderModule(ctx.device, vs, nullptr);
 			if (fs) ctx.fn.vkDestroyShaderModule(ctx.device, fs, nullptr);
 			return false;
@@ -3120,6 +4119,7 @@ bool CVkRenderer::CreatePipelines()
 		stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
 		stages[1].module = fs;
 		stages[1].pName = "main";
+		stages[1].pSpecializationInfo = fsSpec;
 
 		VkPipelineVertexInputStateCreateInfo vi{};
 		vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
@@ -3147,8 +4147,7 @@ bool CVkRenderer::CreatePipelines()
 		rs.lineWidth = 1.0f;
 		if (colorAttCount == 0u) {
 			rs.depthBiasEnable = VK_TRUE;
-			rs.depthBiasConstantFactor = 0.9f;
-			rs.depthBiasSlopeFactor = 1.35f;
+			rs.depthBiasSlopeFactor = 1.0f; // for the lookups' filter
 		}
 
 		VkPipelineMultisampleStateCreateInfo ms{};
@@ -3162,7 +4161,7 @@ bool CVkRenderer::CreatePipelines()
 		ds.depthCompareOp = depthOp;
 
 		VkPipelineColorBlendAttachmentState blends[4]{};
-		for (int i = 0; i < 4; ++i) {
+		for (int i = 0; writeColors && i < 4; ++i) {
 			blends[i].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
 		}
 		if (alphaBlendHdr) {
@@ -3189,13 +4188,13 @@ bool CVkRenderer::CreatePipelines()
 		VkPipelineRenderingCreateInfo rendCi{};
 		rendCi.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
 		rendCi.colorAttachmentCount = colorAttCount;
-		rendCi.pColorAttachmentFormats = (colorAttCount == 0u) ? nullptr : gbufFormats;
-		rendCi.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+		rendCi.pColorAttachmentFormats = (colorAttCount == 0u) ? nullptr : ((colorFormats != nullptr) ? colorFormats : gbufFormats);
+		rendCi.depthAttachmentFormat = (colorAttCount == 0u) ? VK_FORMAT_D32_SFLOAT : sceneDepthFmt;
 
 		VkGraphicsPipelineCreateInfo gpCi{};
 		gpCi.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
 		gpCi.pNext = &rendCi;
-		gpCi.stageCount = 2;
+		gpCi.stageCount = (fs != VK_NULL_HANDLE) ? 2u : 1u;
 		gpCi.pStages = stages;
 		gpCi.pVertexInputState = &vi;
 		gpCi.pInputAssemblyState = &ia;
@@ -3209,7 +4208,7 @@ bool CVkRenderer::CreatePipelines()
 
 		const VkResult res = ctx.fn.vkCreateGraphicsPipelines(ctx.device, ctx.pipelineCache, 1, &gpCi, nullptr, &outPipe);
 		ctx.fn.vkDestroyShaderModule(ctx.device, vs, nullptr);
-		ctx.fn.vkDestroyShaderModule(ctx.device, fs, nullptr);
+		if (fs) ctx.fn.vkDestroyShaderModule(ctx.device, fs, nullptr);
 		return res == VK_SUCCESS;
 	};
 
@@ -3230,7 +4229,10 @@ bool CVkRenderer::CreatePipelines()
 	};
 
 	if (!makeGfxPipe(kVkShadowVertSpv, kVkShadowVertSpvWords, kVkShadowFragSpv, kVkShadowFragSpvWords,
-			true, true, true, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE, false, 0u, shadowPipe))
+			true, true, true, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_BACK_BIT, false, 0u, shadowPipe))
+		return false;
+	if (!makeGfxPipe(kVkShadowVertSpv, kVkShadowVertSpvWords, kVkShadowCutoutFragSpv, kVkShadowCutoutFragSpvWords,
+			true, true, true, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_BACK_BIT, false, 0u, shadowCutoutPipe))
 		return false;
 
 	if (!makeGfxPipe(kVkTerrainShadowVertSpv, kVkTerrainShadowVertSpvWords, kVkShadowFragSpv, kVkShadowFragSpvWords,
@@ -3238,44 +4240,91 @@ bool CVkRenderer::CreatePipelines()
 		return false;
 
 	if (!makeGfxPipe(kVkSkyVertSpv, kVkSkyVertSpvWords, kVkSkyFragSpv, kVkSkyFragSpvWords,
-			false, false, false, VK_COMPARE_OP_ALWAYS, VK_CULL_MODE_NONE, false, 4u, skyPipe)
+			false, true, false, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE, false, 4u, skyPipe)
 	 || !makeGfxPipe(kVkSkyVertSpv, kVkSkyVertSpvWords, kVkSkyFragSpv, kVkSkyFragSpvWords,
-			false, false, false, VK_COMPARE_OP_ALWAYS, VK_CULL_MODE_NONE, false, 1u, skyPipe1))
+			false, true, false, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE, false, 1u, skyPipe1))
 		return false;
 
-	if (!makeGfxPipe(kVkTerrainVertSpv, kVkTerrainVertSpvWords, kVkTerrainFragSpv, kVkTerrainFragSpvWords,
-			false, true, true, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE, false, 4u, terrainPipe)
-	 || !makeGfxPipe(kVkTerrainVertSpv, kVkTerrainVertSpvWords, kVkTerrainFragSpv, kVkTerrainFragSpvWords,
-			false, true, true, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE, false, 1u, terrainPipe1))
+	constexpr uint32_t waterSides[WATER_SIDE_COUNT] = { WATER_SIDE_BOTH, WATER_SIDE_BELOW, WATER_SIDE_ABOVE };
+	const VkSpecializationMapEntry firstConstantEntry{ 0u, 0u, sizeof(uint32_t) };
+	const auto getWaterSideSpec = [&](uint32_t side) { return VkSpecializationInfo{ 1u, &firstConstantEntry, sizeof(uint32_t), &waterSides[side] }; };
+	const VkSpecializationInfo belowWaterSpec = getWaterSideSpec(WATER_SIDE_BELOW);
+
+	struct TerrainVariant {
+		VkBool32 spec[2]; // holes, water reflection
+		const uint32_t* fragSpv;
+		size_t fragSpvWords;
+	};
+	const VkSpecializationMapEntry terrainSpecEntries[2] = { { 0u, 0u, sizeof(VkBool32) }, { 2u, sizeof(VkBool32), sizeof(VkBool32) } };
+	const auto getTerrainVariant = [](uint32_t reflection, uint32_t holes, uint32_t plain) {
+		return TerrainVariant{ { holes, reflection },
+			(plain != 0u) ? kVkTerrainPlainFragSpv : kVkTerrainFragSpv, (plain != 0u) ? kVkTerrainPlainFragSpvWords : kVkTerrainFragSpvWords };
+	};
+	for (uint32_t i = 0u; i < 8u; ++i) {
+		const uint32_t reflection = i >> 2u, holes = (i >> 1u) & 1u, plain = i & 1u;
+		const TerrainVariant variant = getTerrainVariant(reflection, holes, plain);
+		const VkSpecializationInfo spec{ 2u, terrainSpecEntries, sizeof(variant.spec), variant.spec };
+		if (!makeGfxPipe(kVkTerrainVertSpv, kVkTerrainVertSpvWords, variant.fragSpv, variant.fragSpvWords,
+				false, true, true, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE, false, (reflection != 0u) ? 1u : 4u, terrainPipes[reflection][holes][plain], &spec))
+			return false;
+	}
+
+	if (!makeGfxPipe(kVkMapBorderVertSpv, kVkMapBorderVertSpvWords, kVkMapBorderFragSpv, kVkMapBorderFragSpvWords,
+			false, true, true, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE, true, 4u, mapBorderPipe))
 		return false;
 
-	// Backface-culled pipelines for solid units/buildings (first [0..unitIndirectCmdCount) batches);
-	// double-sided pipelines kept for alpha-cutout trees/features ([unitIndirectCmdCount..total)).
+	// The late pass for translucent units adds them to gNormal, which keeps ground overlays off them
+	const VkFormat lateUnitFormats[3] = { gbufFormats[0], VK_FORMAT_UNDEFINED, gbufFormats[2] };
+	// Backface culled like cus_gl4 does for units and features alike: leaf cards are one-sided.
+	// The mirrored view of the water reflection flips the winding.
+	const VkSpecializationMapEntry modelSpecEntries[3] = { { 1u, 0u, sizeof(VkBool32) }, { 2u, sizeof(VkBool32), sizeof(VkBool32) }, { 3u, 2u * sizeof(VkBool32), sizeof(VkBool32) } };
+	for (uint32_t plain = 0u; plain < 2u; ++plain) {
+		const uint32_t* vertSpv = (plain != 0u) ? kVkModelPlainVertSpv : kVkModelVertSpv;
+		const size_t vertSpvWords = (plain != 0u) ? kVkModelPlainVertSpvWords : kVkModelVertSpvWords;
+		const uint32_t* fragSpv = (plain != 0u) ? kVkModelPlainFragSpv : kVkModelFragSpv;
+		const size_t fragSpvWords = (plain != 0u) ? kVkModelPlainFragSpvWords : kVkModelFragSpvWords;
+		const auto makeModelPipe = [&](uint32_t kind, bool reflection, VkPipeline& pipe) {
+			const bool depthKnown = !reflection && kind != MODEL_PIPE_TRANSLUCENT;
+			const VkBool32 modelSpec[3] = { kind == MODEL_PIPE_SOLID_UNITS, reflection, depthKnown };
+			const VkSpecializationInfo modelSpecInfo{ 3u, modelSpecEntries, sizeof(modelSpec), modelSpec };
+			return makeGfxPipe(vertSpv, vertSpvWords, fragSpv, fragSpvWords,
+				true, true, !depthKnown, depthKnown ? VK_COMPARE_OP_EQUAL : VK_COMPARE_OP_LESS_OR_EQUAL, reflection ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_BACK_BIT,
+				kind == MODEL_PIPE_TRANSLUCENT, reflection ? 1u : 4u, pipe, &modelSpecInfo);
+		};
+		for (uint32_t kind = 0u; kind <= MODEL_PIPE_TRANSLUCENT; ++kind) {
+			if (!makeModelPipe(kind, false, modelPipes[plain][kind]))
+				return false;
+			if (kind < MODEL_PIPE_TRANSLUCENT && !makeModelPipe(kind, true, modelReflectionPipes[plain][kind]))
+				return false;
+		}
+		if (!makeGfxPipe(vertSpv, vertSpvWords, nullptr, 0u,
+				true, true, true, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_BACK_BIT, false, 4u, modelPipes[plain][MODEL_PIPE_DEPTH_UNITS], nullptr, nullptr, false)
+		 || !makeGfxPipe(vertSpv, vertSpvWords, kVkModelDepthFragSpv, kVkModelDepthFragSpvWords,
+				true, true, true, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_BACK_BIT, false, 4u, modelPipes[plain][MODEL_PIPE_DEPTH_OTHER], nullptr, nullptr, false))
+			return false;
+	}
 	if (!makeGfxPipe(kVkModelVertSpv, kVkModelVertSpvWords, kVkModelFragSpv, kVkModelFragSpvWords,
-			true, true, true, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_BACK_BIT, true, 4u, modelUnitPipe)
+			true, true, true, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_BACK_BIT, true, 3u, modelBuildPipe, nullptr, lateUnitFormats)
 	 || !makeGfxPipe(kVkModelVertSpv, kVkModelVertSpvWords, kVkModelFragSpv, kVkModelFragSpvWords,
-			true, true, true, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_BACK_BIT, true, 1u, modelUnitPipe1)
-	 || !makeGfxPipe(kVkModelVertSpv, kVkModelVertSpvWords, kVkModelFragSpv, kVkModelFragSpvWords,
-			true, true, true, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE, true, 4u, modelPipe)
-	 || !makeGfxPipe(kVkModelVertSpv, kVkModelVertSpvWords, kVkModelFragSpv, kVkModelFragSpvWords,
-			true, true, true, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE, true, 1u, modelPipe1)
-	 || !makeGfxPipe(kVkModelVertSpv, kVkModelVertSpvWords, kVkModelFragSpv, kVkModelFragSpvWords,
-			true, true, false, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_BACK_BIT, true, 1u, modelBuildPipe))
+			true, true, true, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_BACK_BIT, true, 3u, modelBuildWaterPipe, &belowWaterSpec, lateUnitFormats))
 		return false;
 
+	const VkBool32 colorOnly = VK_TRUE;
+	const VkSpecializationInfo colorOnlySpec{ 1u, &firstConstantEntry, sizeof(colorOnly), &colorOnly };
 	// Water composites screen-space refraction directly (alpha=1, blendEnable=false matching BumpWater.cpp)
 	if (!makeGfxPipe(kVkWaterVertSpv, kVkWaterVertSpvWords, kVkWaterFragSpv, kVkWaterFragSpvWords,
 			false, true, true, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE, false, 4u, waterPipe)
 	 || !makeGfxPipe(kVkWaterVertSpv, kVkWaterVertSpvWords, kVkWaterFragSpv, kVkWaterFragSpvWords,
-			false, true, true, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE, false, 1u, waterPipe1))
+			false, true, false, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE, false, 1u, waterColorPipe, &colorOnlySpec))
 		return false;
 
-	// Hardware VK_EXT_mesh_shader GPU Terrain Pipeline (automatic fallback to terrainPipe if absent)
+	// Hardware VK_EXT_mesh_shader GPU Terrain Pipeline (automatic fallback to terrainPipes if absent)
 	if (ctx.hasMeshShader && ctx.fn.vkCmdDrawMeshTasksEXT != nullptr) {
-		VkShaderModule ts = VK_NULL_HANDLE, msMod = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+		VkShaderModule ts = VK_NULL_HANDLE, msMod = VK_NULL_HANDLE, fs[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
 		if (CreateShaderModule(ctx, kVkTerrainTaskSpv, kVkTerrainTaskSpvWords, ts)
 		 && CreateShaderModule(ctx, kVkTerrainMeshSpv, kVkTerrainMeshSpvWords, msMod)
-		 && CreateShaderModule(ctx, kVkTerrainFragSpv, kVkTerrainFragSpvWords, fs))
+		 && CreateShaderModule(ctx, kVkTerrainFragSpv, kVkTerrainFragSpvWords, fs[0])
+		 && CreateShaderModule(ctx, kVkTerrainPlainFragSpv, kVkTerrainPlainFragSpvWords, fs[1]))
 		{
 			VkPipelineShaderStageCreateInfo mStages[3]{};
 			mStages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -3283,7 +4332,7 @@ bool CVkRenderer::CreatePipelines()
 			mStages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 			mStages[1].stage = VK_SHADER_STAGE_MESH_BIT_EXT; mStages[1].module = msMod; mStages[1].pName = "main";
 			mStages[2].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-			mStages[2].stage = VK_SHADER_STAGE_FRAGMENT_BIT; mStages[2].module = fs; mStages[2].pName = "main";
+			mStages[2].stage = VK_SHADER_STAGE_FRAGMENT_BIT; mStages[2].pName = "main";
 
 			VkPipelineViewportStateCreateInfo vp{}; vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
 			vp.viewportCount = 1; vp.scissorCount = 1;
@@ -3310,7 +4359,7 @@ bool CVkRenderer::CreatePipelines()
 
 			VkPipelineRenderingCreateInfo rendCi{}; rendCi.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
 			rendCi.colorAttachmentCount = 4; rendCi.pColorAttachmentFormats = gbufFormats;
-			rendCi.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+			rendCi.depthAttachmentFormat = sceneDepthFmt;
 
 			VkGraphicsPipelineCreateInfo gpCi{};
 			gpCi.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -3325,20 +4374,24 @@ bool CVkRenderer::CreatePipelines()
 			gpCi.pDynamicState = &dyn;
 			gpCi.layout = scenePipeLayout;
 
-			if (ctx.fn.vkCreateGraphicsPipelines(ctx.device, ctx.pipelineCache, 1, &gpCi, nullptr, &terrainMeshPipe) != VK_SUCCESS) {
-				LOG_L(L_WARNING, "[Vulkan] VK_EXT_mesh_shader terrain pipeline creation failed; using vertex-shader fallback");
-				terrainMeshPipe = VK_NULL_HANDLE;
-			} else {
-				cb.attachmentCount = 1;
-				rendCi.colorAttachmentCount = 1;
-				if (ctx.fn.vkCreateGraphicsPipelines(ctx.device, ctx.pipelineCache, 1, &gpCi, nullptr, &terrainMeshPipe1) != VK_SUCCESS) {
-					terrainMeshPipe1 = VK_NULL_HANDLE;
+			for (uint32_t i = 0u; i < 8u; ++i) {
+				const uint32_t reflection = i >> 2u, holes = (i >> 1u) & 1u, plain = i & 1u;
+				const TerrainVariant variant = getTerrainVariant(reflection, holes, plain);
+				const VkSpecializationInfo spec{ 2u, terrainSpecEntries, sizeof(variant.spec), variant.spec };
+				mStages[2].module = fs[plain];
+				mStages[2].pSpecializationInfo = &spec;
+				cb.attachmentCount = (reflection != 0u) ? 1u : 4u;
+				rendCi.colorAttachmentCount = cb.attachmentCount;
+				if (ctx.fn.vkCreateGraphicsPipelines(ctx.device, ctx.pipelineCache, 1, &gpCi, nullptr, &terrainMeshPipes[reflection][holes][plain]) != VK_SUCCESS) {
+					LOG_L(L_WARNING, "[Vulkan] VK_EXT_mesh_shader terrain pipeline creation failed; using vertex-shader fallback");
+					terrainMeshPipes[reflection][holes][plain] = VK_NULL_HANDLE;
 				}
 			}
 		}
 		if (ts) ctx.fn.vkDestroyShaderModule(ctx.device, ts, nullptr);
 		if (msMod) ctx.fn.vkDestroyShaderModule(ctx.device, msMod, nullptr);
-		if (fs) ctx.fn.vkDestroyShaderModule(ctx.device, fs, nullptr);
+		for (VkShaderModule mod : fs)
+			if (mod) ctx.fn.vkDestroyShaderModule(ctx.device, mod, nullptr);
 	}
 
 	// Display-resolution un-jittered PreUnit/PostUnit depth resolve pipeline
@@ -3388,9 +4441,70 @@ bool CVkRenderer::CreatePipelines()
 			gpCi.pDynamicState = &dyn;
 			gpCi.layout = depthResolvePipeLayout;
 
-			if (ctx.fn.vkCreateGraphicsPipelines(ctx.device, ctx.pipelineCache, 1, &gpCi, nullptr, &depthResolvePipe) != VK_SUCCESS) {
-				LOG_L(L_WARNING, "[Vulkan] depthResolvePipe creation failed");
-				depthResolvePipe = VK_NULL_HANDLE;
+			uint32_t resolveFlags = 0u;
+			const VkSpecializationMapEntry flagsEntry{ 0u, 0u, sizeof(resolveFlags) };
+			const VkSpecializationInfo flagsSpec{ 1u, &flagsEntry, sizeof(resolveFlags), &resolveFlags };
+			dStages[1].pSpecializationInfo = &flagsSpec;
+			const auto makeResolvePipe = [&](uint32_t flags, VkPipeline& pipe) {
+				resolveFlags = flags;
+				if (ctx.fn.vkCreateGraphicsPipelines(ctx.device, ctx.pipelineCache, 1, &gpCi, nullptr, &pipe) != VK_SUCCESS) {
+					LOG_L(L_WARNING, "[Vulkan] depth resolve pipeline creation failed (flags %u)", flags);
+					pipe = VK_NULL_HANDLE;
+				}
+			};
+			makeResolvePipe(DEPTH_RESOLVE_REUSE, depthResolvePipe);
+			makeResolvePipe(DEPTH_RESOLVE_REUSE | DEPTH_RESOLVE_MODELS_NEAR, depthResolveOccluderPipe);
+			rendCi.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+			rendCi.stencilAttachmentFormat = VK_FORMAT_UNDEFINED;
+			makeResolvePipe(DEPTH_RESOLVE_FLIP_Y, gl4DepthResolvePipe);
+			makeResolvePipe(DEPTH_RESOLVE_FLIP_Y | DEPTH_RESOLVE_REUSE | DEPTH_RESOLVE_MODELS_FAR, gl4MapDepthResolvePipe);
+			dStages[1].pSpecializationInfo = nullptr;
+
+			VkShaderModule copyFs = VK_NULL_HANDLE;
+			if (CreateShaderModule(ctx, kVkDepthCopyFragSpv, kVkDepthCopyFragSpvWords, copyFs)) {
+				dStages[1].module = copyFs;
+				if (ctx.fn.vkCreateGraphicsPipelines(ctx.device, ctx.pipelineCache, 1, &gpCi, nullptr, &gl4MapDepthCopyPipe) != VK_SUCCESS) {
+					LOG_L(L_WARNING, "[Vulkan] depth copy pipeline creation failed");
+					gl4MapDepthCopyPipe = VK_NULL_HANDLE;
+				}
+				ctx.fn.vkDestroyShaderModule(ctx.device, copyFs, nullptr);
+			}
+
+			VkShaderModule coveredFs = VK_NULL_HANDLE;
+			if (CreateShaderModule(ctx, kVkCoveredOverlayFragSpv, kVkCoveredOverlayFragSpvWords, coveredFs)) {
+				dStages[1].module = coveredFs;
+				ds.depthWriteEnable = VK_FALSE; ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+				VkPipelineColorBlendAttachmentState att{};
+				att.blendEnable = VK_TRUE;
+				att.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+				att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+				att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+				cb.attachmentCount = 1; cb.pAttachments = &att;
+				rendCi.depthAttachmentFormat = screenDepthStencilFmt;
+				rendCi.stencilAttachmentFormat = screenDepthStencilFmt;
+				rendCi.colorAttachmentCount = 1;
+				for (uint32_t hdr = 0; hdr < 2u; ++hdr) {
+					const VkFormat colorFmt = (hdr != 0u) ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+					rendCi.pColorAttachmentFormats = &colorFmt;
+					if (ctx.fn.vkCreateGraphicsPipelines(ctx.device, ctx.pipelineCache, 1, &gpCi, nullptr, &coveredOverlayPipes[hdr]) != VK_SUCCESS) {
+						LOG_L(L_WARNING, "[Vulkan] coveredOverlayPipes creation failed");
+						coveredOverlayPipes[hdr] = VK_NULL_HANDLE;
+					}
+				}
+				ctx.fn.vkDestroyShaderModule(ctx.device, coveredFs, nullptr);
+
+				VkShaderModule layerFs = VK_NULL_HANDLE;
+				if (CreateShaderModule(ctx, kVkParticleLayerFragSpv, kVkParticleLayerFragSpvWords, layerFs)) {
+					dStages[1].module = layerFs;
+					ds.depthTestEnable = VK_FALSE;
+					att.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+					rendCi.pColorAttachmentFormats = &sceneColorFmt;
+					rendCi.depthAttachmentFormat = VK_FORMAT_UNDEFINED;
+					rendCi.stencilAttachmentFormat = VK_FORMAT_UNDEFINED;
+					if (ctx.fn.vkCreateGraphicsPipelines(ctx.device, ctx.pipelineCache, 1, &gpCi, nullptr, &particleLayerPipe) != VK_SUCCESS)
+						particleLayerPipe = VK_NULL_HANDLE;
+					ctx.fn.vkDestroyShaderModule(ctx.device, layerFs, nullptr);
+				}
 			}
 		}
 		if (vs) ctx.fn.vkDestroyShaderModule(ctx.device, vs, nullptr);
@@ -3402,7 +4516,10 @@ bool CVkRenderer::CreatePipelines()
 		const uint32_t* vsWords, size_t vsLen,
 		const uint32_t* fsWords, size_t fsLen,
 		const VkPipelineVertexInputStateCreateInfo& viState,
-		VkPipeline& outPipe
+		VkFormat colorFmt,
+		VkPipeline& outPipe,
+		const VkSpecializationInfo* fsSpec = nullptr,
+		bool isSmokeShadow = false
 	) -> bool {
 		VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
 		if (!CreateShaderModule(ctx, vsWords, vsLen, vs) || !CreateShaderModule(ctx, fsWords, fsLen, fs)) {
@@ -3415,6 +4532,7 @@ bool CVkRenderer::CreatePipelines()
 		stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT; stages[0].module = vs; stages[0].pName = "main";
 		stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 		stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; stages[1].module = fs; stages[1].pName = "main";
+		stages[1].pSpecializationInfo = fsSpec;
 
 		VkPipelineInputAssemblyStateCreateInfo ia{}; ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
 		ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -3441,6 +4559,11 @@ bool CVkRenderer::CreatePipelines()
 		blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
 		blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
 		blend.alphaBlendOp = VK_BLEND_OP_ADD;
+		if (isSmokeShadow) {
+			ds.depthTestEnable = VK_FALSE;
+			blend.srcColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+			blend.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_COLOR;
+		}
 
 		VkPipelineColorBlendStateCreateInfo cb{}; cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
 		cb.attachmentCount = 1; cb.pAttachments = &blend;
@@ -3449,10 +4572,9 @@ bool CVkRenderer::CreatePipelines()
 		VkPipelineDynamicStateCreateInfo dyn{}; dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
 		dyn.dynamicStateCount = 2; dyn.pDynamicStates = dynStates;
 
-		const VkFormat hdrFmt = VK_FORMAT_R16G16B16A16_SFLOAT;
 		VkPipelineRenderingCreateInfo rendCi{}; rendCi.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-		rendCi.colorAttachmentCount = 1; rendCi.pColorAttachmentFormats = &hdrFmt;
-		rendCi.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+		rendCi.colorAttachmentCount = 1; rendCi.pColorAttachmentFormats = &colorFmt;
+		rendCi.depthAttachmentFormat = isSmokeShadow ? VK_FORMAT_UNDEFINED : sceneDepthFmt;
 
 		VkGraphicsPipelineCreateInfo gpCi{};
 		gpCi.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -3493,7 +4615,13 @@ bool CVkRenderer::CreatePipelines()
 		pVi.vertexBindingDescriptionCount = 1; pVi.pVertexBindingDescriptions = &pBind;
 		pVi.vertexAttributeDescriptionCount = 5; pVi.pVertexAttributeDescriptions = pAttrs;
 
-		if (!makeHdrAlphaPipe(kVkParticleVertSpv, kVkParticleVertSpvWords, kVkParticleFragSpv, kVkParticleFragSpvWords, pVi, particlePipe))
+		for (uint32_t side = 0u; side < WATER_SIDE_COUNT; ++side) {
+			const VkSpecializationInfo spec = getWaterSideSpec(side);
+			if (!makeHdrAlphaPipe(kVkParticleVertSpv, kVkParticleVertSpvWords, kVkParticleFragSpv, kVkParticleFragSpvWords, pVi, GetParticleLayerFormat(), particlePipes[side], &spec))
+				return false;
+		}
+
+		if (!makeHdrAlphaPipe(kVkSmokeShadowVertSpv, kVkSmokeShadowVertSpvWords, kVkSmokeShadowFragSpv, kVkSmokeShadowFragSpvWords, pVi, SMOKE_SHADOW_FORMAT, smokeShadowPipe, nullptr, true))
 			return false;
 
 		{
@@ -3524,9 +4652,8 @@ bool CVkRenderer::CreatePipelines()
 			VkPipelineColorBlendStateCreateInfo cb{}; cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO; cb.attachmentCount = 1; cb.pAttachments = &blend;
 			VkDynamicState dynStates[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
 			VkPipelineDynamicStateCreateInfo dyn{}; dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO; dyn.dynamicStateCount = 2; dyn.pDynamicStates = dynStates;
-			const VkFormat hdrFmt = VK_FORMAT_R16G16B16A16_SFLOAT;
 			VkPipelineRenderingCreateInfo rendCi{}; rendCi.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-			rendCi.colorAttachmentCount = 1; rendCi.pColorAttachmentFormats = &hdrFmt; rendCi.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+			rendCi.colorAttachmentCount = 1; rendCi.pColorAttachmentFormats = &sceneColorFmt; rendCi.depthAttachmentFormat = sceneDepthFmt;
 			VkGraphicsPipelineCreateInfo gpCi{};
 			gpCi.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO; gpCi.pNext = &rendCi;
 			gpCi.stageCount = 2; gpCi.pStages = stages; gpCi.pVertexInputState = &pVi; gpCi.pInputAssemblyState = &ia;
@@ -3541,9 +4668,12 @@ bool CVkRenderer::CreatePipelines()
 
 		VkPipelineVertexInputStateCreateInfo emptyVi{};
 		emptyVi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-		if (!makeHdrAlphaPipe(kVkNanoVertSpv, kVkNanoVertSpvWords, kVkNanoFragSpv, kVkNanoFragSpvWords, emptyVi, nanoPipe))
-			return false;
-		if (!makeHdrAlphaPipe(kVkDecalVertSpv, kVkDecalVertSpvWords, kVkDecalFragSpv, kVkDecalFragSpvWords, emptyVi, decalPipe))
+		for (uint32_t side = 0u; side < WATER_SIDE_COUNT; ++side) {
+			const VkSpecializationInfo spec = getWaterSideSpec(side);
+			if (!makeHdrAlphaPipe(kVkNanoVertSpv, kVkNanoVertSpvWords, kVkNanoFragSpv, kVkNanoFragSpvWords, emptyVi, GetParticleLayerFormat(), nanoPipes[side], &spec))
+				return false;
+		}
+		if (!makeHdrAlphaPipe(kVkDecalVertSpv, kVkDecalVertSpvWords, kVkDecalFragSpv, kVkDecalFragSpvWords, emptyVi, sceneColorFmt, decalPipe))
 			return false;
 	}
 
@@ -3583,6 +4713,43 @@ bool CVkRenderer::EnsureComputePipeline(const uint32_t* spvWords, size_t spvLen,
 	return true;
 }
 
+void CVkRenderer::DestroyPipelines()
+{
+	auto destroyPipe = [&](VkPipeline& p) {
+		if (p != VK_NULL_HANDLE) { ctx.fn.vkDestroyPipeline(ctx.device, p, nullptr); p = VK_NULL_HANDLE; }
+	};
+	destroyPipe(shadowPipe);
+	destroyPipe(smokeShadowPipe);
+	destroyPipe(shadowCutoutPipe);
+	destroyPipe(terrainShadowPipe);
+	destroyPipe(skyPipe);
+	destroyPipe(skyPipe1);
+	std::for_each_n(&terrainPipes[0][0][0], 8, destroyPipe);
+	std::for_each_n(&terrainMeshPipes[0][0][0], 8, destroyPipe);
+	for (auto& pipes : modelPipes)
+		std::for_each(std::begin(pipes), std::end(pipes), destroyPipe);
+	for (auto& pipes : modelReflectionPipes)
+		std::for_each(std::begin(pipes), std::end(pipes), destroyPipe);
+	destroyPipe(modelBuildPipe);
+	destroyPipe(modelBuildWaterPipe);
+	destroyPipe(mapBorderPipe);
+	destroyPipe(waterPipe);
+	destroyPipe(waterColorPipe);
+	destroyPipe(depthResolvePipe);
+	destroyPipe(depthResolveOccluderPipe);
+	destroyPipe(gl4MapDepthResolvePipe);
+	destroyPipe(gl4MapDepthCopyPipe);
+	destroyPipe(gl4DepthResolvePipe);
+	destroyPipe(coveredOverlayPipes[0]);
+	destroyPipe(coveredOverlayPipes[1]);
+	std::for_each(std::begin(particlePipes), std::end(particlePipes), destroyPipe);
+	std::for_each(std::begin(nanoPipes), std::end(nanoPipes), destroyPipe);
+	destroyPipe(groundFlashPipe);
+	destroyPipe(particleLayerPipe);
+	destroyPipe(decalPipe);
+	destroyPipe(postPipe);
+}
+
 void CVkRenderer::DestroyRenderTargets()
 {
 	if (ctx.device != VK_NULL_HANDLE && ctx.fn.vkDeviceWaitIdle != nullptr)
@@ -3591,9 +4758,13 @@ void CVkRenderer::DestroyRenderTargets()
 	DestroyImage(ctx, waterRefractImg);
 	DestroyImage(ctx, waterDepthCopyImg);
 	DestroyImage(ctx, gl4DepthCopyImg);
+	DestroyImage(ctx, gl4MapDepthImg);
+	for (VkImageObj& img : widgetGbufferImgs)
+		DestroyImage(ctx, img);
 	DestroyImage(ctx, screenDepthStencilImg);
 	DestroyImage(ctx, hdrA);
 	DestroyImage(ctx, hdrB);
+	DestroyImage(ctx, particleLayerImg);
 	DestroyImage(ctx, gAlbedo);
 	DestroyImage(ctx, gNormal);
 	DestroyImage(ctx, gMotion);
@@ -3620,7 +4791,6 @@ void CVkRenderer::DestroyRenderTargets()
 	curRenderExtent = { 0, 0 };
 	curDisplayExtent = { 0, 0 };
 	targetsInitialized = false;
-	auxGbufLayoutReady = false;
 	ClearDescWriteCache();
 	curNeedRtxTargets = false;
 	curNeedTaauTargets = false;
@@ -3632,6 +4802,7 @@ void CVkRenderer::DestroyRenderTargets()
 }
 
 bool CVkRenderer::CreateRenderTargets(
+	VkFormat colorFmt,
 	VkExtent2D renderExt,
 	VkExtent2D displayExt,
 	bool needRtxTargets,
@@ -3649,6 +4820,7 @@ bool CVkRenderer::CreateRenderTargets(
 		(globalRendering != nullptr && globalRendering->winSizeY > 0) ? static_cast<uint32_t>(globalRendering->winSizeY) : displayExt.height
 	};
 	if (targetsInitialized
+		&& sceneColorFmt == colorFmt
 		&& curRenderExtent.width == renderExt.width && curRenderExtent.height == renderExt.height
 		&& curDisplayExtent.width == displayExt.width && curDisplayExtent.height == displayExt.height
 		&& screenDepthStencilImg.extent.width == presentExt.width && screenDepthStencilImg.extent.height == presentExt.height
@@ -3656,17 +4828,31 @@ bool CVkRenderer::CreateRenderTargets(
 		&& curNeedTaauTargets == needTaauTargets
 		&& curNeedFgTargets == needFgTargets
 		&& curNeedAuxGbufTargets == needAuxGbufTargets
+		&& (widgetGbufferImgs[0].extent.width > 1u) == HasWidgetGbuffer()
 		&& curShadowMapSize == targetShadowSz
 		&& curWaterReflSize == targetReflSz) {
 		return EnsurePresentTarget(presentExt.width, presentExt.height);
 	}
 
-	if (zeroGlMode && gl4DepthCopyImg.image != VK_NULL_HANDLE) {
-		texCache.deferredDestroyImages[texCache.uploadRingFrame].push_back(gl4DepthCopyImg);
-		gl4DepthCopyImg = {};
-	}
+	const auto deferDestroy = [&](VkImageObj& img) {
+		if (zeroGlMode && img.image != VK_NULL_HANDLE) {
+			texCache.deferredDestroyImages[texCache.uploadRingFrame].push_back(img);
+			img = {};
+		}
+	};
+	deferDestroy(gl4DepthCopyImg);
+	deferDestroy(gl4MapDepthImg);
+	for (VkImageObj& img : widgetGbufferImgs)
+		deferDestroy(img);
 
 	DestroyRenderTargets();
+	if (sceneColorFmt != colorFmt) {
+		sceneColorFmt = colorFmt;
+		curWaterReflSize = 0u; // has that format too
+		DestroyPipelines();
+		if (!CreatePipelines())
+			return false;
+	}
 
 	if (!EnsurePresentTarget(presentExt.width, presentExt.height))
 		return false;
@@ -3698,6 +4884,13 @@ bool CVkRenderer::CreateRenderTargets(
 		ok &= CreateImage2D(ctx, { targetShadowSz, targetShadowSz }, VK_FORMAT_D32_SFLOAT,
 			VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
 			VK_IMAGE_ASPECT_DEPTH_BIT, shadowMap, false, 1);
+		const uint32_t smokeShadowSize = GetSmokeShadowSize(targetShadowSz);
+		DestroyImage(ctx, smokeShadowImg);
+		ok &= CreateImage2D(ctx, { smokeShadowSize, smokeShadowSize }, SMOKE_SHADOW_FORMAT,
+			VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, smokeShadowImg, false, 1);
+		const uint32_t slot = texCache.BindExternalView(ctx, smokeShadowImg.view, (smokeShadowSlot != 0u) ? smokeShadowSlot : UINT32_MAX, false);
+		smokeShadowSlot = (slot != UINT32_MAX) ? slot : 0u;
+		smokeShadowValid = false;
 		curShadowMapSize = ok ? targetShadowSz : 0u;
 		shadowRecreated = true;
 		shadowMapValid = false;
@@ -3705,38 +4898,38 @@ bool CVkRenderer::CreateRenderTargets(
 	if (curWaterReflSize != targetReflSz || waterReflColorImg.image == VK_NULL_HANDLE) {
 		DestroyImage(ctx, waterReflColorImg);
 		DestroyImage(ctx, waterReflDepthImg);
-		ok &= CreateImage2D(ctx, { targetReflSz, targetReflSz }, VK_FORMAT_R16G16B16A16_SFLOAT,
+		ok &= CreateImage2D(ctx, { targetReflSz, targetReflSz }, sceneColorFmt,
 			reflColorUsage, VK_IMAGE_ASPECT_COLOR_BIT, waterReflColorImg, false, 1);
-		ok &= CreateImage2D(ctx, { targetReflSz, targetReflSz }, VK_FORMAT_D32_SFLOAT,
+		ok &= CreateImage2D(ctx, { targetReflSz, targetReflSz }, sceneDepthFmt,
 			VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, waterReflDepthImg, false, 1);
 		curWaterReflSize = ok ? targetReflSz : 0u;
 		reflRecreated = true;
 	}
 
-	ok &= CreateImage2D(ctx, renderExt, VK_FORMAT_R16G16B16A16_SFLOAT, hdrUsage, VK_IMAGE_ASPECT_COLOR_BIT, hdrA);
+	ok &= CreateImage2D(ctx, renderExt, sceneColorFmt, hdrUsage, VK_IMAGE_ASPECT_COLOR_BIT, hdrA);
 	ok &= CreateImage2D(ctx, hdrBExt,   VK_FORMAT_R16G16B16A16_SFLOAT, hdrUsage, VK_IMAGE_ASPECT_COLOR_BIT, hdrB);
-	ok &= CreateImage2D(ctx, renderExt, VK_FORMAT_R16G16B16A16_SFLOAT,
+	ok &= CreateImage2D(ctx, renderExt, GetParticleLayerFormat(),
+		VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, particleLayerImg);
+	particlesDrawnLastRender = false;
+	ok &= CreateImage2D(ctx, renderExt, sceneColorFmt,
 		VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, waterRefractImg);
-	ok &= CreateImage2D(ctx, renderExt, VK_FORMAT_D32_SFLOAT,
-		VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, waterDepthCopyImg);
-	ok &= CreateImage2D(ctx, renderExt, VK_FORMAT_D32_SFLOAT,
-		VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, gl4DepthCopyImg);
-	if (!d32DepthBlitChecked && ctx.instance != VK_NULL_HANDLE && ctx.physicalDevice != VK_NULL_HANDLE
-	 && ctx.fn.vkGetInstanceProcAddr != nullptr) {
-		auto pfnGetFmtProps = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
-			ctx.fn.vkGetInstanceProcAddr(ctx.instance, "vkGetPhysicalDeviceFormatProperties"));
-		if (pfnGetFmtProps != nullptr) {
-			VkFormatProperties fmtProps{};
-			pfnGetFmtProps(ctx.physicalDevice, VK_FORMAT_D32_SFLOAT, &fmtProps);
-			constexpr VkFormatFeatureFlags kBlitFlags = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
-			d32DepthBlitSupported = (fmtProps.optimalTilingFeatures & kBlitFlags) == kBlitFlags;
-		}
-		d32DepthBlitChecked = true;
+	ok &= CreateImage2D(ctx, renderExt, sceneDepthFmt,
+		VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, waterDepthCopyImg);
+	for (VkImageObj* img : { &gl4DepthCopyImg, &gl4MapDepthImg }) {
+		ok &= CreateImage2D(ctx, displayExt, VK_FORMAT_D32_SFLOAT,
+			VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, *img);
+	}
+	for (uint32_t i = 0; i < WIDGET_GBUFFER_COUNT; ++i) {
+		VkImageObj& img = widgetGbufferImgs[i];
+		ok &= CreateImage2D(ctx, HasWidgetGbuffer() ? displayExt : tinyExt, VK_FORMAT_R8G8B8A8_UNORM,
+			VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, img);
+		const uint32_t slot = texCache.BindExternalView(ctx, img.view, (widgetGbufferSlots[i] != 0u) ? widgetGbufferSlots[i] : UINT32_MAX, false);
+		widgetGbufferSlots[i] = (slot != UINT32_MAX) ? slot : 0u;
 	}
 	ok &= CreateImage2D(ctx, gbufExt,   VK_FORMAT_R8G8B8A8_UNORM,      gbufUsage, VK_IMAGE_ASPECT_COLOR_BIT, gAlbedo);
 	ok &= CreateImage2D(ctx, gbufExt,   VK_FORMAT_R16G16B16A16_SFLOAT, gbufUsage, VK_IMAGE_ASPECT_COLOR_BIT, gNormal);
 	ok &= CreateImage2D(ctx, gbufExt,   VK_FORMAT_R16G16_SFLOAT,       gbufUsage, VK_IMAGE_ASPECT_COLOR_BIT, gMotion);
-	ok &= CreateImage2D(ctx, renderExt, VK_FORMAT_D32_SFLOAT,
+	ok &= CreateImage2D(ctx, renderExt, sceneDepthFmt,
 		VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, gDepth);
 	ok &= CreateImage2D(ctx, presentExt, screenDepthStencilFmt,
 		VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
@@ -3809,14 +5002,30 @@ bool CVkRenderer::CreateRenderTargets(
 		initReadOnly(rtxMomPong.image);
 		initReadOnly(rtxSpecHitDist.image);
 		initReadOnly(waterRefractImg.image);
+		initReadOnly(particleLayerImg.image);
+		for (const VkImageObj& img : widgetGbufferImgs) {
+			ctx.TransitionImage(cmd, img.image, VK_IMAGE_ASPECT_COLOR_BIT,
+				VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+				VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+			const VkClearColorValue zero{};
+			const VkImageSubresourceRange range{ VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u };
+			ctx.fn.vkCmdClearColorImage(cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1u, &range);
+			ctx.TransitionImage(cmd, img.image, VK_IMAGE_ASPECT_COLOR_BIT,
+				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+				VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+				VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+		}
 		ctx.TransitionImage(cmd, waterDepthCopyImg.image, VK_IMAGE_ASPECT_DEPTH_BIT,
 			VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
 			VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
 			VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-		ctx.TransitionImage(cmd, gl4DepthCopyImg.image, VK_IMAGE_ASPECT_DEPTH_BIT,
-			VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-			VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
-			VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+		for (const VkImageObj* img : { &gl4DepthCopyImg, &gl4MapDepthImg }) {
+			ctx.TransitionImage(cmd, img->image, VK_IMAGE_ASPECT_DEPTH_BIT,
+				VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+				VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+				VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+		}
 		ctx.EndOneShot(cmd);
 	}
 
@@ -3859,7 +5068,12 @@ bool CVkRenderer::CreateRenderTargets(
 				(waterDepthCopyImg.view != VK_NULL_HANDLE) ? waterDepthCopyImg.view : gDepth.view,
 				VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL };
 			VkDescriptorImageInfo normInfo{ texCache.nearestClampSampler, gNormal.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-			VkWriteDescriptorSet drWrites[3]{};
+			VkDescriptorImageInfo resolvedInfo{ texCache.nearestClampSampler, gl4DepthCopyImg.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL };
+			VkDescriptorImageInfo particleInfo{ texCache.linearClampSampler, particleLayerImg.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+			const VkDescriptorImageInfo sceneInfo{ texCache.nearestClampSampler, hdrA.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+			const VkDescriptorImageInfo albedoInfo{ texCache.nearestClampSampler, gAlbedo.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+			const VkDescriptorImageInfo mapDepthInfo{ texCache.nearestClampSampler, gl4MapDepthImg.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL };
+			VkWriteDescriptorSet drWrites[8]{};
 			drWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 			drWrites[0].dstSet = depthResolveSets[i]; drWrites[0].dstBinding = 3; drWrites[0].descriptorCount = 1;
 			drWrites[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; drWrites[0].pImageInfo = &preWaterInfo;
@@ -3869,7 +5083,19 @@ bool CVkRenderer::CreateRenderTargets(
 			drWrites[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 			drWrites[2].dstSet = depthResolveSets[i]; drWrites[2].dstBinding = 5; drWrites[2].descriptorCount = 1;
 			drWrites[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; drWrites[2].pImageInfo = &normInfo;
-			ctx.fn.vkUpdateDescriptorSets(ctx.device, 3, drWrites, 0, nullptr);
+			drWrites[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			drWrites[3].dstSet = depthResolveSets[i]; drWrites[3].dstBinding = 8; drWrites[3].descriptorCount = 1;
+			drWrites[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; drWrites[3].pImageInfo = &resolvedInfo;
+			drWrites[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			drWrites[4].dstSet = depthResolveSets[i]; drWrites[4].dstBinding = 7; drWrites[4].descriptorCount = 1;
+			drWrites[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; drWrites[4].pImageInfo = &particleInfo;
+			drWrites[5] = drWrites[4];
+			drWrites[5].dstBinding = 9; drWrites[5].pImageInfo = &sceneInfo;
+			drWrites[6] = drWrites[4];
+			drWrites[6].dstBinding = 10; drWrites[6].pImageInfo = &albedoInfo;
+			drWrites[7] = drWrites[4];
+			drWrites[7].dstBinding = 11; drWrites[7].pImageInfo = &mapDepthInfo;
+			ctx.fn.vkUpdateDescriptorSets(ctx.device, 8, drWrites, 0, nullptr);
 		}
 	}
 
@@ -3939,6 +5165,7 @@ void CVkRenderer::SyncMapResources()
 					sizeof(float), VK_FORMAT_R32_SFLOAT,
 					true, false, UINT32_MAX
 				);
+				UpdateTerrainPatches(0, 0, mapDims.mapx, mapDims.mapy);
 				// Defer Terrain RT BLAS construction until an RTX pass is actually enabled
 				if (rt.supported) {
 					terrainBlasDirty = true;
@@ -4196,6 +5423,10 @@ void CVkRenderer::SyncMapResources()
 				);
 			}
 		}
+		if (hasDirtyHmRect)
+			UpdateTerrainPatches(dirtyHmX1, dirtyHmZ1, dirtyHmX2, dirtyHmZ2);
+		else
+			UpdateTerrainPatches(0, 0, mapDims.mapx, mapDims.mapy);
 		const bool doPartialNorm = hasDirtyHmRect && !shadingTexDirty;
 		const int px1 = dirtyHmX1, pz1 = dirtyHmZ1, px2 = dirtyHmX2, pz2 = dirtyHmZ2;
 		heightMapDirty = false;
@@ -4362,6 +5593,9 @@ void CVkRenderer::SyncMapNormalsAndShading(bool partialRect, int x1, int z1, int
 	if (needShad)
 		scratchShadRgba.resize(totalPx * 4u);
 
+	constexpr float SMF_INTENSITY_MULT = 210.0f / 255.0f;
+	const float waterLevel = CGround::GetWaterPlaneLevel();
+
 	auto computeRow = [&](int localZ) {
 		const int z = rz0 + localZ;
 		const int zm = std::max(0, z - 1);
@@ -4376,8 +5610,10 @@ void CVkRenderer::SyncMapNormalsAndShading(bool partialRect, int x1, int z1, int
 			const int x = rx0 + static_cast<int>(localX);
 			const int xm = std::max(0, x - 1);
 			const int xp = std::min(w - 1, x + 1);
-			const float dhdx = (rowC[xp] - rowC[xm]) * ((x > 0 && x < w - 1) ? inv2Sq : (inv2Sq * 2.0f));
-			const float dhdz = (rowP[x] - rowM[x]) * invZ;
+			// Sum of the eight adjacent triangles' normals, as in SMFShadingTextureFragProg.glsl
+			const float dhdx = ((rowM[xp] - rowM[xm]) + 2.0f * (rowC[xp] - rowC[xm]) + (rowP[xp] - rowP[xm]))
+				* 0.25f * ((x > 0 && x < w - 1) ? inv2Sq : (inv2Sq * 2.0f));
+			const float dhdz = ((rowP[xm] - rowM[xm]) + 2.0f * (rowP[x] - rowM[x]) + (rowP[xp] - rowM[xp])) * 0.25f * invZ;
 			const float invLen = 1.0f / std::max(1e-6f, std::sqrt(dhdx * dhdx + 1.0f + dhdz * dhdz));
 			const float nx = -dhdx * invLen;
 			const float ny = invLen;
@@ -4393,10 +5629,28 @@ void CVkRenderer::SyncMapNormalsAndShading(bool partialRect, int x1, int z1, int
 
 			if (dstShad != nullptr) {
 				const float ndl = std::max(0.0f, nx * sunDir.x + ny * sunDir.y + nz * sunDir.z);
-				dstShad[o + 0u] = static_cast<uint8_t>(std::clamp((ambCol.x + difCol.x * ndl) * 255.0f, 0.0f, 255.0f));
-				dstShad[o + 1u] = static_cast<uint8_t>(std::clamp((ambCol.y + difCol.y * ndl) * 255.0f, 0.0f, 255.0f));
-				dstShad[o + 2u] = static_cast<uint8_t>(std::clamp((ambCol.z + difCol.z * ndl) * 255.0f, 0.0f, 255.0f));
-				dstShad[o + 3u] = 255u;
+				float3 shade{
+					std::min((ambCol.x + difCol.x * ndl) * SMF_INTENSITY_MULT, 1.0f),
+					std::min((ambCol.y + difCol.y * ndl) * SMF_INTENSITY_MULT, 1.0f),
+					std::min((ambCol.z + difCol.z * ndl) * SMF_INTENSITY_MULT, 1.0f)
+				};
+				float alpha = 1.0f;
+
+				const float relH = waterLevel - rowC[x];
+				if (relH > 0.0f) {
+					const float shallow = std::min(relH * 0.1f, 1.0f);
+					const float light = std::min((ndl + 0.2f) * 2.0f, 1.0f) * shallow;
+					const float absorbH = std::min(relH, 1024.0f);
+					for (int c = 0; c < 3; ++c) {
+						const float waterCol = std::clamp(waterRendering->baseColor[c] - waterRendering->absorb[c] * absorbH, waterRendering->minColor[c], 1.0f);
+						shade[c] = waterCol * light + shade[c] * (1.0f - shallow);
+					}
+					alpha = (255.0f - 10.0f * relH) / 255.0f;
+				}
+
+				for (int c = 0; c < 3; ++c)
+					dstShad[o + c] = static_cast<uint8_t>(std::clamp(shade[c], 0.0f, 1.0f) * 255.0f + 0.5f);
+				dstShad[o + 3u] = static_cast<uint8_t>(std::clamp(alpha, 0.0f, 1.0f) * 255.0f + 0.5f);
 			}
 		}
 	};
@@ -4446,53 +5700,18 @@ void CVkRenderer::SyncInfoTextures()
 	const int allyTeam = std::clamp(gu->myAllyTeam, 0, MAX_TEAMS - 1);
 	const bool globalLos = losHandler->GetGlobalLOS(allyTeam);
 	const bool fullView = gu->spectatingFullView || globalLos;
-	const std::string curMode = infoTextureHandler->IsEnabled() ? infoTextureHandler->GetMode() : "";
-
-	const float metalBright = (configHandler != nullptr && configHandler->IsSet("MetalViewBrightness"))
-		? std::clamp(configHandler->GetFloat("MetalViewBrightness"), 0.0f, 2.0f)
-		: 1.0f;
-	uint32_t colHash = 2166136261u;
-	auto mixInt = [&](int v) { colHash ^= static_cast<uint32_t>(v); colHash *= 16777619u; };
-	mixInt(globalLos ? 1 : 0);
-	if (gd != nullptr) {
-		for (int c = 0; c < 3; ++c) {
-			mixInt(gd->alwaysColor[c]);
-			mixInt(gd->losColor[c]);
-			mixInt(gd->radarColor[c]);
-			mixInt(gd->radarColor2[c]);
-			mixInt(gd->jamColor[c]);
-		}
-		mixInt(static_cast<int>(metalBright * 1000.0f + 0.5f));
-	}
 
 	const bool changed = (gs->frameNum != lastInfoSimFrame)
 		|| (allyTeam != lastInfoAllyTeam)
-		|| (fullView != lastInfoFullView)
-		|| (curMode != lastInfoTexMode)
-		|| (colHash != lastInfoColorsHash);
+		|| (fullView != lastInfoFullView);
 	if (!changed)
 		return;
 
 	lastInfoSimFrame = gs->frameNum;
 	lastInfoAllyTeam = allyTeam;
 	lastInfoFullView = fullView;
-	lastInfoTexMode = curMode;
-	lastInfoColorsHash = colHash;
 
 	const int jamTeam = modInfo.separateJammers ? allyTeam : 0;
-
-	auto sampleLosTeam = [&](const ILosType& lt, int team, int x, int z) -> uint16_t {
-		if (x < 0 || z < 0 || x >= lt.size.x || z >= lt.size.y)
-			return 0u;
-		if (team < 0 || static_cast<size_t>(team) >= lt.losMaps.size())
-			return 0u;
-		const auto& vec = lt.losMaps[team].GetLosMap();
-		const size_t idx = static_cast<size_t>(z) * static_cast<size_t>(lt.size.x) + static_cast<size_t>(x);
-		return (idx < vec.size()) ? vec[idx] : 0u;
-	};
-	auto sampleLos = [&](const ILosType& lt, int x, int z) -> uint16_t {
-		return sampleLosTeam(lt, allyTeam, x, z);
-	};
 
 	auto uploadInPlace = [&](uint32_t slot, uint32_t imgW, uint32_t imgH, const void* data, uint32_t bpp) {
 		if (!texCache.QueueSubImageUpload(ctx, slot, 0u, 0u, imgW, imgH, 0u, data, bpp))
@@ -4638,142 +5857,6 @@ void CVkRenderer::SyncInfoTextures()
 		}
 	}
 
-	if (!infoTextureHandler->IsEnabled()) {
-		infoTexSupported = false;
-		return;
-	}
-
-	const bool isMetalMode = infoTextureHandler->InMetalMode();
-	const bool isLosMode = (curMode == "los" && gd != nullptr);
-	if (!isMetalMode && !isLosMode) {
-		infoTexSupported = false;
-		return;
-	}
-
-	// Match OpenGL CMetalTexture (mapx>>1) 1:1 so single-cell metal spots are never skipped by point sampling
-	const uint32_t infoW = static_cast<uint32_t>(std::max(1, mapDims.pwr2mapx >> 1));
-	const uint32_t infoH = static_cast<uint32_t>(std::max(1, mapDims.pwr2mapy >> 1));
-	std::vector<uint8_t> rgba(static_cast<size_t>(infoW) * static_cast<size_t>(infoH) * 4u, 255u);
-
-	const float invMapU = static_cast<float>(mapDims.pwr2mapx) / static_cast<float>(std::max(1, mapDims.mapx));
-	const float invMapV = static_cast<float>(mapDims.pwr2mapy) / static_cast<float>(std::max(1, mapDims.mapy));
-
-	if (isMetalMode) {
-		const unsigned char* mm = metalMap.GetDistributionMap();
-		const float* em = metalMap.GetExtractionMap();
-		const int mw = metalMap.GetSizeX();
-		const int mz = metalMap.GetSizeZ();
-		if (mm != nullptr && mw > 0 && mz > 0) {
-			for (uint32_t y = 0; y < infoH; ++y) {
-				const float v = ((static_cast<float>(y) + 0.5f) / static_cast<float>(infoH)) * invMapV;
-				const int sz = std::clamp(static_cast<int>(v * static_cast<float>(mz)), 0, mz - 1);
-				const int lz = std::clamp(static_cast<int>(v * static_cast<float>(losHandler->los.size.y)), 0, std::max(0, losHandler->los.size.y - 1));
-				for (uint32_t x = 0; x < infoW; ++x) {
-					const float u = ((static_cast<float>(x) + 0.5f) / static_cast<float>(infoW)) * invMapU;
-					const int sx = std::clamp(static_cast<int>(u * static_cast<float>(mw)), 0, mw - 1);
-					const size_t idx = static_cast<size_t>(sz) * static_cast<size_t>(mw) + static_cast<size_t>(sx);
-					const float mf = static_cast<float>(mm[idx]) * (1.0f / 255.0f);
-					float ext = (em != nullptr) ? std::clamp(em[idx] * 800.0f, 0.0f, 1.0f) : 0.0f;
-					if (!fullView) {
-						const int lx = std::clamp(static_cast<int>(u * static_cast<float>(losHandler->los.size.x)), 0, std::max(0, losHandler->los.size.x - 1));
-						ext *= (sampleLos(losHandler->los, lx, lz) > 0u) ? 1.0f : 0.0f;
-					}
-					// Match BAR shaders/GLSL/infoMetal.lua (1x metal * MetalViewBrightness, teal free / red extracted)
-					const float scale = mf * metalBright;
-					const size_t oi = (static_cast<size_t>(y) * static_cast<size_t>(infoW) + static_cast<size_t>(x)) * 4u;
-					rgba[oi + 0u] = static_cast<uint8_t>(std::clamp(0.9f * ext * scale, 0.0f, 1.0f) * 255.0f + 0.5f);
-					rgba[oi + 1u] = static_cast<uint8_t>(std::clamp((1.0f - ext) * scale, 0.0f, 1.0f) * 255.0f + 0.5f);
-					rgba[oi + 2u] = static_cast<uint8_t>(std::clamp(0.6f * (1.0f - ext) * scale, 0.0f, 1.0f) * 255.0f + 0.5f);
-					rgba[oi + 3u] = 255u;
-				}
-			}
-		}
-	} else if (curMode == "los" && gd != nullptr) {
-		const float invScale = 1.0f / static_cast<float>(CBaseGroundDrawer::losColorScale);
-		const float3 alwaysC(gd->alwaysColor[0] * invScale, gd->alwaysColor[1] * invScale, gd->alwaysColor[2] * invScale);
-		const float3 losC(gd->losColor[0] * invScale, gd->losColor[1] * invScale, gd->losColor[2] * invScale);
-		const float3 radC(gd->radarColor[0] * invScale, gd->radarColor[1] * invScale, gd->radarColor[2] * invScale);
-		const float3 rad2C(gd->radarColor2[0] * invScale, gd->radarColor2[1] * invScale, gd->radarColor2[2] * invScale);
-		const float3 jamC(gd->jamColor[0] * invScale, gd->jamColor[1] * invScale, gd->jamColor[2] * invScale);
-		const float3 rad2Frac(rad2C.x - std::floor(rad2C.x), rad2C.y - std::floor(rad2C.y), rad2C.z - std::floor(rad2C.z));
-
-		auto sampleBilinearTeam = [&](const ILosType& lt, int team, float u, float v, bool forceFull) -> float {
-			if (forceFull) return 1.0f;
-			if (lt.size.x <= 0 || lt.size.y <= 0) return 0.0f;
-			const float fx = std::clamp(u * static_cast<float>(lt.size.x) - 0.5f, 0.0f, static_cast<float>(lt.size.x - 1));
-			const float fz = std::clamp(v * static_cast<float>(lt.size.y) - 0.5f, 0.0f, static_cast<float>(lt.size.y - 1));
-			const int x0 = static_cast<int>(fx);
-			const int z0 = static_cast<int>(fz);
-			const int x1 = std::min(x0 + 1, lt.size.x - 1);
-			const int z1 = std::min(z0 + 1, lt.size.y - 1);
-			const float tx = fx - static_cast<float>(x0);
-			const float tz = fz - static_cast<float>(z0);
-			const float s00 = sampleLosTeam(lt, team, x0, z0) > 0u ? 1.0f : 0.0f;
-			const float s10 = sampleLosTeam(lt, team, x1, z0) > 0u ? 1.0f : 0.0f;
-			const float s01 = sampleLosTeam(lt, team, x0, z1) > 0u ? 1.0f : 0.0f;
-			const float s11 = sampleLosTeam(lt, team, x1, z1) > 0u ? 1.0f : 0.0f;
-			return (s00 * (1.0f - tx) + s10 * tx) * (1.0f - tz) + (s01 * (1.0f - tx) + s11 * tx) * tz;
-		};
-		auto sampleBilinear = [&](const ILosType& lt, float u, float v, bool forceFull) -> float {
-			return sampleBilinearTeam(lt, allyTeam, u, v, forceFull);
-		};
-
-		for (uint32_t y = 0; y < infoH; ++y) {
-			const float v = ((static_cast<float>(y) + 0.5f) / static_cast<float>(infoH)) * invMapV;
-			for (uint32_t x = 0; x < infoW; ++x) {
-				const float u = ((static_cast<float>(x) + 0.5f) / static_cast<float>(infoW)) * invMapU;
-				const float uc = std::clamp(u, 0.0f, 1.0f);
-				const float vc = std::clamp(v, 0.0f, 1.0f);
-				const float losV = sampleBilinear(losHandler->los, uc, vc, fullView);
-				const float airLosV = sampleBilinear(losHandler->airLos, uc, vc, fullView);
-				const float radarV = sampleBilinear(losHandler->radar, uc, vc, globalLos);
-				const float jamRaw = globalLos ? 0.0f : sampleBilinearTeam(losHandler->jammer, jamTeam, uc, vc, false);
-				const float jamV = losV * jamRaw;
-				const float losMix = losV * 0.9f + airLosV * 0.1f;
-
-				float3 rgb;
-				const float peakSum = std::max(alwaysC.x + losC.x, std::max(alwaysC.y + losC.y, alwaysC.z + losC.z));
-				if (peakSum > 0.65f) {
-					// BAR shaders/GLSL/infoLOS.lua combines always/radar2/los with max() (los uses 0.8/0.2 mix) + LOS-masked jamming
-					const float losBar = losV * 0.8f + airLosV * 0.2f;
-					rgb.x = std::max(alwaysC.x, std::max(rad2C.x * radarV, losC.x * losBar)) + jamC.x * jamV;
-					rgb.y = std::max(alwaysC.y, std::max(rad2C.y * radarV, losC.y * losBar)) + jamC.y * jamV;
-					rgb.z = std::max(alwaysC.z, std::max(rad2C.z * radarV, losC.z * losBar)) + jamC.z * jamV;
-				} else {
-					const float step1 = (radarV >= 1.0f) ? 1.0f : 0.0f;
-					const float step08 = (radarV >= 0.8f) ? radarV : 0.0f;
-					const float fracInner = step08 - std::floor(step08);
-					const float invR = 1.0f - radarV;
-					const float fracOuter = invR - std::floor(invR);
-					const float outerEdge = (fracOuter >= 0.2f) ? 1.0f : 0.0f;
-					rgb = losC * losMix + jamC * jamV + rad2Frac * (step1 * (1.0f - losV)) + rad2C * fracInner + radC * outerEdge + alwaysC;
-				}
-				const size_t oi = (static_cast<size_t>(y) * static_cast<size_t>(infoW) + static_cast<size_t>(x)) * 4u;
-				rgba[oi + 0u] = static_cast<uint8_t>(std::clamp(rgb.x * 255.0f, 0.0f, 255.0f));
-				rgba[oi + 1u] = static_cast<uint8_t>(std::clamp(rgb.y * 255.0f, 0.0f, 255.0f));
-				rgba[oi + 2u] = static_cast<uint8_t>(std::clamp(rgb.z * 255.0f, 0.0f, 255.0f));
-				rgba[oi + 3u] = 255u;
-			}
-		}
-	}
-
-	const bool needAllocInfo = (infoTexSlot < VkTextureCache::FIRST_DYNAMIC_SLOT)
-		|| (infoTexSlot >= texCache.slots.size())
-		|| !texCache.slots[infoTexSlot].inUse
-		|| (texCache.slots[infoTexSlot].image.format != VK_FORMAT_R8G8B8A8_UNORM)
-		|| (texCache.slots[infoTexSlot].image.extent.width != infoW)
-		|| (texCache.slots[infoTexSlot].image.extent.height != infoH);
-	if (needAllocInfo) {
-		infoTexSlot = texCache.AllocateEmptyTexture(
-			ctx, infoW, infoH, VK_FORMAT_R8G8B8A8_UNORM, 1u, true, false, false, UINT32_MAX, false, false);
-	}
-	if (infoTexSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT && infoTexSlot < texCache.slots.size()) {
-		uploadInPlace(infoTexSlot, infoW, infoH, rgba.data(), 4u);
-		lastInfoTexFrame = frameCounter;
-		infoTexSupported = true;
-	} else {
-		infoTexSupported = false;
-	}
 }
 
 size_t CVkRenderer::GatherGroundFlashes(uint32_t frameIdx)
@@ -5228,28 +6311,156 @@ void CVkRenderer::SyncModelBuffers()
 	}
 }
 
-void CVkRenderer::GatherVisibleModels(
-	uint32_t frameIdx,
-	bool buildTlas,
-	bool needShadowCasters,
-	const std::vector<const CUnit*>* preCulledUnits,
-	uint32_t preCulledUnitSlices,
-	const std::vector<const CFeature*>* preCulledFeatures,
-	uint32_t preCulledFeatureSlices
+// Mirrors how cus_gl4.lua assigns features to its "tree", "feature" and "wreck"/"featurepbr" materials
+RecoilVk::VkFeatureKind CVkRenderer::GetFeatureKind(const FeatureDef* def)
+{
+	if (def == nullptr || def->id < 0)
+		return VK_FEATURE_PLAIN;
+	if (featureDefKinds.empty()) {
+		knownTreeNames.clear();
+		CFileHandler treeList("modelmaterials_gl4/known_feature_trees.lua", SPRING_VFS_ZIP);
+		std::string text;
+		treeList.LoadStringData(text);
+		std::istringstream lines(text);
+		for (std::string line; std::getline(lines, line); ) {
+			// name = "material", or ["name"] = "material",
+			const size_t begin = line.find_first_not_of(" \t[\"'");
+			const size_t end = line.find_first_of(" \t]\"'=", begin);
+			if (begin != std::string::npos && end != std::string::npos && line.find('=', end) != std::string::npos)
+				knownTreeNames.emplace(line.substr(begin, end - begin));
+		}
+	}
+	const size_t id = static_cast<size_t>(def->id);
+	if (id >= featureDefKinds.size())
+		featureDefKinds.resize(id + 128u, UINT8_MAX);
+	if (featureDefKinds[id] != UINT8_MAX)
+		return static_cast<VkFeatureKind>(featureDefKinds[id]);
+
+	const auto hasParam = [&](const char* key) { return def->customParams.find(key) != def->customParams.end(); };
+	const auto treeParam = def->customParams.find("treeshader");
+	VkFeatureKind kind = VK_FEATURE_PLAIN;
+	if (def->name.find("raptor_egg") != std::string::npos)
+		kind = VK_FEATURE_PBR;
+	else if ((treeParam != def->customParams.end() && treeParam->second == "yes") || knownTreeNames.count(def->name) != 0)
+		kind = VK_FEATURE_TREE;
+	else if (GetCrystalGlow(def).size > 0.0f)
+		kind = VK_FEATURE_CRYSTAL;
+	else if (def->name.find("_dead") != std::string::npos || def->name.find("_heap") != std::string::npos
+	 || def->name.find("pilha_crystal") != std::string::npos || hasParam("cuspbr"))
+		kind = VK_FEATURE_PBR;
+	featureDefKinds[id] = kind;
+	return kind;
+}
+
+// The unit bins and wreck textures of BAR's luarules/gadgets/cus_gl4.lua
+const CVkRenderer::UnitDefMaterial& CVkRenderer::GetUnitMaterial(const UnitDef* def, const S3DModel* model)
+{
+	static const UnitDefMaterial noMaterial{};
+	if (def == nullptr || def->id < 0 || model == nullptr)
+		return noMaterial;
+	const size_t id = static_cast<size_t>(def->id);
+	if (id >= unitDefMaterials.size())
+		unitDefMaterials.resize(id + 128u);
+	UnitDefMaterial& mat = unitDefMaterials[id];
+	if (mat.resolved)
+		return mat;
+	mat.resolved = true;
+
+	const auto getParam = [&](const char* key) {
+		const auto it = def->customParams.find(key);
+		return (it != def->customParams.end()) ? StringToLower(it->second) : std::string();
+	};
+	if (!getParam("useskinning").empty())
+		return mat;
+
+	const std::string tex1 = StringToLower(model->texs[0]);
+	const std::string tex2 = StringToLower(model->texs[1]);
+	const std::string normalTex = getParam("normaltex");
+	const auto loadWreck = [&](const char* path) { return texCache.LoadVfsTexture(ctx, path, false, true, 0u); };
+
+	if (damageNoiseSlot == 0u)
+		damageNoiseSlot = texCache.LoadVfsTexture(ctx, "LuaUI/images/noisetextures/noise64_cube_3.dds", false, false, 0u);
+
+	if (!getParam("israptor").empty()) {
+		mat.kind = VK_UNIT_RAPTOR;
+		mat.wreck[2] = loadWreck("luaui/images/lavadistortion.png");
+		return mat;
+	}
+
+	struct FactionTextures {
+		const char *prefix, *tex1, *tex2, *normalTex, *wreckTex1, *wreckTex2, *wreckNormalTex;
+	};
+	static constexpr FactionTextures factions[] = {
+		{ "arm", "arm_color", "arm_other",  "arm_normal", "unittextures/Arm_wreck_color.dds", "unittextures/Arm_wreck_other.dds",  "unittextures/Arm_wreck_color_normal.dds" },
+		{ "cor", "cor_color", "cor_other",  "cor_normal", "unittextures/cor_color_wreck.dds", "unittextures/cor_other_wreck.dds",  "unittextures/cor_color_wreck_normal.dds" },
+		{ "leg", "leg_color", "leg_shader", "leg_normal", "unittextures/leg_wreck_color.dds", "unittextures/leg_wreck_shader.dds", "unittextures/leg_wreck_normal.dds" },
+	};
+	for (uint32_t i = 0; i < std::size(factions); ++i) {
+		const FactionTextures& f = factions[i];
+		if (tex1.compare(0, 3, f.prefix) != 0)
+			continue;
+		mat.kind = (VK_UNIT_ARM + i) | (getParam("isscavenger").empty() ? 0u : (1u << 4u));
+		if (tex1.find(f.tex1) != std::string::npos && tex2.find(f.tex2) != std::string::npos) {
+			mat.wreck[0] = loadWreck(f.wreckTex1);
+			mat.wreck[1] = loadWreck(f.wreckTex2);
+			if (normalTex.find(f.normalTex) != std::string::npos)
+				mat.wreck[2] = loadWreck(f.wreckNormalTex);
+		}
+		break;
+	}
+	return mat;
+}
+
+// What cus_gl4.lua and widgets put into the units' and features' userDefined uniforms, as cus_gl4's vertex shader reads it
+static float GetCloakedness(const CUnit* u)
+{
+	if (!u->isCloaked && !u->unitDef->canCloak)
+		return 0.0f;
+	const float cloakFrame = std::as_const(modelUniformsStorage).GetObjUniformsArray(u).userDefined[12];
+	if (std::fabs(cloakFrame) <= 0.5f)
+		return u->isCloaked ? 1.0f : 0.0f;
+	const float fade = std::clamp((static_cast<float>(gs->frameNum) - std::fabs(cloakFrame)) / 15.0f, 0.0f, 1.0f);
+	return (cloakFrame > 0.0f) ? fade : (1.0f - fade);
+}
+
+static float GetHighlight(const ModelUniformData& uni)
+{
+	const float selfdEnd = uni.userDefined[13];
+	if (selfdEnd > 0.0f) {
+		constexpr float pulseRate = 1.5f, fastPulseRate = 3.0f, fastSeconds = 3.0f, startStrength = 0.2f;
+		const float simFrame = static_cast<float>(gs->frameNum) + globalRendering->timeOffset;
+		const float left = std::max(selfdEnd - simFrame, 0.0f) / GAME_SPEED;
+		const float cycles = std::min(left, fastSeconds) * fastPulseRate + std::max(left - fastSeconds, 0.0f) * pulseRate;
+		const float done = std::clamp(1.0f - left / std::max(uni.userDefined[15], 0.001f), 0.0f, 1.0f);
+		return 2.0f + mix(startStrength, 1.0f, done) * (0.5f + 0.5f * std::cos(cycles * math::TWOPI));
+	}
+	const float jammedSince = uni.userDefined[7];
+	if (jammedSince == 0.0f)
+		return 0.0f;
+	const float drawSeconds = spring_tomsecs(globalRendering->grTime) * 0.001f;
+	const float fade = std::clamp((drawSeconds - std::fabs(jammedSince)) / 0.3f, 0.0f, 1.0f);
+	return (jammedSince > 0.0f) ? fade : (1.0f - fade);
+}
+
+static bool IsUnderConstruction(const CUnit* u) { return u->beingBuilt && u->buildProgress < 0.999f; }
+
+int CVkRenderer::GatherVisibleModels(
+	const std::vector<VisibleModel>* units,
+	uint32_t numUnitSlices,
+	const std::vector<VisibleModel>* features,
+	uint32_t numFeatureSlices,
+	uint32_t frameIdx
 )
 {
 	for (uint32_t bId : activeBatchIds) {
-		meshBatches[bId].instances.clear();
+		meshBatches[bId].instanceCount = 0;
 	}
 	activeBatchIds.clear();
 	cpuIndirectCmds.clear();
-
-	if (buildTlas) {
-		rt.BeginFrameInstances(0.36f, 0.35f, 0.30f);
-	}
+	modelItems.clear();
 
 	if (mirroredVertCount == 0 || mirroredIndxCount == 0)
-		return;
+		return 0;
 
 	const NeuralTexMode ntcMode = static_cast<NeuralTexMode>(std::clamp(neuralTexModeConfig, 0, 3));
 	const bool useNtcCompression = (ntcMode == NeuralTexMode::Balanced || ntcMode == NeuralTexMode::HighCompression);
@@ -5302,22 +6513,21 @@ void CVkRenderer::GatherVisibleModels(
 		outNtcId = entry.ntcId;
 	};
 
-	uint32_t totalInstances = 0;
 	const auto& traDataRef = transformsMemStorage.GetData();
 	const size_t totalTraCount = transformsMemStorage.GetSize();
-	auto* dstTra = static_cast<Transform*>(transformBufs[frameIdx].mapped);
+	const uint32_t frameTransformBase = GetFrameTransformBase(frameIdx);
+	auto* dstTra = static_cast<Transform*>(transformBuf.mapped) + frameTransformBase;
 	uint32_t packedTraCursor = 0u;
+	const bool useStoredCopy = (totalTraCount <= MAX_STORED_TRANSFORMS);
 	static std::vector<uint32_t> batchPackedBpose;
 	if (batchPackedBpose.size() < meshBatches.size())
 		batchPackedBpose.resize(meshBatches.size() + 128u, UINT32_MAX);
 
-	// Cache team colors once per frame (avoids repeated teamHandler lookups inside the per-unit hot loop)
-	float4 cachedTeamCols[MAX_TEAMS];
-	const int activeTeams = std::min<int>(teamHandler.ActiveTeams(), MAX_TEAMS);
-	for (int t = 0; t < activeTeams; ++t)
-		cachedTeamCols[t] = CModelDrawerHelper::GetTeamColor(t, 1.0f);
+	teamColors.resize(std::min<int>(teamHandler.ActiveTeams(), MAX_TEAMS));
+	for (size_t t = 0; t < teamColors.size(); ++t)
+		teamColors[t] = CModelDrawerHelper::GetTeamColor(static_cast<int>(t), 1.0f);
 
-	auto resolveNormalTex = [&](const auto* def, std::vector<uint32_t>& cache) -> uint32_t {
+	auto resolveNormalTex = [&](const SolidObjectDef* def, std::vector<uint32_t>& cache) -> uint32_t {
 		if (def == nullptr || def->id < 0)
 			return VkTextureCache::FALLBACK_NORMAL;
 		const uint32_t id = static_cast<uint32_t>(def->id);
@@ -5334,60 +6544,26 @@ void CVkRenderer::GatherVisibleModels(
 		return slot;
 	};
 
-	auto pushObject = [&](const auto* obj, bool isFeature, const auto* objDef, std::vector<uint32_t>& normalCache, float buildProg) {
-		if (obj == nullptr || obj->model == nullptr)
-			return;
-		// Zero-GL has no legacy alpha pass, so fading (alpha-flagged) objects are drawn natively as opaque
-		const bool inMainView = obj->HasDrawFlag(DrawFlags::SO_OPAQUE_FLAG)
-			|| (zeroGlMode && obj->HasDrawFlag(DrawFlags::SO_ALPHAF_FLAG));
-		if (!inMainView) {
-			// Skip off-screen shadow-caster gathering completely when shadows & RTX are disabled (e.g. Low quality)
-			if (!needShadowCasters)
-				return;
-			// Also include nearby tall off-screen shadow casters (skip tiny pebbles/rocks that never cast visible shadows)
-			if (obj->noDraw || obj->IsInVoid())
-				return;
-			if (isFeature) {
-				const auto* featObj = static_cast<const CFeature*>(static_cast<const CSolidObject*>(obj));
-				if (featObj->drawAlpha <= 0.01f || obj->GetDrawRadius() < 35.0f)
-					return;
-				if (!gu->spectatingFullView && !featObj->IsInLosForAllyTeam(gu->myAllyTeam))
-					return;
-			} else {
-				const auto* unitObj = static_cast<const CUnit*>(static_cast<const CSolidObject*>(obj));
-				// Zoomed-out icon units stop updating GPU transforms (UnitDrawerData.cpp:435) — never draw stale meshes!
-				if (unitObj->GetIsIcon())
-					return;
-				if (!(unitObj->losStatus[gu->myAllyTeam] & LOS_INLOS) && !gu->spectatingFullView)
-					return;
-			}
-			// Strictly off-screen shadow casters only; reject on-screen Spring-culled objects
-			if (camera->InView(obj->drawMidPos, obj->GetDrawRadius()))
-				return;
-			if (!camera->InView(obj->drawMidPos, obj->GetDrawRadius() + 900.0f))
-				return;
-		}
-		if (totalInstances >= (MAX_INSTANCES - MAX_GHOSTS))
+	const bool treesSway = (configHandler->GetIntSafe("TreeWind", 1) != 0);
+	const auto pushObject = [&](const VisibleModel& vis, bool isFeature, std::vector<uint32_t>& normalCache, VkFeatureKind featureKind = VK_FEATURE_PLAIN) {
+		if (modelItems.size() >= (MAX_INSTANCES - MAX_GHOSTS))
 			return;
 
-		const uint32_t normalSlot = resolveNormalTex(objDef, normalCache);
+		const uint32_t normalSlot = resolveNormalTex(vis.def, normalCache);
 
-		const S3DModel* model = obj->model;
+		const S3DModel* model = vis.model;
 		if (model->indxCount == 0 || model->indxStart == ~0u || model->id < 0)
 			return;
 
-		const size_t matOff   = transformsUploader.GetElemOffset(obj);
 		const size_t bposeOff = transformsUploader.GetElemOffset(model);
-		if (matOff == TransformsMemStorage::INVALID_INDEX || bposeOff == TransformsMemStorage::INVALID_INDEX)
-			return;
 		const size_t nPieces = static_cast<size_t>(std::max(1, model->numPieces));
 		const size_t objTraCount = 2u * (1u + nPieces);
-		if (matOff + objTraCount > totalTraCount || bposeOff + nPieces > totalTraCount)
+		if (bposeOff == TransformsMemStorage::INVALID_INDEX || bposeOff + nPieces > totalTraCount || vis.srcTransform + objTraCount > totalTraCount)
 			return;
 
 		// O(1) bucket by model->id so all instances of the same model draw in 1 instanced indirect command!
-		// Under-construction units use a separate batch map so they never merge with solid finished instances.
-		std::vector<uint32_t>& batchMap = (!isFeature && buildProg >= 0.0f) ? buildModelIdToBatch : modelIdToBatch;
+		// Translucent units (under construction or cloaked) use a separate batch map so they never merge with solid instances.
+		std::vector<uint32_t>& batchMap = vis.translucent ? buildModelIdToBatch : modelIdToBatch;
 		const uint32_t mid = static_cast<uint32_t>(model->id);
 		if (mid >= batchMap.size())
 			batchMap.resize(mid + 128u, UINT32_MAX);
@@ -5398,7 +6574,6 @@ void CVkRenderer::GatherVisibleModels(
 			MeshBatch nb{};
 			nb.firstIndex = model->indxStart;
 			nb.indexCount = model->indxCount;
-			nb.instances.reserve(16);
 			meshBatches.emplace_back(std::move(nb));
 			if (bId >= batchPackedBpose.size())
 				batchPackedBpose.resize(bId + 128u, UINT32_MAX);
@@ -5407,231 +6582,502 @@ void CVkRenderer::GatherVisibleModels(
 			meshBatches[bId].indexCount = model->indxCount;
 		}
 		MeshBatch& batch = meshBatches[bId];
-		const bool firstInBatch = batch.instances.empty();
-		const size_t neededTra = objTraCount + (firstInBatch ? nPieces : 0u);
+		const bool firstInBatch = (batch.instanceCount == 0u);
+		const bool packPose = firstInBatch && !useStoredCopy;
+		const bool packTransforms = !vis.inMainView || !useStoredCopy; // ModelDrawerData updates only what has a draw flag
+		const size_t neededTra = (packTransforms ? objTraCount : 0u) + (packPose ? nPieces : 0u);
 		if (packedTraCursor + neededTra > (MAX_TRANSFORMS - GHOST_TRA_RESERVE))
 			return;
 
-		// Pack ONLY visible model transforms densely (cuts 8-16 MB sparse PCIe copy -> ~40 KB!)
 		if (firstInBatch) {
-			batchPackedBpose[bId] = packedTraCursor;
-			std::memcpy(dstTra + packedTraCursor, traDataRef.data() + bposeOff, nPieces * sizeof(Transform));
-			packedTraCursor += static_cast<uint32_t>(nPieces);
+			batchPackedBpose[bId] = static_cast<uint32_t>(bposeOff);
 			activeBatchIds.push_back(bId);
 		}
-		const uint32_t packedMatOff = packedTraCursor;
-		std::memcpy(dstTra + packedTraCursor, traDataRef.data() + matOff, objTraCount * sizeof(Transform));
-		if (!inMainView) {
-			// Off-screen shadow casters may have stale GPU transforms (ModelDrawerData skips UpdateObjectTrasform when drawFlag == 0)
-			dstTra[packedMatOff + 0u] = obj->preFrameTra;
-			dstTra[packedMatOff + 1u] = Transform::FromMatrix(obj->GetTransformMatrix(true));
-			const size_t pieceCnt = std::min(nPieces, obj->localModel.pieces.size());
-			for (size_t pi = 0; pi < pieceCnt; ++pi) {
-				const LocalModelPiece& lmp = obj->localModel.pieces[pi];
-				const uint32_t dstP = packedMatOff + 2u * (1u + static_cast<uint32_t>(pi));
-				if (!lmp.GetScriptVisible()) {
-					dstTra[dstP + 0u] = Transform::Zero();
-					dstTra[dstP + 1u] = Transform::Zero();
-				} else {
-					dstTra[dstP + 0u] = lmp.GetEffectivePrevModelSpaceTransform();
-					dstTra[dstP + 1u] = lmp.GetModelSpaceTransform();
-				}
-			}
+		if (packPose) {
+			batchPackedBpose[bId] = frameTransformBase + packedTraCursor;
+			std::memcpy(dstTra + packedTraCursor, traDataRef.data() + bposeOff, nPieces * sizeof(Transform));
+			packedTraCursor += static_cast<uint32_t>(nPieces);
 		}
-		packedTraCursor += static_cast<uint32_t>(objTraCount);
+		ModelItem& item = modelItems.emplace_back();
+		item.object = vis.object;
+		item.model = model;
+		item.srcTransform = vis.srcTransform;
+		item.packedTransform = packTransforms ? packedTraCursor : UINT32_MAX;
+		item.batchId = bId;
+		item.indexInBatch = batch.instanceCount++;
+		item.featureKind = featureKind;
+		item.isFeature = isFeature;
+		item.inMainView = vis.inMainView;
 
-		uint32_t tex1Slot = 0, tex2Slot = 0, ntcId = 0;
-		resolveModelTextures(model, tex1Slot, tex2Slot, ntcId);
-
-		const float4 teamCol = (obj->team >= 0 && obj->team < activeTeams)
-			? cachedTeamCols[obj->team]
-			: CModelDrawerHelper::GetTeamColor(obj->team, 1.0f);
-
-		VkModelInstance inst{};
-		inst.matOffset = packedMatOff;
+		VkModelInstance& inst = item.instance;
+		inst.matOffset = packTransforms ? (frameTransformBase + packedTraCursor) : static_cast<uint32_t>(vis.srcTransform);
 		inst.bposeOffset = batchPackedBpose[bId];
-		inst.tex1Slot = tex1Slot;
-		inst.tex2Slot = tex2Slot;
-		inst.teamColor[0] = teamCol.x;
-		inst.teamColor[1] = teamCol.y;
-		inst.teamColor[2] = teamCol.z;
-		inst.teamColor[3] = std::max(1.0f, model->maxs.y);
-		uint32_t objFlags = isFeature ? 1u : 0u;
-		uint32_t healthByte = 255u;
-		uint32_t alphaByte = 255u;
-		if (!isFeature) {
-			const auto* unitObj = static_cast<const CUnit*>(static_cast<const CSolidObject*>(obj));
-			if (unitObj->isCloaked)
-				objFlags |= 4u;
-			const UnitDef* effDef = unitObj->unitDef;
-			const bool isEnemy = !gu->spectatingFullView && !teamHandler.AlliedAllyTeams(gu->myAllyTeam, unitObj->allyteam);
-			if (isEnemy && effDef != nullptr && effDef->decoyDef != nullptr)
-				effDef = effDef->decoyDef;
-			const bool hideDmg = isEnemy && (effDef != nullptr) && effDef->hideDamage;
-			if (!hideDmg) {
-				const float hpFrac = (unitObj->maxHealth > 0.0f) ? std::clamp(unitObj->health / unitObj->maxHealth, 0.0f, 1.0f) : 1.0f;
-				healthByte = static_cast<uint32_t>(hpFrac * 255.0f + 0.5f);
-			}
-		} else {
-			const auto* featObj = static_cast<const CFeature*>(static_cast<const CSolidObject*>(obj));
-			alphaByte = static_cast<uint32_t>(std::clamp(featObj->drawAlpha, 0.0f, 1.0f) * 255.0f + 0.5f);
-		}
-		inst.flags = objFlags | (healthByte << 8u) | (alphaByte << 16u);
-		inst.buildProgress = buildProg;
+		resolveModelTextures(model, inst.tex1Slot, inst.tex2Slot, inst.ntcMatId);
+		inst.flags = isFeature ? (1u | (static_cast<uint32_t>(featureKind) << 4u)) : 0u;
+		if (isFeature && featureKind == VK_FEATURE_TREE && treesSway)
+			inst.flags |= 0x40u;
 		inst.normalTexSlot = normalSlot;
-		inst.ntcMatId = ntcId;
-
-		batch.instances.push_back(inst);
-		++totalInstances;
-
-		// Add live animated per-piece BLASes (units) or bind-pose BLAS (static features) to Hardware RT TLAS!
-		// Skip translucent early/mid wireframes (<60% built) so nanoframes don't cast opaque RT shadows onto themselves
-		const bool solidForRt = (buildProg < -0.5f) || (buildProg >= 0.60f);
-		if (buildTlas && solidForRt && rt.supported && !cpuModelVerts.empty() && !cpuModelIndcs.empty()) {
-			// Quality PT samples real bindless tex1/tex2 and blends exact teamCol via tex1.a; Fast PT uses flat rtAlb
-			const bool qualPt = (rtxPathTracingConfig >= 2);
-			const float rtAlb[4] = {
-				qualPt ? teamCol.x : (0.35f + 0.55f * teamCol.x),
-				qualPt ? teamCol.y : (0.35f + 0.55f * teamCol.y),
-				qualPt ? teamCol.z : (0.35f + 0.55f * teamCol.z),
-				isFeature ? 0.0f : 0.08f
-			};
-			if (!isFeature && matOff + 1u < totalTraCount) {
-				// Per-piece local-space BLAS + live interpolated piece transforms -> rotating wind blades, turrets & legs animate in RT!
-				const auto* pieceBlases = rt.GetOrBuildModelPieceBlases(
-					ctx,
-					cpuModelVerts.data(), static_cast<uint32_t>(mirroredVertCount),
-					cpuModelIndcs.data(), static_cast<uint32_t>(mirroredIndxCount),
-					model->indxStart, model->indxCount
-				);
-				if (pieceBlases != nullptr && !pieceBlases->empty()) {
-					// Read transforms from cached CPU RAM (never read back from uncached write-combined dstTra GPU memory!)
-					const float alpha = globalRendering->timeOffset;
-					const Transform worldTx = inMainView
-						? Transform::Lerp(traDataRef[matOff + 0u], traDataRef[matOff + 1u], alpha)
-						: Transform::Lerp(obj->preFrameTra, Transform::FromMatrix(obj->GetTransformMatrix(true)), alpha);
-					const size_t pieceCnt = obj->localModel.pieces.size();
-					for (const auto& pb : *pieceBlases) {
-						if (pb.blas.deviceAddress == 0)
-							continue;
-						Transform pieceTx{};
-						if (inMainView) {
-							const size_t srcPOff = matOff + 2u * (1u + static_cast<size_t>(pb.pieceIdx));
-							if (srcPOff + 1u >= totalTraCount)
-								continue;
-							pieceTx = Transform::Lerp(traDataRef[srcPOff + 0u], traDataRef[srcPOff + 1u], alpha);
-						} else {
-							if (pb.pieceIdx >= pieceCnt)
-								continue;
-							const LocalModelPiece& lmp = obj->localModel.pieces[pb.pieceIdx];
-							if (!lmp.GetScriptVisible())
-								continue;
-							pieceTx = Transform::Lerp(lmp.GetEffectivePrevModelSpaceTransform(), lmp.GetModelSpaceTransform(), alpha);
-						}
-						if (pieceTx.s <= 0.0f)
-							continue; // Hidden piece (e.g. retracted pop-up turret)
-						const Transform fullTx = worldTx * pieceTx;
-						const CMatrix44f m = fullTx.ToMatrix();
-						const float mat3x4[12] = {
-							m.m[0], m.m[4], m.m[8],  m.m[12],
-							m.m[1], m.m[5], m.m[9],  m.m[13],
-							m.m[2], m.m[6], m.m[10], m.m[14],
-						};
-						rt.AddInstance(
-							pb.blas.deviceAddress, mat3x4, rtAlb, 0.4f, 0.5f,
-							inst.tex1Slot, inst.tex2Slot, pb.blas.vertAttrBase, inst.normalTexSlot
-						);
-					}
-				}
-			} else {
-				uint32_t attrBase = 0u;
-				const VkDeviceAddress blasAddr = rt.GetOrBuildModelBlas(
-					ctx,
-					cpuModelVerts.data(), static_cast<uint32_t>(mirroredVertCount),
-					cpuModelIndcs.data(), static_cast<uint32_t>(mirroredIndxCount),
-					traDataRef.data(), totalTraCount, bposeOff,
-					model->indxStart, model->indxCount, &attrBase
-				);
-				if (blasAddr != 0) {
-					const CMatrix44f m = obj->GetTransformMatrix(false);
-					const float mat3x4[12] = {
-						m.m[0], m.m[4], m.m[8],  m.m[12],
-						m.m[1], m.m[5], m.m[9],  m.m[13],
-						m.m[2], m.m[6], m.m[10], m.m[14],
-					};
-					rt.AddInstance(
-						blasAddr, mat3x4, rtAlb, isFeature ? 0.8f : 0.4f, isFeature ? 0.1f : 0.5f,
-						inst.tex1Slot, inst.tex2Slot, attrBase, inst.normalTexSlot
-					);
-				}
-			}
+		if (!isFeature) {
+			const UnitDefMaterial& mat = GetUnitMaterial(static_cast<const UnitDef*>(vis.def), model);
+			std::copy(std::begin(mat.wreck), std::end(mat.wreck), inst.wreck);
+			inst.wreck[3] = mat.kind << 16u;
 		}
+		if (packTransforms)
+			packedTraCursor += static_cast<uint32_t>(objTraCount);
 	};
 
-	static std::vector<const CUnit*> buildUnits;
-	buildUnits.clear();
-	if (preCulledUnits != nullptr && preCulledUnitSlices > 0u) {
-		for (uint32_t s = 0; s < preCulledUnitSlices; ++s) {
-			for (const CUnit* u : preCulledUnits[s]) {
-				if (u->beingBuilt && u->buildProgress < 0.999f)
-					buildUnits.push_back(u);
-				else
-					pushObject(u, false, u->unitDef, unitDefNormalSlots, -1.0f);
-			}
-		}
-	} else {
-		for (const CUnit* u : CUnitDrawer::GetUnsortedUnits()) {
-			if (u == nullptr)
-				continue;
-			if (u->beingBuilt && u->buildProgress < 0.999f)
-				buildUnits.push_back(u);
+	static std::vector<const VisibleModel*> translucentUnits;
+	static std::vector<const VisibleModel*> trees;
+	translucentUnits.clear();
+	trees.clear();
+	for (uint32_t s = 0; s < numUnitSlices; ++s) {
+		for (const VisibleModel& vis : units[s]) {
+			if (vis.translucent)
+				translucentUnits.push_back(&vis);
 			else
-				pushObject(u, false, u->unitDef, unitDefNormalSlots, -1.0f);
+				pushObject(vis, false, unitDefNormalSlots);
 		}
 	}
 	unitIndirectCmdCount = static_cast<uint32_t>(activeBatchIds.size());
-	if (preCulledFeatures != nullptr && preCulledFeatureSlices > 0u) {
-		for (uint32_t s = 0; s < preCulledFeatureSlices; ++s) {
-			for (const CFeature* f : preCulledFeatures[s]) {
-				pushObject(f, true, f->def, featureDefNormalSlots, -1.0f);
-			}
-		}
-	} else {
-		for (const CFeature* f : CFeatureDrawer::GetUnsortedFeatures()) {
-			if (f == nullptr)
-				continue;
-			pushObject(f, true, f->def, featureDefNormalSlots, -1.0f);
+	for (uint32_t s = 0; s < numFeatureSlices; ++s) {
+		for (const VisibleModel& vis : features[s]) {
+			const VkFeatureKind kind = GetFeatureKind(static_cast<const FeatureDef*>(vis.def));
+			if (kind == VK_FEATURE_TREE)
+				trees.push_back(&vis);
+			else
+				pushObject(vis, true, featureDefNormalSlots, kind);
 		}
 	}
+	// Missiles, bombs, torpedoes and the pieces that fly off dying units, like CProjectileDrawer::DrawOpaque
+	uint32_t identityPose = UINT32_MAX;
+	const auto pushProjectileModel = [&](const S3DModel* model, const S3DModelPiece* piece, uint32_t teamID, const Transform& prev, const Transform& curr) {
+		const uint32_t firstIndex = (piece != nullptr) ? piece->indxStart : model->indxStart;
+		const uint32_t indexCount = (piece != nullptr) ? piece->indxCount : model->indxCount;
+		if (indexCount == 0u || firstIndex == ~0u || model->id < 0 || static_cast<size_t>(firstIndex) + indexCount > mirroredIndxCount)
+			return;
+		constexpr size_t MAX_POSE = 256u;
+		const size_t nPieces = static_cast<size_t>(std::max(1, model->numPieces));
+		if (modelItems.size() >= (MAX_INSTANCES - MAX_GHOSTS) || packedTraCursor + nPieces + MAX_POSE + 2u > (MAX_TRANSFORMS - GHOST_TRA_RESERVE))
+			return;
+
+		uint32_t* batchId = nullptr;
+		if (piece != nullptr) {
+			batchId = &pieceToBatch.emplace(firstIndex, UINT32_MAX).first->second;
+		} else {
+			if (static_cast<size_t>(model->id) >= modelIdToBatch.size())
+				modelIdToBatch.resize(model->id + 128u, UINT32_MAX);
+			batchId = &modelIdToBatch[model->id];
+		}
+		if (*batchId == UINT32_MAX) {
+			*batchId = static_cast<uint32_t>(meshBatches.size());
+			meshBatches.emplace_back();
+			if (*batchId >= batchPackedBpose.size())
+				batchPackedBpose.resize(*batchId + 128u, UINT32_MAX);
+		}
+		MeshBatch& batch = meshBatches[*batchId];
+		if (batch.instanceCount == 0u) {
+			uint32_t pose = packedTraCursor;
+			if (piece == nullptr) {
+				const size_t bposeOff = transformsUploader.GetElemOffset(model);
+				if (bposeOff == TransformsMemStorage::INVALID_INDEX || bposeOff + nPieces > totalTraCount)
+					return;
+				std::memcpy(dstTra + pose, traDataRef.data() + bposeOff, nPieces * sizeof(Transform));
+				packedTraCursor += static_cast<uint32_t>(nPieces);
+			} else {
+				if (nPieces > MAX_POSE)
+					return;
+				if (identityPose == UINT32_MAX) {
+					std::fill_n(dstTra + pose, MAX_POSE, Transform{});
+					identityPose = pose;
+					packedTraCursor += static_cast<uint32_t>(MAX_POSE);
+				}
+				pose = identityPose;
+			}
+			batch.firstIndex = firstIndex;
+			batch.indexCount = indexCount;
+			batchPackedBpose[*batchId] = frameTransformBase + pose;
+			activeBatchIds.push_back(*batchId);
+		}
+
+		ModelItem& item = modelItems.emplace_back();
+		item.batchId = *batchId;
+		item.indexInBatch = batch.instanceCount++;
+
+		VkModelInstance& inst = item.instance;
+		inst.matOffset = frameTransformBase + packedTraCursor;
+		dstTra[packedTraCursor++] = prev;
+		dstTra[packedTraCursor++] = curr;
+		inst.bposeOffset = batchPackedBpose[*batchId];
+		resolveModelTextures(model, inst.tex1Slot, inst.tex2Slot, inst.ntcMatId);
+		const float4 teamCol = (teamID < teamColors.size()) ? teamColors[teamID] : float4(1.0f, 1.0f, 1.0f, 1.0f);
+		std::copy(&teamCol.x, &teamCol.x + 3, inst.teamColor);
+		inst.teamColor[3] = std::max(1.0f, model->maxs.y);
+		inst.flags = 2u | 4u | (255u << 8u) | (255u << 16u);
+		inst.buildProgress = -1.0f;
+		inst.normalTexSlot = VkTextureCache::FALLBACK_NORMAL;
+	};
+	const auto pushFlyingPiece = [&](const auto& self, const CPieceProjectile* pp, const S3DModelPiece* piece, const Transform& prev, const Transform& curr) -> void {
+		const Transform& bpose = piece->bposeTransform;
+		const Transform relative{ bpose.r, bpose.t - pp->omp->bposeTransform.t, bpose.s };
+		pushProjectileModel(pp->model, piece, pp->GetTeamID(), prev * relative, curr * relative);
+		if ((pp->explFlags & PF_Recursive) == 0)
+			return;
+		for (const S3DModelPiece* child : piece->children)
+			self(self, pp, child, prev, curr);
+	};
+	if (projectileDrawer != nullptr) {
+		for (const auto& modelRenderer : projectileDrawer->GetModelRenderers()) {
+			for (uint32_t i = 0; i < modelRenderer.GetNumObjectBins(); ++i) {
+				for (const CProjectile* p : modelRenderer.GetObjectBin(i)) {
+					if (p->model == nullptr || !p->HasDrawFlag(DrawFlags::SO_OPAQUE_FLAG))
+						continue;
+					const float3 prevPos = p->preFrameTra.t;
+					if (p->piece) {
+						const auto* pp = static_cast<const CPieceProjectile*>(p);
+						if (pp->omp == nullptr)
+							continue;
+						const auto rotated = [&](const float3& pos, float angle) {
+							return Transform{ CQuaternion::MakeFrom(angle * math::DEG_TO_RAD, pp->spinVec), pos };
+						};
+						pushFlyingPiece(pushFlyingPiece, pp, pp->omp, rotated(prevPos, pp->spinAngle), rotated(p->pos, pp->spinAngle + pp->spinSpeed));
+					} else if (p->weapon) {
+						const auto* wp = static_cast<const CWeaponProjectile*>(p);
+						CMatrix44f m = wp->GetTransformMatrix(wp->GetProjectileType() == WEAPON_MISSILE_PROJECTILE);
+						const float3 offset = m.GetPos() - wp->drawPos;
+						m.SetPos(prevPos + offset);
+						Transform prev = Transform::FromMatrix(m);
+						Transform curr = prev;
+						curr.t = p->pos + offset;
+						pushProjectileModel(p->model, nullptr, wp->GetTeamID(), prev, curr);
+					}
+				}
+			}
+		}
+	}
+	treeIndirectCmdStart = static_cast<uint32_t>(activeBatchIds.size());
+	for (const VisibleModel* vis : trees)
+		pushObject(*vis, true, featureDefNormalSlots, VK_FEATURE_TREE);
 	buildIndirectCmdStart = static_cast<uint32_t>(activeBatchIds.size());
-	for (const CUnit* u : buildUnits) {
-		const float bp = std::clamp(u->buildProgress, 0.0f, 0.999f);
-		pushObject(u, false, u->unitDef, unitDefNormalSlots, bp);
+	translucentBelowWater = false;
+	for (const VisibleModel* vis : translucentUnits) {
+		translucentBelowWater |= (vis->object->drawPos.y < vis->object->GetDrawRadius());
+		pushObject(*vis, false, unitDefNormalSlots);
 	}
 	buildIndirectCmdCount = static_cast<uint32_t>(activeBatchIds.size()) - buildIndirectCmdStart;
 
-	// Flatten batched instances directly into GPU mapped memory & emit 1 indirect command per unique model!
-	if (!activeBatchIds.empty()) {
-		auto* dstInst = static_cast<VkModelInstance*>(instanceBufs[frameIdx].mapped);
-		uint32_t cursor = 0;
-		for (uint32_t bId : activeBatchIds) {
-			const MeshBatch& b = meshBatches[bId];
-			const uint32_t cnt = static_cast<uint32_t>(b.instances.size());
-			if (cnt == 0) continue;
-			std::memcpy(dstInst + cursor, b.instances.data(), cnt * sizeof(VkModelInstance));
+	uint32_t numInstances = 0;
+	for (uint32_t bId : activeBatchIds) {
+		MeshBatch& b = meshBatches[bId];
+		b.firstInstance = numInstances;
+		numInstances += b.instanceCount;
 
-			VkDrawIndexedIndirectCommand cmd{};
-			cmd.indexCount = b.indexCount;
-			cmd.instanceCount = cnt;
-			cmd.firstIndex = b.firstIndex;
-			cmd.vertexOffset = 0;
-			cmd.firstInstance = cursor;
-			cpuIndirectCmds.push_back(cmd);
-			cursor += cnt;
+		VkDrawIndexedIndirectCommand cmd{};
+		cmd.indexCount = b.indexCount;
+		cmd.instanceCount = b.instanceCount;
+		cmd.firstIndex = b.firstIndex;
+		cmd.vertexOffset = 0;
+		cmd.firstInstance = b.firstInstance;
+		cpuIndirectCmds.push_back(cmd);
+	}
+	if (!cpuIndirectCmds.empty())
+		std::memcpy(indirectBufs[frameIdx].mapped, cpuIndirectCmds.data(), cpuIndirectCmds.size() * sizeof(VkDrawIndexedIndirectCommand));
+
+	return static_cast<int>((modelItems.size() + MODEL_ITEMS_PER_BLOCK - 1u) / MODEL_ITEMS_PER_BLOCK);
+}
+
+void CVkRenderer::NotifyTransformsChanged()
+{
+	if (!initialized || initFailed)
+		return;
+	// The world may not be drawn for a long time
+	if (changedTransforms.size() > 65536u)
+		changedTransforms.assign(1, { 0u, static_cast<uint32_t>(transformsMemStorage.GetSize()) });
+	transformsMemStorage.GetUpdateList().ForEachUpdated([this](size_t first, size_t count) {
+		changedTransforms.emplace_back(static_cast<uint32_t>(first), static_cast<uint32_t>(first + count));
+	});
+}
+
+int CVkRenderer::PrepareTransformCopies(uint32_t frameIdx)
+{
+	transformCopies.clear();
+	if (changedTransforms.empty())
+		return 0;
+
+	std::sort(changedTransforms.begin(), changedTransforms.end());
+	// Copying a few unchanged transforms in between is cheaper than another region
+	constexpr uint32_t MAX_GAP = 32u;
+	size_t numRanges = 1;
+	for (const auto& range : changedTransforms) {
+		auto& last = changedTransforms[numRanges - 1u];
+		if (range.first <= last.second + MAX_GAP)
+			last.second = std::max(last.second, range.second);
+		else
+			changedTransforms[numRanges++] = range;
+	}
+	changedTransforms.resize(numRanges);
+
+	const uint32_t numStored = static_cast<uint32_t>(std::min<size_t>(transformsMemStorage.GetSize(), MAX_STORED_TRANSFORMS));
+	VkDeviceSize stagingSize = 0;
+	for (const auto& [first, rangeEnd] : changedTransforms) {
+		const VkDeviceSize end = std::min(rangeEnd, numStored) * sizeof(Transform);
+		for (VkDeviceSize begin = first * sizeof(Transform); begin < end; ) {
+			const VkDeviceSize size = std::min(end - begin, TRANSFORM_COPY_SIZE);
+			transformCopies.push_back(VkBufferCopy{ stagingSize, begin, size });
+			stagingSize += size;
+			begin += size;
 		}
-		if (!cpuIndirectCmds.empty()) {
-			std::memcpy(indirectBufs[frameIdx].mapped, cpuIndirectCmds.data(),
-				cpuIndirectCmds.size() * sizeof(VkDrawIndexedIndirectCommand));
+	}
+
+	VkBufferObj& staging = transformStagingBufs[frameIdx];
+	if (staging.size < stagingSize) {
+		DestroyBuffer(ctx, staging);
+		if (!CreateBuffer(ctx, std::max<VkDeviceSize>(stagingSize + stagingSize / 2u, 1u << 20u), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+				VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true, staging)) {
+			transformCopies.clear();
+			return 0;
+		}
+	}
+	changedTransforms.clear();
+	return static_cast<int>(transformCopies.size());
+}
+
+void CVkRenderer::FillTransformCopy(uint32_t frameIdx, int copy)
+{
+	const VkBufferCopy& region = transformCopies[copy];
+	const auto* src = reinterpret_cast<const uint8_t*>(transformsMemStorage.GetData().data());
+	std::memcpy(static_cast<uint8_t*>(transformStagingBufs[frameIdx].mapped) + region.srcOffset, src + region.dstOffset, region.size);
+}
+
+void CVkRenderer::RecordTransformCopies(VkCommandBuffer cmd, uint32_t frameIdx)
+{
+	if (transformCopies.empty())
+		return;
+
+	VkMemoryBarrier2 barrier{};
+	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+	barrier.srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+	barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+	barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+	VkDependencyInfo dep{};
+	dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+	dep.memoryBarrierCount = 1;
+	dep.pMemoryBarriers = &barrier;
+	ctx.fn.vkCmdPipelineBarrier2(cmd, &dep);
+
+	ctx.fn.vkCmdCopyBuffer(cmd, transformStagingBufs[frameIdx].buffer, transformBuf.buffer, static_cast<uint32_t>(transformCopies.size()), transformCopies.data());
+
+	barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+	barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+	barrier.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+	barrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+	ctx.fn.vkCmdPipelineBarrier2(cmd, &dep);
+}
+
+void CVkRenderer::FillModelItems(uint32_t frameIdx, int block)
+{
+	const auto& srcTra = transformsMemStorage.GetData();
+	auto* dstTra = static_cast<Transform*>(transformBuf.mapped) + GetFrameTransformBase(frameIdx);
+	auto* dstInst = static_cast<VkModelInstance*>(instanceBufs[frameIdx].mapped);
+
+	const size_t begin = static_cast<size_t>(block) * MODEL_ITEMS_PER_BLOCK;
+	const size_t end = std::min(begin + MODEL_ITEMS_PER_BLOCK, modelItems.size());
+	for (size_t i = begin; i < end; ++i) {
+		ModelItem& item = modelItems[i];
+		VkModelInstance& inst = item.instance;
+		const uint32_t instanceIndex = meshBatches[item.batchId].firstInstance + item.indexInBatch;
+		if (item.object == nullptr) {
+			std::memcpy(dstInst + instanceIndex, &inst, sizeof(inst));
+			continue;
+		}
+
+		const CSolidObject* obj = item.object;
+		const CUnit* unit = item.isFeature ? nullptr : static_cast<const CUnit*>(obj);
+		const CFeature* feature = item.isFeature ? static_cast<const CFeature*>(obj) : nullptr;
+		const S3DModel* model = item.model;
+		if (item.packedTransform != UINT32_MAX) {
+			const size_t nPieces = static_cast<size_t>(std::max(1, model->numPieces));
+			Transform* objTra = dstTra + item.packedTransform;
+			std::memcpy(objTra, srcTra.data() + item.srcTransform, 2u * (1u + nPieces) * sizeof(Transform));
+			if (!item.inMainView) {
+				// ModelDrawerData does not update the transforms of objects without a draw flag
+				objTra[0] = obj->preFrameTra;
+				objTra[1] = Transform::FromMatrix(obj->GetTransformMatrix(true));
+				const size_t pieceCount = std::min(nPieces, obj->localModel.pieces.size());
+				for (size_t p = 0; p < pieceCount; ++p) {
+					const LocalModelPiece& lmp = obj->localModel.pieces[p];
+					const bool visible = lmp.GetScriptVisible();
+					objTra[2u * (1u + p) + 0u] = visible ? lmp.GetEffectivePrevModelSpaceTransform() : Transform::Zero();
+					objTra[2u * (1u + p) + 1u] = visible ? lmp.GetModelSpaceTransform() : Transform::Zero();
+				}
+			}
+		}
+
+		const float4 teamCol = (obj->team >= 0 && static_cast<size_t>(obj->team) < teamColors.size())
+			? teamColors[obj->team]
+			: CModelDrawerHelper::GetTeamColor(obj->team, 1.0f);
+		std::copy(&teamCol.x, &teamCol.x + 3, inst.teamColor);
+		inst.teamColor[3] = std::max(1.0f, model->maxs.y);
+
+		const auto toByte = [](float f) { return static_cast<uint32_t>(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f); };
+		const ModelUniformData& uni = std::as_const(modelUniformsStorage).GetObjUniformsArray(obj);
+		uint32_t healthByte = 255u;
+		uint32_t alphaByte = 255u;
+		inst.effects[0] = uni.userDefined[6];
+		if (item.isFeature) {
+			alphaByte = toByte(feature->drawAlpha);
+			if (feature->maxHealth > 0.0f)
+				healthByte = toByte(feature->health / feature->maxHealth);
+			inst.buildProgress = -1.0f - static_cast<float>(feature->id);
+			inst.effects[3] = uni.userDefined[14];
+			if (item.featureKind == VK_FEATURE_CRYSTAL) {
+				const CrystalGlow& glow = GetCrystalGlow(feature->def);
+				const float3 lightPos = obj->drawPos + float3(0.0f, (glow.size + 1.5f) * 12.0f, 0.0f);
+				const float scale = glow.intensity * GetCrystalPulse(glow) * 2.0f * 255.0f;
+				inst.wreck[0] = static_cast<uint32_t>(glow.color[0] * scale + 0.5f)
+					| (static_cast<uint32_t>(glow.color[1] * scale + 0.5f) << 8u)
+					| (static_cast<uint32_t>(glow.color[2] * scale + 0.5f) << 16u)
+					| (static_cast<uint32_t>(glow.size) << 24u);
+				inst.wreck[1] = std::bit_cast<uint32_t>(lightPos.x);
+				inst.wreck[2] = std::bit_cast<uint32_t>(lightPos.z);
+				inst.wreck[3] = static_cast<uint32_t>(std::clamp((lightPos.y + 8192.0f) * 4.0f, 0.0f, 65535.0f));
+			}
+		} else {
+			const UnitDef* shownDef = unit->unitDef;
+			const bool isEnemy = !gu->spectatingFullView && !teamHandler.AlliedAllyTeams(gu->myAllyTeam, unit->allyteam);
+			if (isEnemy && shownDef->decoyDef != nullptr)
+				shownDef = shownDef->decoyDef;
+			if (!(isEnemy && shownDef->hideDamage) && unit->maxHealth > 0.0f)
+				healthByte = toByte(unit->health / unit->maxHealth);
+			inst.buildProgress = IsUnderConstruction(unit) ? std::clamp(unit->buildProgress, 0.0f, 0.999f) : -1.0f;
+			inst.effects[1] = GetHighlight(uni);
+			inst.effects[2] = GetCloakedness(unit);
+			inst.effects[3] = obj->speed.w;
+			inst.wreck[3] |= static_cast<uint32_t>(obj->id) & 0xFFFFu;
+		}
+		inst.flags |= (healthByte << 8u) | (alphaByte << 16u);
+		std::memcpy(dstInst + instanceIndex, &inst, sizeof(inst));
+	}
+}
+
+// How far the wind bends the crown of a tree in ApplyTreeVariation() of vk_common.glsl
+static float3 GetTreeSway(float featureID, float simFrame)
+{
+	const auto fract = [](float f) { return f - std::floor(f); };
+	const auto smooth = [](float f) { return f * f * (3.0f - 2.0f * f); };
+	const float period = simFrame * 0.001333f;
+	const auto wind = [&](float offset) {
+		const float cur  = std::sin(offset + std::floor(period) * 5.0f) * 10.0f;
+		const float next = std::sin(offset + (std::floor(period) + 1.0f) * 5.0f) * 10.0f;
+		return mix(cur, next, smooth(fract(period)));
+	};
+	float3 p3 = { fract(featureID * 0.1031f), fract(featureID * 0.1030f), fract(featureID * 0.0973f) };
+	p3 += float3(p3.dot(float3(p3.y, p3.z, p3.x) + 19.19f));
+	const float seedX = std::clamp(fract(16.0f * fract((p3.x + p3.y) * p3.z)), 0.4f, 1.0f);
+	const float seedZ = std::clamp(fract(16.0f * fract((p3.y + p3.z) * p3.x)), 0.4f, 1.0f);
+	const float wave = smooth(std::abs(fract(0.02f * simFrame * seedZ / 3.0f + seedX + 0.5f) * 2.0f - 1.0f));
+	return float3(wind(0.0f), 0.0f, wind(1.56f)) * (wave * 0.2f);
+}
+
+// Live animated per-piece BLASes (units) or bind-pose BLAS (features) for the hardware RT TLAS
+void CVkRenderer::AddModelItemsToTlas()
+{
+	if (!rt.supported || cpuModelVerts.empty() || cpuModelIndcs.empty())
+		return;
+
+	const auto& traDataRef = transformsMemStorage.GetData();
+	const size_t totalTraCount = transformsMemStorage.GetSize();
+	const float alpha = globalRendering->timeOffset;
+	// Quality PT samples real bindless tex1/tex2 and blends exact teamCol via tex1.a; Fast PT uses flat rtAlb
+	const bool qualPt = (rtxPathTracingConfig >= 2);
+	for (const ModelItem& item : modelItems) {
+		const VkModelInstance& inst = item.instance;
+		// Cloaked units cast no shadow in cus_gl4 either
+		if (item.object == nullptr || (!item.isFeature && inst.effects[2] > 0.0f))
+			continue;
+
+		const CSolidObject* obj = item.object;
+		const S3DModel* model = item.model;
+		const float rtAlb[4] = {
+			qualPt ? inst.teamColor[0] : (0.35f + 0.55f * inst.teamColor[0]),
+			qualPt ? inst.teamColor[1] : (0.35f + 0.55f * inst.teamColor[1]),
+			qualPt ? inst.teamColor[2] : (0.35f + 0.55f * inst.teamColor[2]),
+			item.isFeature ? 0.0f : 0.08f
+		};
+		if (!item.isFeature) {
+			// Per-piece local-space BLAS + live interpolated piece transforms -> rotating wind blades, turrets & legs animate in RT!
+			const auto* pieceBlases = rt.GetOrBuildModelPieceBlases(
+				ctx,
+				cpuModelVerts.data(), static_cast<uint32_t>(mirroredVertCount),
+				cpuModelIndcs.data(), static_cast<uint32_t>(mirroredIndxCount),
+				model->indxStart, model->indxCount
+			);
+			if (pieceBlases == nullptr || pieceBlases->empty())
+				continue;
+			// Read transforms from cached CPU RAM (never read back from the uncached write-combined GPU memory!)
+			const Transform worldTx = item.inMainView
+				? Transform::Lerp(traDataRef[item.srcTransform + 0u], traDataRef[item.srcTransform + 1u], alpha)
+				: Transform::Lerp(obj->preFrameTra, Transform::FromMatrix(obj->GetTransformMatrix(true)), alpha);
+			const size_t pieceCnt = obj->localModel.pieces.size();
+			for (const auto& pb : *pieceBlases) {
+				if (pb.blas.deviceAddress == 0)
+					continue;
+				Transform pieceTx{};
+				if (item.inMainView) {
+					const size_t srcPOff = item.srcTransform + 2u * (1u + static_cast<size_t>(pb.pieceIdx));
+					if (srcPOff + 1u >= totalTraCount)
+						continue;
+					pieceTx = Transform::Lerp(traDataRef[srcPOff + 0u], traDataRef[srcPOff + 1u], alpha);
+				} else {
+					if (pb.pieceIdx >= pieceCnt)
+						continue;
+					const LocalModelPiece& lmp = obj->localModel.pieces[pb.pieceIdx];
+					if (!lmp.GetScriptVisible())
+						continue;
+					pieceTx = Transform::Lerp(lmp.GetEffectivePrevModelSpaceTransform(), lmp.GetModelSpaceTransform(), alpha);
+				}
+				if (pieceTx.s <= 0.0f)
+					continue; // Hidden piece (e.g. retracted pop-up turret)
+				const Transform fullTx = worldTx * pieceTx;
+				const CMatrix44f m = fullTx.ToMatrix();
+				const float mat3x4[12] = {
+					m.m[0], m.m[4], m.m[8],  m.m[12],
+					m.m[1], m.m[5], m.m[9],  m.m[13],
+					m.m[2], m.m[6], m.m[10], m.m[14],
+				};
+				rt.AddInstance(
+					pb.blas.deviceAddress, mat3x4, rtAlb, 0.4f, 0.5f,
+					inst.tex1Slot, inst.tex2Slot, pb.blas.vertAttrBase, inst.normalTexSlot
+				);
+			}
+		} else {
+			uint32_t attrBase = 0u;
+			const VkDeviceAddress blasAddr = rt.GetOrBuildModelBlas(
+				ctx,
+				cpuModelVerts.data(), static_cast<uint32_t>(mirroredVertCount),
+				cpuModelIndcs.data(), static_cast<uint32_t>(mirroredIndxCount),
+				traDataRef.data(), totalTraCount, transformsUploader.GetElemOffset(model),
+				model->indxStart, model->indxCount, &attrBase
+			);
+			if (blasAddr == 0)
+				continue;
+			const CMatrix44f m = obj->GetTransformMatrix(false);
+			float scale = (inst.effects[3] > 0.0f) ? inst.effects[3] : 1.0f;
+			float3 pos = m.GetPos();
+			if (item.featureKind == VK_FEATURE_TREE) {
+				if ((inst.flags & 0x40u) != 0u)
+					pos = m * (GetTreeSway(static_cast<float>(obj->id), static_cast<float>(gs->frameNum) + alpha) * scale);
+				const float tree = static_cast<float>(obj->id) * 0.01f;
+				scale *= (tree - std::floor(tree)) * 0.2f + 0.9f; // ApplyTreeVariation in vk_common.glsl
+			}
+			const float mat3x4[12] = {
+				m.m[0] * scale, m.m[4] * scale, m.m[8] * scale,  pos.x,
+				m.m[1] * scale, m.m[5] * scale, m.m[9] * scale,  pos.y,
+				m.m[2] * scale, m.m[6] * scale, m.m[10] * scale, pos.z,
+			};
+			rt.AddInstance(
+				blasAddr, mat3x4, rtAlb, 0.8f, 0.1f,
+				inst.tex1Slot, inst.tex2Slot, attrBase, inst.normalTexSlot, item.featureKind == VK_FEATURE_TREE
+			);
 		}
 	}
 }
@@ -5706,6 +7152,55 @@ void CVkRenderer::WriteComputeSet(
 	ctx.fn.vkUpdateDescriptorSets(ctx.device, 10, writes, 0, nullptr);
 }
 
+// The crystal lights of BAR's luaui/configs/DeferredLightsGL4config.lua
+const CVkRenderer::CrystalGlow& CVkRenderer::GetCrystalGlow(const FeatureDef* def)
+{
+	static constexpr std::string_view PREFIX = "pilha_crystal";
+	static constexpr struct { std::string_view name; float color[3]; float alpha; } COLORS[] = {
+		{ "",          { 0.78f, 0.46f, 0.94f }, 0.11f  },
+		{ "_violet",   { 0.8f,  0.5f,  0.95f }, 0.33f  },
+		{ "_blue",     { 0.1f,  0.2f,  0.9f  }, 0.33f  },
+		{ "_green",    { 0.1f,  0.8f,  0.1f  }, 0.15f  },
+		{ "_lime",     { 0.4f,  1.0f,  0.2f  }, 0.15f  },
+		{ "_obsidian", { 0.3f,  0.2f,  0.2f  }, 0.33f  },
+		{ "_quartz",   { 0.3f,  0.3f,  0.5f  }, 0.33f  },
+		{ "_orange",   { 1.0f,  0.5f,  0.0f  }, 0.11f  },
+		{ "_red",      { 1.0f,  0.2f,  0.2f  }, 0.067f },
+		{ "_teal",     { 0.0f,  1.0f,  1.0f  }, 0.15f  },
+		{ "_team",     { 1.0f,  1.0f,  1.0f  }, 0.15f  },
+	};
+	static const CrystalGlow noGlow{};
+	if (def == nullptr || def->id < 0)
+		return noGlow;
+	const size_t id = static_cast<size_t>(def->id);
+	if (id < crystalGlows.size() && crystalGlows[id].size > 0.0f)
+		return crystalGlows[id];
+
+	const std::string_view name = def->name;
+	if (name.size() <= PREFIX.size() || name.substr(0, PREFIX.size()) != PREFIX || name.back() < '1' || name.back() > '3')
+		return noGlow;
+	const std::string_view colorName = name.substr(PREFIX.size(), name.size() - PREFIX.size() - 1u);
+	for (const auto& c : COLORS) {
+		if (colorName != c.name)
+			continue;
+		if (id >= crystalGlows.size())
+			crystalGlows.resize(id + 1u);
+		CrystalGlow& glow = crystalGlows[id];
+		std::copy(std::begin(c.color), std::end(c.color), glow.color);
+		glow.intensity = c.alpha;
+		glow.size = static_cast<float>(name.back() - '0');
+		glow.pulseRate = (0.002f + 0.01f / glow.size) * math::TWOPI;
+		return glow;
+	}
+	return noGlow;
+}
+
+float CVkRenderer::GetCrystalPulse(const CrystalGlow& glow)
+{
+	const float simFrame = static_cast<float>(std::max(0, gs->frameNum)) + globalRendering->timeOffset;
+	return 0.8f + 0.2f * std::cos(simFrame * glow.pulseRate);
+}
+
 uint32_t CVkRenderer::GatherDynamicLights(uint32_t frameIdx, bool includeUnitLights, bool highRecoilLights, uint32_t* outSpotCount)
 {
 	if (outSpotCount != nullptr)
@@ -5723,7 +7218,7 @@ uint32_t CVkRenderer::GatherDynamicLights(uint32_t frameIdx, bool includeUnitLig
 
 	const float3 camPos = camera->GetPos();
 	const float rangeScale = includeUnitLights ? (highRecoilLights ? 0.95f : 0.85f) : 1.0f;
-	const float intScale   = includeUnitLights ? (highRecoilLights ? 0.65f : 0.48f) : 1.0f;
+	const float intScale   = includeUnitLights ? (highRecoilLights ? 0.65f : 0.48f) : 0.40f;
 
 	const auto addLight = [&](
 		const float3& posA, float radius, const float3& col, float intensity, float prioBoost,
@@ -6142,6 +7637,32 @@ uint32_t CVkRenderer::GatherDynamicLights(uint32_t frameIdx, bool includeUnitLig
 		}
 	}
 
+	// 4. Light of crystals on the ground around them (vk_model.frag adds their own glow)
+	if (includeUnitLights) {
+		// Maps can have thousands of features, so the crystals among them are only looked up now and then
+		if (frameCounter >= nextCrystalScanFrame) {
+			nextCrystalScanFrame = frameCounter + 60u;
+			crystalFeatures.clear();
+			for (const CFeature* f : CFeatureDrawer::GetUnsortedFeatures()) {
+				if (f != nullptr && GetFeatureKind(f->def) == VK_FEATURE_CRYSTAL)
+					crystalFeatures.emplace_back(f->id, f->def->id);
+			}
+		}
+		for (const auto& [featureID, featureDefID] : crystalFeatures) {
+			const CFeature* f = featureHandler.GetFeature(featureID);
+			if (f == nullptr || f->def == nullptr || f->def->id != featureDefID)
+				continue;
+			const CrystalGlow& glow = GetCrystalGlow(f->def);
+			// Well above the crystal, as a light inside it would be shadowed by it
+			const float height = std::max((glow.size + 1.5f) * 12.0f, (f->model != nullptr) ? f->model->maxs.y + 30.0f : 0.0f);
+			const float radius = std::max((glow.size + 0.2f) * 43.2f, height * 2.0f);
+			// Compensates for the steeper falloff compared to the widget
+			addLight(f->drawPos + float3(0.0f, height, 0.0f), radius,
+				float3(glow.color[0], glow.color[1], glow.color[2]), glow.intensity * 13.0f * GetCrystalPulse(glow), 0.5f,
+				float3(0.0f, 0.0f, 0.0f), 0.0f, 18.0f, 0.0f, 0.3f, 1.0f);
+		}
+	}
+
 	if (candidates.empty())
 		return 0u;
 
@@ -6357,17 +7878,18 @@ bool CVkRenderer::RenderFrameGenIntermediate()
 	const CMatrix44f& glProj  = camera->GetProjectionMatrix();
 	const CMatrix44f vkProjUnjit = BuildVulkanProjMatrix(glProj, 0.0f, 0.0f);
 	const CMatrix44f vpCurr = vkProjUnjit * viewMat;
-	const CMatrix44f invVpCurr = vpCurr.Invert();
+	const CMatrix44f invVpCurr = InvertPrecise(vpCurr);
 
 	CMatrix44f lastRealVp;
 	std::memcpy(&lastRealVp.m[0], prevViewProjMat, sizeof(prevViewProjMat));
-	const CMatrix44f invLastRealVp = lastRealVp.Invert();
+	const CMatrix44f invLastRealVp = InvertPrecise(lastRealVp);
 
 	VkFrameUBO fgUbo{};
 	CopyMat4(fgUbo.unjitteredViewProj, vpCurr);
-	CopyMat4(fgUbo.invViewProj, invVpCurr);
+	CopyMat4(fgUbo.invViewProj, ReprojectionMatrix(lastRealVp, vpCurr));
 	CopyMat4(fgUbo.prevViewProj, lastRealVp);
 	CopyMat4(fgUbo.viewProj, invLastRealVp);
+	std::memcpy(fgUbo.jitterParams, lastRealFrameUbo.jitterParams, sizeof(fgUbo.jitterParams));
 	std::memcpy(fgUbo.shadowViewProj, prevPrevViewProjMat, sizeof(prevPrevViewProjMat));
 	fgUbo.renderParams[0] = static_cast<float>(curRenderExtent.width);
 	fgUbo.renderParams[1] = static_cast<float>(curRenderExtent.height);
@@ -6536,16 +8058,21 @@ bool CVkRenderer::RenderWorld()
 	const int  effRecoilLights        = (wantPathTrace && recoilLightsConfig > 0) ? recoilLightsConfig : 0;
 	const bool gatherUnitLights     = wantPathTraceQuality || (effRecoilLights > 0);
 	const bool highRecoilLights       = (effRecoilLights >= 2);
+	const bool gatherLights         = wantPathTrace || wantRtxGi; // otherwise gfx_deferred_rendering_GL4.lua draws them like in OpenGL
 	const bool anyRtx               = wantPathTrace || wantRtxShadows || wantRtxGi;
-	const bool useShadowMap         = (qp.shadowMapSize > 0u) && !wantRtxShadows && !wantPathTrace;
-	const bool needShadowMapPass    = useShadowMap || (zeroGlMode && qp.shadowMapSize > 0u);
+	const bool wantShadowMap        = (qp.shadowMapSize > 0u) && (shadowHandler.shadowConfig > 0);
+	const bool useShadowMap         = wantShadowMap && !wantRtxShadows && !wantPathTrace;
+	const bool needShadowMapPass    = useShadowMap || (zeroGlMode && wantShadowMap);
+	// With ray traced shadows only the widgets read it
+	const uint32_t shadowMapSize    = std::clamp(static_cast<uint32_t>(shadowHandler.shadowMapSize), 1024u, useShadowMap ? qp.shadowMapSize : 2048u);
 	// Always allocate/store gNormal in Zero-GL mode so PreUnit/PostUnit un-jittered depth resolve can mask opaque models
 	const bool needAuxGbuf          = anyRtx || (activeDlss != DlssMode::Off) || effFrameGen || zeroGlMode;
 
+	const VkFormat colorFmt = GetSceneColorFormat(anyRtx || activeDlss != DlssMode::Off || effFrameGen || hdrActive);
 	if (!CreateRenderTargets(
-		renderExt, displayExt,
+		colorFmt, renderExt, displayExt,
 		anyRtx, (activeDlss != DlssMode::Off), effFrameGen, needAuxGbuf,
-		needShadowMapPass ? qp.shadowMapSize : 0u, qp.waterReflSize))
+		needShadowMapPass ? shadowMapSize : 0u, qp.waterReflSize))
 		return false;
 
 	// 2x Frame Generation cadence: alternate between full Vulkan render and ~0.25 ms compute interpolated frame!
@@ -6567,6 +8094,13 @@ bool CVkRenderer::RenderWorld()
 	ctx.fn.vkWaitForFences(ctx.device, 1, &slot.inFlight, VK_TRUE, UINT64_MAX);
 	ctx.fn.vkResetFences(ctx.device, 1, &slot.inFlight);
 	ctx.fn.vkResetCommandPool(ctx.device, slot.cmdPool, 0);
+	slot.cmdBuf = slot.cmdBufs[0];
+	slot.numFinishedCmdBufs = 0u;
+
+	overlaysInScene = !anyRtx && activeDlss == DlssMode::Off && !effFrameGen && !isSubViewport
+		&& curRenderExtent.width == winW && curRenderExtent.height == winH
+		&& sceneDepthFmt == screenDepthStencilFmt && gl4MapDepthCopyPipe != VK_NULL_HANDLE;
+	sceneStencilCleared = false;
 
 	// Ensure ground decal atlas is built once on the main thread before parallel gather
 	if (zeroGlMode && qp.maxDecals > 0u && !triedBuildDecalAtlas && groundDecals != nullptr && IGroundDecalDrawer::GetDrawDecals()
@@ -6579,6 +8113,8 @@ bool CVkRenderer::RenderWorld()
 	size_t particleVertCount = 0;
 	size_t particleIndxCount = 0;
 	size_t nanoInstCount = 0;
+	AABB nanoBounds;
+	particleBounds.Reset();
 	uint32_t numDynLights = 0u;
 	uint32_t numSpotLights = 0u;
 
@@ -6586,8 +8122,8 @@ bool CVkRenderer::RenderWorld()
 	const size_t maxPIndcs = std::min(static_cast<size_t>(MAX_PARTICLE_INDCS), qp.maxParticleIndcs);
 	const size_t maxNanos  = std::min(static_cast<size_t>(MAX_NANO_PARTICLES), qp.maxNanoParticles);
 
-	const bool wantAlphaParticles = (particleAtlasReady && particlePipe != VK_NULL_HANDLE && projectileDrawer != nullptr);
-	const bool wantNanoParticles  = (nanoPipe != VK_NULL_HANDLE);
+	const bool wantAlphaParticles = (particleAtlasReady && particlePipes[WATER_SIDE_BOTH] != VK_NULL_HANDLE && particleLayerPipe != VK_NULL_HANDLE && projectileDrawer != nullptr);
+	const bool wantNanoParticles  = (nanoPipes[WATER_SIDE_BOTH] != VK_NULL_HANDLE && particleLayerPipe != VK_NULL_HANDLE);
 	const bool wantDecals         = zeroGlMode && (qp.maxDecals > 0u) && (groundDecals != nullptr) && IGroundDecalDrawer::GetDrawDecals();
 	// Resolve decal bindless slots on the main thread before any worker fan-out so workers never read VkGLShim maps concurrently with LoadVfsTexture.
 	uint32_t decalBaseSlot = UINT32_MAX;
@@ -6605,161 +8141,152 @@ bool CVkRenderer::RenderWorld()
 	const auto& allFeatures = CFeatureDrawer::GetUnsortedFeatures();
 	const size_t totalSceneObjs = allUnits.size() + allFeatures.size();
 	const bool heavyDecals = wantDecals && (groundDecals->GetAllDecals().size() >= 128u);
-	// Avoid ThreadPool wakeup/futex latency on small scenes where sequential gather runs in <50 us;
-	// reserve parallel off-screen model culling for very large scenes (2048+ objects) so mid-size battles overlap
-	// dynamic lights/decals/nano via for_mt_background without paying an extra pre-cull barrier.
+	// Avoid ThreadPool wakeup/futex latency on small scenes where sequential gather runs in <50 us
 	const bool runParallelGather = ThreadPool::HasThreads() && !ThreadPool::IsInMultiThreadedSection()
 		&& (anyRtx || totalSceneObjs >= 256u || heavyDecals);
-	const bool useParallelModelCull = runParallelGather && (totalSceneObjs >= 2048u);
+	const uint32_t numParticleSlices = wantAlphaParticles ? projectileDrawer->BeginAlphaSlices() : 0u;
+	const size_t maxParticleQuads = std::min(maxPVerts / 4u, maxPIndcs / 6u);
 
-	if (useParallelModelCull) {
-		float cullPlanes[6][4];
-		const auto& camFrustum = camera->GetFrustum();
-		for (int p = 0; p < 6; ++p) {
-			cullPlanes[p][0] = camFrustum.planes[p].x;
-			cullPlanes[p][1] = camFrustum.planes[p].y;
-			cullPlanes[p][2] = camFrustum.planes[p].z;
-			cullPlanes[p][3] = camFrustum.planes[p].w;
-		}
-
-		static constexpr uint32_t MAX_U_SLICES = 8u;
-		static constexpr uint32_t MAX_F_SLICES = 4u;
-		static std::vector<const CUnit*>    unitSlices[MAX_U_SLICES];
-		static std::vector<const CFeature*> featSlices[MAX_F_SLICES];
-
-		const uint32_t numUSlices = allUnits.empty() ? 0u : std::min<uint32_t>(MAX_U_SLICES, static_cast<uint32_t>((allUnits.size() + 127u) / 128u));
-		const uint32_t numFSlices = allFeatures.empty() ? 0u : std::min<uint32_t>(MAX_F_SLICES, static_cast<uint32_t>((allFeatures.size() + 255u) / 256u));
-		const int totalJobs = 3 + static_cast<int>(numUSlices + numFSlices);
-		const int myAlly = gu->myAllyTeam;
-		const bool fullSpec = gu->spectatingFullView;
-
-		// Unified ThreadPool fan-out across all cores: nano + dynLights + decals + 8-wide AVX2 model/feature culling!
-		// (FillAlphaForVulkan runs on the main thread below because !mtDrawSafe projectiles invoke Lua DrawShield / immediate GL calls.)
-		for_mt(0, totalJobs, [&](int job) {
-			if (job == 0) {
-				if (wantNanoParticles) {
-					nanoInstCount = NanoParticles::CollectForVulkan(nanoInstBufs[fi].mapped, maxNanos);
-				}
-			} else if (job == 1) {
-				numDynLights = GatherDynamicLights(fi, gatherUnitLights, highRecoilLights, &numSpotLights);
-			} else if (job == 2) {
-				if (wantDecals && decalBaseSlot != UINT32_MAX) {
-					decalCount = GatherGroundDecals(fi, qp.maxDecals, decalBaseSlot, decalLayerSlots);
-				}
-			} else if (job < 3 + static_cast<int>(numUSlices)) {
-				const uint32_t si = static_cast<uint32_t>(job - 3);
-				const size_t begin = (allUnits.size() * si) / numUSlices;
-				const size_t end   = (allUnits.size() * (si + 1u)) / numUSlices;
-				auto& out = unitSlices[si];
-				out.clear();
-				const CUnit* candPtr[8];
-				float cx[8], cy[8], cz[8], rad[8];
-				uint32_t candN = 0u;
-				auto flushCands = [&]() {
-					if (candN == 0u) return;
-					for (uint32_t k = candN; k < 8u; ++k) { cx[k] = cx[0]; cy[k] = cy[0]; cz[k] = cz[0]; rad[k] = -1e9f; }
-					const uint32_t mask = RecoilSimd::CullSpheres8(cx, cy, cz, rad, cullPlanes);
-					for (uint32_t k = 0; k < candN; ++k) {
-						if ((mask & (1u << k)) != 0u)
-							out.push_back(candPtr[k]);
-					}
-					candN = 0u;
-				};
-				for (size_t i = begin; i < end; ++i) {
-					const CUnit* u = allUnits[i];
-					if (u == nullptr || u->model == nullptr)
-						continue;
-					const bool inMain = u->HasDrawFlag(DrawFlags::SO_OPAQUE_FLAG)
-						|| (zeroGlMode && u->HasDrawFlag(DrawFlags::SO_ALPHAF_FLAG));
-					if (inMain) {
-						out.push_back(u);
-						continue;
-					}
-					if (!needShadowCasters || u->noDraw || u->IsInVoid() || u->GetIsIcon())
-						continue;
-					if (!(u->losStatus[myAlly] & LOS_INLOS) && !fullSpec)
-						continue;
-					candPtr[candN] = u;
-					cx[candN] = u->drawMidPos.x;
-					cy[candN] = u->drawMidPos.y;
-					cz[candN] = u->drawMidPos.z;
-					rad[candN] = u->GetDrawRadius() + 900.0f;
-					if (++candN == 8u) flushCands();
-				}
-				flushCands();
-			} else {
-				const uint32_t si = static_cast<uint32_t>(job - 3 - static_cast<int>(numUSlices));
-				const size_t begin = (allFeatures.size() * si) / numFSlices;
-				const size_t end   = (allFeatures.size() * (si + 1u)) / numFSlices;
-				auto& out = featSlices[si];
-				out.clear();
-				const CFeature* candPtr[8];
-				float cx[8], cy[8], cz[8], rad[8];
-				uint32_t candN = 0u;
-				auto flushCands = [&]() {
-					if (candN == 0u) return;
-					for (uint32_t k = candN; k < 8u; ++k) { cx[k] = cx[0]; cy[k] = cy[0]; cz[k] = cz[0]; rad[k] = -1e9f; }
-					const uint32_t mask = RecoilSimd::CullSpheres8(cx, cy, cz, rad, cullPlanes);
-					for (uint32_t k = 0; k < candN; ++k) {
-						if ((mask & (1u << k)) != 0u)
-							out.push_back(candPtr[k]);
-					}
-					candN = 0u;
-				};
-				for (size_t i = begin; i < end; ++i) {
-					const CFeature* f = allFeatures[i];
-					if (f == nullptr || f->model == nullptr)
-						continue;
-					const bool inMain = f->HasDrawFlag(DrawFlags::SO_OPAQUE_FLAG)
-						|| (zeroGlMode && f->HasDrawFlag(DrawFlags::SO_ALPHAF_FLAG));
-					if (inMain) {
-						out.push_back(f);
-						continue;
-					}
-					if (!needShadowCasters || f->noDraw || f->IsInVoid() || f->drawAlpha <= 0.01f || f->GetDrawRadius() < 35.0f)
-						continue;
-					if (!gu->spectatingFullView && !f->IsInLosForAllyTeam(gu->myAllyTeam))
-						continue;
-					candPtr[candN] = f;
-					cx[candN] = f->drawMidPos.x;
-					cy[candN] = f->drawMidPos.y;
-					cz[candN] = f->drawMidPos.z;
-					rad[candN] = f->GetDrawRadius() + 900.0f;
-					if (++candN == 8u) flushCands();
-				}
-				flushCands();
-			}
-		});
-		GatherVisibleModels(fi, anyRtx, needShadowCasters, unitSlices, numUSlices, featSlices, numFSlices);
-	} else if (runParallelGather) {
-		auto bgGather = for_mt_background(0, 3, [&](int job) {
-			if (job == 0 && wantNanoParticles) {
-				nanoInstCount = NanoParticles::CollectForVulkan(nanoInstBufs[fi].mapped, maxNanos);
-			} else if (job == 1) {
-				numDynLights = GatherDynamicLights(fi, gatherUnitLights, highRecoilLights, &numSpotLights);
-			} else if (job == 2 && wantDecals && decalBaseSlot != UINT32_MAX) {
-				decalCount = GatherGroundDecals(fi, qp.maxDecals, decalBaseSlot, decalLayerSlots);
-			}
-		});
-		GatherVisibleModels(fi, anyRtx, needShadowCasters);
-		wait_for_mt_background(bgGather);
-	} else {
-		GatherVisibleModels(fi, anyRtx, needShadowCasters);
-		if (wantDecals && decalBaseSlot != UINT32_MAX)
-			decalCount = GatherGroundDecals(fi, qp.maxDecals, decalBaseSlot, decalLayerSlots);
-		numDynLights = GatherDynamicLights(fi, gatherUnitLights, highRecoilLights, &numSpotLights);
-		if (wantNanoParticles) {
-			nanoInstCount = NanoParticles::CollectForVulkan(nanoInstBufs[fi].mapped, maxNanos);
-		}
+	float cullPlanes[6][4];
+	for (int p = 0; p < 6; ++p) {
+		const auto& plane = camera->GetFrustum().planes[p];
+		cullPlanes[p][0] = plane.x;
+		cullPlanes[p][1] = plane.y;
+		cullPlanes[p][2] = plane.z;
+		cullPlanes[p][3] = plane.w;
 	}
 
-	// Run alpha particle fill on the main thread (internally multithreads mtDrawSafe particles while
-	// keeping !mtDrawSafe ShieldSegmentProjectile DrawShield Lua callins and CTracerProjectile GL calls safe).
-	if (wantAlphaParticles) {
-		projectileDrawer->FillAlphaForVulkan(
-			particleVertBufs[fi].mapped, maxPVerts, particleVertCount,
-			static_cast<uint32_t*>(particleIndxBufs[fi].mapped), maxPIndcs, particleIndxCount
-		);
+	static constexpr uint32_t MAX_U_SLICES = 8u;
+	static constexpr uint32_t MAX_F_SLICES = 4u;
+	static std::vector<VisibleModel> unitSlices[MAX_U_SLICES];
+	static std::vector<VisibleModel> featSlices[MAX_F_SLICES];
+	const uint32_t numUSlices = runParallelGather ? std::min<uint32_t>(MAX_U_SLICES, static_cast<uint32_t>((allUnits.size() + 127u) / 128u)) : 1u;
+	const uint32_t numFSlices = runParallelGather ? std::min<uint32_t>(MAX_F_SLICES, static_cast<uint32_t>((allFeatures.size() + 255u) / 256u)) : 1u;
+
+	// The objects in view, then nearby off-screen shadow casters (not tiny pebbles/rocks that never cast visible shadows)
+	const auto collectVisible = [&](const auto& objects, uint32_t slice, uint32_t numSlices, std::vector<VisibleModel>& out, const auto& getDef, const auto& isTranslucent, const auto& castsShadow) {
+		out.clear();
+		const std::remove_pointer_t<std::remove_cvref_t<decltype(objects[0])>>* cands[8];
+		float cx[8], cy[8], cz[8], rad[8];
+		uint32_t candN = 0u;
+		const auto addModel = [&](const auto* o, bool inMainView) {
+			const size_t srcTransform = transformsUploader.GetElemOffset(o);
+			if (srcTransform != TransformsMemStorage::INVALID_INDEX)
+				out.push_back(VisibleModel{ o, o->model, getDef(o), srcTransform, inMainView, isTranslucent(o) });
+		};
+		const auto flushCands = [&]() {
+			if (candN == 0u) return;
+			for (uint32_t k = candN; k < 8u; ++k) { cx[k] = cx[0]; cy[k] = cy[0]; cz[k] = cz[0]; rad[k] = -1e9f; }
+			const uint32_t mask = RecoilSimd::CullSpheres8(cx, cy, cz, rad, cullPlanes);
+			for (uint32_t k = 0; k < candN; ++k) {
+				const auto* o = cands[k];
+				// What is on screen without a draw flag was culled by the engine
+				if ((mask & (1u << k)) != 0u && !camera->InView(o->drawMidPos, o->GetDrawRadius()))
+					addModel(o, false);
+			}
+			candN = 0u;
+		};
+		const size_t end = (objects.size() * (slice + 1u)) / numSlices;
+		for (size_t i = (objects.size() * slice) / numSlices; i < end; ++i) {
+			const auto* o = objects[i];
+			if (o == nullptr || o->model == nullptr)
+				continue;
+			// Zero-GL has no legacy alpha pass, so fading (alpha-flagged) objects are drawn natively as opaque
+			if (o->HasDrawFlag(DrawFlags::SO_OPAQUE_FLAG) || (zeroGlMode && o->HasDrawFlag(DrawFlags::SO_ALPHAF_FLAG))) {
+				addModel(o, true);
+				continue;
+			}
+			if (!needShadowCasters || o->noDraw || o->IsInVoid() || !castsShadow(o))
+				continue;
+			cands[candN] = o;
+			cx[candN] = o->drawMidPos.x;
+			cy[candN] = o->drawMidPos.y;
+			cz[candN] = o->drawMidPos.z;
+			rad[candN] = o->GetDrawRadius() + 900.0f;
+			if (++candN == 8u) flushCands();
+		}
+		flushCands();
+	};
+	const auto collectUnits = [&](uint32_t slice) {
+		collectVisible(allUnits, slice, numUSlices, unitSlices[slice],
+			[](const CUnit* u) { return u->unitDef; },
+			[](const CUnit* u) { return IsUnderConstruction(u) || GetCloakedness(u) > 0.0f; },
+			// Zoomed-out icon units stop updating GPU transforms (UnitDrawerData.cpp:435) — never draw stale meshes!
+			[](const CUnit* u) { return !u->GetIsIcon() && (gu->spectatingFullView || (u->losStatus[gu->myAllyTeam] & LOS_INLOS) != 0); });
+	};
+	const auto collectFeatures = [&](uint32_t slice) {
+		collectVisible(allFeatures, slice, numFSlices, featSlices[slice],
+			[](const CFeature* f) { return f->def; },
+			[](const CFeature*) { return false; },
+			[](const CFeature* f) { return f->drawAlpha > 0.01f && f->GetDrawRadius() >= 35.0f && (gu->spectatingFullView || f->IsInLosForAllyTeam(gu->myAllyTeam)); });
+	};
+
+	const int firstUnitJob = 3;
+	const int firstFeatureJob = firstUnitJob + static_cast<int>(numUSlices);
+	const int firstParticleJob = firstFeatureJob + static_cast<int>(numFSlices);
+	const int numGatherJobs = firstParticleJob + static_cast<int>(numParticleSlices);
+	const auto gatherJob = [&](int job) {
+		if (job == 0) {
+			if (wantNanoParticles)
+				nanoInstCount = NanoParticles::CollectForVulkan(nanoInstBufs[fi].mapped, maxNanos, nanoBounds);
+		} else if (job == 1) {
+			numDynLights = gatherLights ? GatherDynamicLights(fi, gatherUnitLights, highRecoilLights, &numSpotLights) : 0u;
+		} else if (job == 2) {
+			if (wantDecals && decalBaseSlot != UINT32_MAX)
+				decalCount = GatherGroundDecals(fi, qp.maxDecals, decalBaseSlot, decalLayerSlots);
+		} else if (job < firstFeatureJob) {
+			collectUnits(static_cast<uint32_t>(job - firstUnitJob));
+		} else if (job < firstParticleJob) {
+			collectFeatures(static_cast<uint32_t>(job - firstFeatureJob));
+		} else {
+			projectileDrawer->CollectAlphaSlice(static_cast<uint32_t>(job - firstParticleJob), numParticleSlices);
+		}
+	};
+	int numParticleChunks = 0;
+	const auto prepareParticles = [&](int) {
+		numParticleChunks = projectileDrawer->PrepareAlphaChunks(numParticleSlices, maxParticleQuads);
+	};
+	int numModelBlocks = 0;
+	const int numTransformCopies = PrepareTransformCopies(fi);
+	const auto fillJob = [&](int job) {
+		if (job < numTransformCopies)
+			FillTransformCopy(fi, job);
+		else if (job < numTransformCopies + numModelBlocks)
+			FillModelItems(fi, job - numTransformCopies);
+		else
+			projectileDrawer->FillAlphaChunk(job - numTransformCopies - numModelBlocks, true);
+	};
+	// The workers fill the buffers while this thread records the passes before the particles
+	std::shared_ptr<ITaskGroup> fillTask;
+	const auto waitForFillJobs = [&fillTask]() {
+		if (fillTask != nullptr)
+			wait_for_mt_background(std::exchange(fillTask, nullptr));
+	};
+	if (runParallelGather) {
+		for_mt(0, numGatherJobs, gatherJob);
+		// Sort the particles on a worker while this thread sorts the models into draw batches
+		auto bgParticles = for_mt_background(0, wantAlphaParticles ? 1 : 0, prepareParticles);
+		numModelBlocks = GatherVisibleModels(unitSlices, numUSlices, featSlices, numFSlices, fi);
+		if (wantAlphaParticles) {
+			wait_for_mt_background(bgParticles);
+			projectileDrawer->ReserveFillBuffers();
+		}
+		fillTask = for_mt_background(0, numTransformCopies + numModelBlocks + numParticleChunks, fillJob);
+	} else {
+		for (int job = 0; job < numGatherJobs; ++job)
+			gatherJob(job);
+		numModelBlocks = GatherVisibleModels(unitSlices, numUSlices, featSlices, numFSlices, fi);
+		if (wantAlphaParticles) {
+			prepareParticles(0);
+			projectileDrawer->ReserveFillBuffers();
+		}
+		for (int job = 0; job < numTransformCopies + numModelBlocks + numParticleChunks; ++job)
+			fillJob(job);
+	}
+	if (anyRtx) {
+		waitForFillJobs();
+		rt.BeginFrameInstances(0.36f, 0.35f, 0.30f);
+		AddModelItemsToTlas();
 	}
 
 	const size_t groundFlashIndxCount = GatherGroundFlashes(fi);
@@ -6776,17 +8303,17 @@ bool CVkRenderer::RenderWorld()
 	const CMatrix44f vpUnjit = vkProjUnjit * viewMat;
 	const CMatrix44f vpJit   = vkProjJit * viewMat;
 	// gDepth is rasterized with vpJit, so unprojecting ray origins must invert vpJit to avoid Halton jitter shake
-	const CMatrix44f invVp   = vpJit.Invert();
+	const CMatrix44f invVp   = InvertPrecise(vpJit);
 
 	const auto& sky = ISky::GetSky();
 	const float4 sunDir4 = (sky != nullptr && sky->GetLight() != nullptr)
 		? sky->GetLight()->GetLightDir()
 		: float4(0.4f, 0.8f, 0.4f, 1.0f);
 	const float3 sunDir3 = float3(sunDir4.x, sunDir4.y, sunDir4.z).SafeNormalize();
-	const float midGroundH = 0.5f * (readMap->GetCurrMinHeight() + readMap->GetCurrMaxHeight());
 	const bool renderShadowThisFrame = needShadowMapPass && (!qp.shadowEvery2ndFrame || !shadowMapValid || ((frameCounter & 1u) == 0u));
 	const uint32_t activeShadowSize = std::max(1u, curShadowMapSize);
-	const CMatrix44f shadowVP = BuildShadowViewProj(camera->GetPos(), camera->GetDir(), sunDir3, midGroundH, activeShadowSize);
+	const ShadowFit shadowFit = FitShadowMap(camera, sunDir3, activeShadowSize);
+	const CMatrix44f& shadowVP = shadowFit.viewProj;
 
 	// Populate FrameUBO
 	VkFrameUBO ubo{};
@@ -6846,8 +8373,13 @@ bool CVkRenderer::RenderWorld()
 	ubo.sunSpecularModel[2] = sunLighting->modelSpecularColor.z;
 	ubo.sunSpecularModel[3] = hasPrevFrame ? prevFrameTimeOffset : globalRendering->timeOffset;
 
-	const bool drawWater = globalRendering->drawWater && readMap->HasVisibleWater();
-	const bool hasInfoTex = (infoTextureHandler != nullptr && infoTextureHandler->IsEnabled() && infoTexSupported && infoTexSlot != UINT32_MAX);
+	const bool drawWater = globalRendering->drawWater && readMap->HasVisibleWater() && MayWaterBeOnScreen();
+	waterDrawnLastRender = drawWater;
+	// "$info": the overlay CInfoTextureCombiner draws for the active mode (LOS, metal, height, path, Lua shaders)
+	const uint32_t infoTexSlot = (infoTextureHandler != nullptr && infoTextureHandler->IsEnabled())
+		? VkGLShim::GetBindlessSlot(infoTextureHandler->GetCurrentInfoTexture(), UINT32_MAX)
+		: UINT32_MAX;
+	const bool hasInfoTex = (infoTexSlot != UINT32_MAX) && (infoTexSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT);
 
 	if (sky != nullptr) {
 		ubo.skyColor[0] = sky->skyColor.x; ubo.skyColor[1] = sky->skyColor.y; ubo.skyColor[2] = sky->skyColor.z;
@@ -6864,7 +8396,31 @@ bool CVkRenderer::RenderWorld()
 		ubo.fogParams[1] = fogE;
 		ubo.fogParams[2] = 1.0f / std::max(1.0f, fogE - fogS);
 		ubo.fogParams[3] = sky->cloudDensity;
+
+		const uint32_t skyBoxSlot = VkGLShim::GetBindlessSlot(sky->GetSkyBoxTexture(), 0u);
+		const float4& skyAxisAngle = sky->GetSkyAxisAngle();
+		CMatrix44f skyBoxMat;
+		skyBoxMat.Rotate(skyAxisAngle.w, float3{ skyAxisAngle.x, skyAxisAngle.y, skyAxisAngle.z });
+		for (int i = 0; i < 3; ++i) {
+			for (int j = 0; j < 3; ++j)
+				ubo.skyBoxRot[i][j] = skyBoxMat.m[i * 4 + j];
+		}
+		ubo.skyBoxRot[0][3] = static_cast<float>(skyBoxSlot);
+		ubo.skyBoxRot[1][3] = (skyBoxSlot < VkTextureCache::FIRST_DYNAMIC_SLOT) ? 0.0f : (sky->IsSkyBoxFlat() ? 2.0f : 1.0f);
+		ubo.skyBoxRot[2][3] = sky->GetLight()->GetLightDir().w;
+		ubo.skyPlaneColor[0] = waterRendering->planeColor.x;
+		ubo.skyPlaneColor[1] = waterRendering->planeColor.y;
+		ubo.skyPlaneColor[2] = waterRendering->planeColor.z;
+		ubo.skyPlaneColor[3] = (waterRendering->hasWaterPlane && !globalRendering->drawDebugCubeMap) ? 1.0f : 0.0f;
+		ubo.skyCloudColor[0] = sky->cloudColor.x;
+		ubo.skyCloudColor[1] = sky->cloudColor.y;
+		ubo.skyCloudColor[2] = sky->cloudColor.z;
+		ubo.skyCloudColor[3] = (static_cast<float>(gs->frameNum) + globalRendering->timeOffset) * 0.005f;
 	}
+	ubo.voidParams[0] = mapRendering->voidGround ? 1.0f : 0.0f;
+	ubo.voidParams[1] = mapRendering->voidWater ? 1.0f : 0.0f;
+	ubo.voidParams[2] = mapInfo->map.voidAlphaMin;
+	ubo.voidParams[3] = static_cast<float>(damageNoiseSlot);
 
 	ubo.waterBaseColor[0] = waterRendering->baseColor.x;
 	ubo.waterBaseColor[1] = waterRendering->baseColor.y;
@@ -6905,6 +8461,12 @@ bool CVkRenderer::RenderWorld()
 	ubo.jitterParams[3] = static_cast<float>(terrainFallbackPatchesX);
 
 	uint32_t flags = 0;
+	uint32_t widgetGbufferOutputs = 0u;
+	for (uint32_t i = 0; HasWidgetGbuffer() && i < WIDGET_GBUFFER_COUNT; ++i) {
+		if (frameCounter - widgetGbufferUseFrame[i] <= 2u)
+			widgetGbufferOutputs |= 1u << i;
+	}
+	if (widgetGbufferOutputs != 0u && !anyRtx) flags |= VK_FLAG_WIDGET_GBUFFER;
 	if (wantRtxShadows)       flags |= VK_FLAG_RTX_SHADOWS;
 	if (wantRtxGi)            flags |= VK_FLAG_RTX_GI;
 	if (wantPathTrace)        flags |= VK_FLAG_RTX_PATHTRACING;
@@ -6914,11 +8476,12 @@ bool CVkRenderer::RenderWorld()
 	if (useShadowMap)         flags |= VK_FLAG_USE_SHADOWMAP;
 	if (anyRtx)               flags |= VK_FLAG_HAS_TLAS;
 	if (activeDlss != DlssMode::Off) flags |= VK_FLAG_DLSS_ACTIVE;
+	renderedJittered = (activeDlss != DlssMode::Off);
 	if (effFrameGen)          flags |= VK_FLAG_FRAMEGEN_ACTIVE;
 	if (hasPrevFrame)         flags |= VK_FLAG_HISTORY_VALID;
 	if (hasSplatTextures)     flags |= VK_FLAG_HAS_SPLAT;
-	if (qp.terrainNormalsAndSpec && hasSpecularTexture) flags |= VK_FLAG_HAS_SPECULAR_MAP;
-	if (qp.terrainNormalsAndSpec && hasNormalsTexture)  flags |= VK_FLAG_HAS_NORMALS_MAP;
+	if (hasSpecularTexture) flags |= VK_FLAG_HAS_SPECULAR_MAP;
+	if (qp.terrainNormals && hasNormalsTexture)  flags |= VK_FLAG_HAS_NORMALS_MAP;
 	if (neuralTexModeConfig > 0) flags |= VK_FLAG_NEURAL_TEXTURES;
 	if (qp.terrainFullDetail && hasBlendNormalsTexture)  flags |= VK_FLAG_HAS_BLEND_NORMALS;
 	if (qp.terrainFullDetail && hasSplatNormalTextures)  flags |= VK_FLAG_HAS_SPLAT_NORMALS;
@@ -6931,24 +8494,8 @@ bool CVkRenderer::RenderWorld()
 	if (qualityConfig == 0)       flags |= VK_FLAG_SKIP_FXAA;
 	if (activeDlss != DlssMode::Off && dlss.IsNgxActive()) flags |= VK_FLAG_NGX_DLSS;
 	if (hdrActive)                flags |= VK_FLAG_HDR_OUTPUT;
-
-	// Live scalar LOS texture slot for water FoW when no map infoTex overlay is active
-	uint32_t resolvedLosSlot = VkTextureCache::FALLBACK_WHITE;
-	if (!hasInfoTex && infoTextureHandler != nullptr && losHandler != nullptr && gu != nullptr) {
-		const int allyTeam = std::clamp(gu->myAllyTeam, 0, MAX_TEAMS - 1);
-		if (!gu->spectatingFullView && !losHandler->GetGlobalLOS(allyTeam)) {
-			if (CInfoTexture* losIt = infoTextureHandler->GetInfoTexture("los")) {
-				const GLuint losTexId = losIt->GetTexture();
-				if (losTexId != 0) {
-					const uint32_t slot = VkGLShim::GetBindlessSlot(losTexId, UINT32_MAX);
-					if (slot >= VkTextureCache::FIRST_DYNAMIC_SLOT && slot < texCache.slots.size()) {
-						resolvedLosSlot = slot;
-						flags |= VK_FLAG_HAS_LOS_TEX;
-					}
-				}
-			}
-		}
-	}
+	if (!anyRtx && !hdrActive)    flags |= VK_FLAG_CLAMP_OUTPUT;
+	if (frameCounter - widgetSharpenFrame <= 2u) flags |= VK_FLAG_WIDGET_SHARPEN;
 
 	// Freeze RT Monte-Carlo frame seed when paused with an unchanged camera so 1-SPP DLSS-RR converges cleanly
 	bool camUnchanged = hasPrevFrame;
@@ -6983,9 +8530,7 @@ bool CVkRenderer::RenderWorld()
 
 	ubo.mapTexSlots1[0] = splatDistrTexSlot;
 	ubo.mapTexSlots1[1] = splatDetailTexSlot;
-	ubo.mapTexSlots1[2] = hasInfoTex
-		? infoTexSlot
-		: resolvedLosSlot;
+	ubo.mapTexSlots1[2] = hasInfoTex ? infoTexSlot : VkTextureCache::FALLBACK_WHITE;
 	ubo.mapTexSlots1[3] = static_cast<uint32_t>(squareTexSlots.size());
 
 	ubo.mapTexSlots2[0] = splatNormalTexSlots[0];
@@ -7129,24 +8674,16 @@ bool CVkRenderer::RenderWorld()
 	if (bwBlurRefl)     waterFlags |= (1u << 3);
 	if (bwEndlessOcean) waterFlags |= (1u << 4);
 
-	// Tight CPU shadow-frustum patch bounds for 2x-LOD terrain shadow pass (cuts off-frustum shadow vertices by ~15-25x!)
-	const uint32_t totalShPatchesX = std::max(1u, (static_cast<uint32_t>(std::max(1, mapDims.mapx)) + 31u) / 32u);
-	const uint32_t totalShPatchesZ = std::max(1u, (static_cast<uint32_t>(std::max(1, mapDims.mapy)) + 31u) / 32u);
-	const float downYSh = std::min(camera->GetDir().y, -0.15f);
-	const float groundDistSh = std::clamp((midGroundH - camPos.y) / downYSh, 350.0f, 4500.0f);
-	const float3 shTarget = camPos + camera->GetDir() * groundDistSh;
-	const float shHalf = std::clamp(groundDistSh * 1.05f, 850.0f, 2600.0f);
-	const float shPad = shHalf * 1.55f + 512.0f;
-	const float patchWorld = 32.0f * static_cast<float>(SQUARE_SIZE);
-	// Sweep shadow patch bounds up-sun so tall cliffs/hills off-screen sunward cast accurate shadows on grass
-	const float shMinX = std::min(shTarget.x - shPad, shTarget.x - shPad + sunDir3.x * 3200.0f);
-	const float shMaxX = std::max(shTarget.x + shPad, shTarget.x + shPad + sunDir3.x * 3200.0f);
-	const float shMinZ = std::min(shTarget.z - shPad, shTarget.z - shPad + sunDir3.z * 3200.0f);
-	const float shMaxZ = std::max(shTarget.z + shPad, shTarget.z + shPad + sunDir3.z * 3200.0f);
-	const uint32_t shMinPX = static_cast<uint32_t>(std::clamp(static_cast<int>(std::floor(shMinX / patchWorld)), 0, static_cast<int>(totalShPatchesX - 1u)));
-	const uint32_t shMaxPX = static_cast<uint32_t>(std::clamp(static_cast<int>(std::floor(shMaxX / patchWorld)), 0, static_cast<int>(totalShPatchesX - 1u)));
-	const uint32_t shMinPZ = static_cast<uint32_t>(std::clamp(static_cast<int>(std::floor(shMinZ / patchWorld)), 0, static_cast<int>(totalShPatchesZ - 1u)));
-	const uint32_t shMaxPZ = static_cast<uint32_t>(std::clamp(static_cast<int>(std::floor(shMaxZ / patchWorld)), 0, static_cast<int>(totalShPatchesZ - 1u)));
+	// The patches of the terrain shadow pass. Their quads grow with the shadow map's texels.
+	const uint32_t shLod = (shadowFit.texelSize < 1.5f) ? 0u : ((shadowFit.texelSize < 3.0f) ? 1u : 2u);
+	const uint32_t shPatchSquares = 32u << shLod;
+	const float invShPatchSize = 1.0f / static_cast<float>(shPatchSquares * SQUARE_SIZE);
+	const int lastShPatchX = (std::max(1, mapDims.mapx) - 1) / static_cast<int>(shPatchSquares);
+	const int lastShPatchZ = (std::max(1, mapDims.mapy) - 1) / static_cast<int>(shPatchSquares);
+	const uint32_t shMinPX = std::clamp(static_cast<int>(shadowFit.casterMins.x * invShPatchSize), 0, lastShPatchX);
+	const uint32_t shMaxPX = std::clamp(static_cast<int>(shadowFit.casterMaxs.x * invShPatchSize), 0, lastShPatchX);
+	const uint32_t shMinPZ = std::clamp(static_cast<int>(shadowFit.casterMins.y * invShPatchSize), 0, lastShPatchZ);
+	const uint32_t shMaxPZ = std::clamp(static_cast<int>(shadowFit.casterMaxs.y * invShPatchSize), 0, lastShPatchZ);
 	const uint32_t shCountX = (shMaxPX - shMinPX) + 1u;
 	const uint32_t shCountZ = (shMaxPZ - shMinPZ) + 1u;
 
@@ -7204,7 +8741,12 @@ bool CVkRenderer::RenderWorld()
 		outDrawCount = cntX * cntZ;
 	};
 
-	const bool useFallbackTerrCpuCull = (terrainMeshPipe == VK_NULL_HANDLE || ctx.fn.vkCmdDrawMeshTasksEXT == nullptr);
+	// The seabed of a map with void water isn't drawn, so there is nothing left of one that is all below sea level
+	const bool drawGround = globalRendering->drawGround && !readMap->HasOnlyVoidWater();
+	const bool terrainHasHoles = mapRendering->voidGround || mapRendering->voidWater;
+	const bool needFullGbuf = anyRtx || (activeDlss != DlssMode::Off) || effFrameGen;
+	const bool plainSurfaces = !needFullGbuf && (static_cast<NeuralTexMode>(neuralTexModeConfig) == NeuralTexMode::Off);
+	const bool useFallbackTerrCpuCull = (terrainMeshPipes[0][terrainHasHoles][plainSurfaces] == VK_NULL_HANDLE || ctx.fn.vkCmdDrawMeshTasksEXT == nullptr);
 	uint32_t mainTerrPacked = (fallbackLodStep << 24u);
 	uint32_t mainTerrDrawCount = terrainFallbackPatchesX * terrainFallbackPatchesZ;
 	if (useFallbackTerrCpuCull) {
@@ -7271,12 +8813,22 @@ bool CVkRenderer::RenderWorld()
 	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	ctx.fn.vkBeginCommandBuffer(cmd, &bi);
 
+	RecordTransformCopies(cmd, fi);
+
 	const bool activeDlssRr = wantDlssRr && dlss.EnsureFeatureRR(ctx, cmd, curRenderExtent, curDisplayExtent, activeDlss);
 	if (activeDlssRr) {
 		ubo.featureFlags[0] |= VK_FLAG_DLSS_RR_ACTIVE;
 	} else {
 		ubo.featureFlags[0] &= ~VK_FLAG_DLSS_RR_ACTIVE;
 	}
+	// How many particles cast a shadow in this frame is known when their geometry is ready
+	const bool renderSmokeShadow = renderShadowThisFrame && wantAlphaParticles && (smokeShadowSlot != 0u) && (smokeShadowIndxCount > 0u);
+	if (renderShadowThisFrame)
+		smokeShadowValid = renderSmokeShadow;
+	ubo.smokeShadow[0] = smokeShadowValid ? smokeShadowSlot : 0u;
+	ubo.smokeShadow[1] = (shadowHandler.shadowColorMode > 0) ? 0u : 1u;
+	std::memcpy(&ubo.smokeShadow[2], &particleVertBufs[fi].deviceAddress, sizeof(VkDeviceAddress));
+
 	std::memcpy(uboBufs[fi].mapped, &ubo, sizeof(VkFrameUBO));
 	lastRealFrameUbo = ubo;
 	hasLastRealFrameUbo = true;
@@ -7317,21 +8869,52 @@ bool CVkRenderer::RenderWorld()
 
 		ctx.fn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, scenePipeLayout, 0, 2, sceneBind, 0, nullptr);
 
-		// Render frustum-bounded 2x-LOD terrain into shadow map (~25x fewer vertices than full-map!)
-		if (globalRendering->drawGround && terrainShadowPipe != VK_NULL_HANDLE) {
+		if (drawGround && terrainShadowPipe != VK_NULL_HANDLE) {
 			ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, terrainShadowPipe);
-			const uint32_t vertsPerPatch = 16u * 16u * 6u;
-			ctx.fn.vkCmdDraw(cmd, vertsPerPatch, shCountX * shCountZ, 0, 0);
+			ctx.fn.vkCmdBindIndexBuffer(cmd, terrainPatchIndxBuf.buffer, 0, VK_INDEX_TYPE_UINT16);
+			// Of each row the patches from the first to the last that may be in the shadow map
+			CMatrix44f shadowVp;
+			std::memcpy(&shadowVp.m[0], ubo.shadowViewProj, sizeof(ubo.shadowViewProj));
+			const float patchSize = static_cast<float>(shPatchSquares * SQUARE_SIZE);
+			const auto isPatchInShadowMap = [&](uint32_t px, uint32_t pz) {
+				uint32_t outside = ~0u;
+				for (uint32_t corner = 0u; corner < 8u; ++corner) {
+					const float4 clip = shadowVp * float4(
+						static_cast<float>(shMinPX + px + (corner & 1u)) * patchSize,
+						ubo.heightBounds[(corner >> 1u) & 1u],
+						static_cast<float>(shMinPZ + pz + (corner >> 2u)) * patchSize, 1.0f);
+					outside &= GetOutsideMask(clip.x, clip.y, clip.w);
+				}
+				return outside == 0u;
+			};
+			for (uint32_t pz = 0u; pz < shCountZ; ++pz) {
+				uint32_t first = 0u, last = shCountX;
+				while (first < last && !isPatchInShadowMap(first, pz))
+					++first;
+				while (last > first && !isPatchInShadowMap(last - 1u, pz))
+					--last;
+				if (last > first)
+					ctx.fn.vkCmdDrawIndexed(cmd, 16u * 16u * 6u, last - first, 0, 0, (shLod << 24u) | (pz * shCountX + first));
+			}
 		}
 
-		// Render ALL opaque units & features into shadow map (skip transparent under-construction meshes)!
-		const uint32_t shadowCmdCount = std::min(buildIndirectCmdStart, static_cast<uint32_t>(cpuIndirectCmds.size()));
-		if (shadowCmdCount > 0u && modelVertBuf.buffer != VK_NULL_HANDLE) {
+		// Units and features; vk_shadow.vert leaves out the translucent units that cast no shadow
+		const uint32_t totalCmds = static_cast<uint32_t>(cpuIndirectCmds.size());
+		const uint32_t treeEnd = std::min(buildIndirectCmdStart, totalCmds);
+		const uint32_t treeStart = std::min(treeIndirectCmdStart, treeEnd);
+		if (totalCmds > 0u && modelVertBuf.buffer != VK_NULL_HANDLE) {
 			VkDeviceSize zeroOff = 0;
 			ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipe);
 			ctx.fn.vkCmdBindVertexBuffers(cmd, 0, 1, &modelVertBuf.buffer, &zeroOff);
 			ctx.fn.vkCmdBindIndexBuffer(cmd, modelIndxBuf.buffer, 0, VK_INDEX_TYPE_UINT32);
-			RecordDrawModelsIndirect(ctx, cmd, indirectBufs[fi].buffer, shadowCmdCount);
+			if (treeStart > 0u)
+				RecordDrawModelsIndirect(ctx, cmd, indirectBufs[fi].buffer, treeStart);
+			if (totalCmds > treeEnd)
+				RecordDrawModelsIndirect(ctx, cmd, indirectBufs[fi].buffer, totalCmds - treeEnd, treeEnd);
+			if (treeEnd > treeStart) {
+				ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowCutoutPipe);
+				RecordDrawModelsIndirect(ctx, cmd, indirectBufs[fi].buffer, treeEnd - treeStart, treeStart);
+			}
 		}
 		ctx.fn.vkCmdEndRendering(cmd);
 
@@ -7339,6 +8922,9 @@ bool CVkRenderer::RenderWorld()
 			VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
 			VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
 			VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+		if (renderSmokeShadow)
+			RecordSmokeShadow(cmd, fi, sceneBind);
 	}
 	if (anyRtx) {
 		if (terrainBlasBuilt && terrainBlasDirty
@@ -7410,32 +8996,38 @@ bool CVkRenderer::RenderWorld()
 		ctx.fn.vkCmdDraw(cmd, 3, 1, 0, 0);
 
 		// Terrain reflection (matches OpenGL BumpWater.cpp:1042: only render terrain in reflection when BumpWaterReflection >= 2!)
-		if (globalRendering->drawGround && bwReflection >= 2) {
-			if (terrainMeshPipe1 != VK_NULL_HANDLE && ctx.fn.vkCmdDrawMeshTasksEXT != nullptr) {
+		if (drawGround && bwReflection >= 2) {
+			const VkPipeline reflMeshPipe = terrainMeshPipes[1][terrainHasHoles][plainSurfaces];
+			if (reflMeshPipe != VK_NULL_HANDLE && ctx.fn.vkCmdDrawMeshTasksEXT != nullptr) {
 				const uint32_t patchSpanQuads = 8u;
 				const uint32_t patchesX = (static_cast<uint32_t>(std::max(1, mapDims.mapx)) + patchSpanQuads - 1u) / patchSpanQuads;
 				const uint32_t patchesZ = (static_cast<uint32_t>(std::max(1, mapDims.mapy)) + patchSpanQuads - 1u) / patchSpanQuads;
 				const uint32_t groupsX = (patchesX + 31u) / 32u;
-				ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, terrainMeshPipe1);
+				ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, reflMeshPipe);
 				ctx.fn.vkCmdDrawMeshTasksEXT(cmd, groupsX, patchesZ, 1u);
 			} else if (reflTerrDrawCount > 0u) {
-				ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, terrainPipe1);
+				ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, terrainPipes[1][terrainHasHoles][plainSurfaces]);
 				const uint32_t vertsPerPatch = 16u * 16u * 6u;
 				ctx.fn.vkCmdDraw(cmd, vertsPerPatch, reflTerrDrawCount, 0, 0);
 			}
 		}
 
 		// Unit reflections (plus features when BumpWaterReflection >= 2, matching OpenGL BumpWater!)
-		// viewRefl negates Y (det = -1), flipping triangle winding, so bind double-sided modelPipe1.
 		const uint32_t totalReflCmds = std::min(buildIndirectCmdStart, static_cast<uint32_t>(cpuIndirectCmds.size()));
 		const uint32_t reflUnitCount = std::min(unitIndirectCmdCount, totalReflCmds);
 		const uint32_t reflCmdCount = (bwReflection >= 2) ? totalReflCmds : reflUnitCount;
 		if (reflCmdCount > 0u && modelVertBuf.buffer != VK_NULL_HANDLE) {
 			VkDeviceSize zeroOff = 0;
-			ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modelPipe1);
 			ctx.fn.vkCmdBindVertexBuffers(cmd, 0, 1, &modelVertBuf.buffer, &zeroOff);
 			ctx.fn.vkCmdBindIndexBuffer(cmd, modelIndxBuf.buffer, 0, VK_INDEX_TYPE_UINT32);
-			RecordDrawModelsIndirect(ctx, cmd, indirectBufs[fi].buffer, reflCmdCount, 0u);
+			if (reflUnitCount > 0u) {
+				ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modelReflectionPipes[plainSurfaces][MODEL_PIPE_SOLID_UNITS]);
+				RecordDrawModelsIndirect(ctx, cmd, indirectBufs[fi].buffer, reflUnitCount, 0u);
+			}
+			if (reflCmdCount > reflUnitCount) {
+				ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modelReflectionPipes[plainSurfaces][MODEL_PIPE_OTHER]);
+				RecordDrawModelsIndirect(ctx, cmd, indirectBufs[fi].buffer, reflCmdCount - reflUnitCount, reflUnitCount);
+			}
 		}
 
 		ctx.fn.vkCmdEndRendering(cmd);
@@ -7447,12 +9039,9 @@ bool CVkRenderer::RenderWorld()
 	}
 
 	// === PASS 2: Unified Dynamic Rendering G-Buffer + Direct Lit HDR Pass (Sky + Terrain + Models) ===
-	const bool useFastSingleMrt = zeroGlMode && !needAuxGbuf;
-	const bool needFullGbuf = anyRtx || (activeDlss != DlssMode::Off) || effFrameGen;
-
 	// Batch Pass 2 start transitions into a single vkCmdPipelineBarrier2 with exact stage masks (no ALL_COMMANDS stall!)
 	{
-		VkImageMemoryBarrier2 p2Bars[5]{};
+		VkImageMemoryBarrier2 p2Bars[6]{};
 		uint32_t bCnt = 0u;
 		auto pushBar = [&](VkImage img, VkImageAspectFlags aspect, VkImageLayout newLay,
 			VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
@@ -7483,34 +9072,27 @@ bool CVkRenderer::RenderWorld()
 			prevColorReadStages, prevColorAccess,
 			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
 
-		if (!useFastSingleMrt) {
-			pushBar(gAlbedo.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-				prevColorReadStages, prevColorAccess,
-				VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-			pushBar(gNormal.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-				prevColorReadStages, prevColorAccess,
-				VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-			pushBar(gMotion.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-				prevColorReadStages, prevColorAccess,
-				VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-		} else if (!auxGbufLayoutReady) {
-			pushBar(gAlbedo.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-				VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
-				VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-			pushBar(gNormal.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-				VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
-				VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-			pushBar(gMotion.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-				VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
-				VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-			auxGbufLayoutReady = true;
-		}
+		pushBar(gAlbedo.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+			prevColorReadStages, prevColorAccess,
+			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+		pushBar(gNormal.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+			prevColorReadStages, prevColorAccess,
+			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+		pushBar(gMotion.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+			prevColorReadStages, prevColorAccess,
+			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
 		pushBar(gDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
 			VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT
 			| VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
 			VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
 			| VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT,
 			VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+		if (overlaysInScene) {
+			constexpr VkPipelineStageFlags2 testStages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+			pushBar(gDepth.image, VK_IMAGE_ASPECT_STENCIL_BIT, VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+				testStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+				testStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+		}
 
 		VkDependencyInfo dep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
 		dep.imageMemoryBarrierCount = bCnt;
@@ -7520,11 +9102,10 @@ bool CVkRenderer::RenderWorld()
 
 	VkRenderingAttachmentInfo colorAtts[4]{};
 	VkImageView gbufViews[4] = { hdrA.view, gAlbedo.view, gNormal.view, gMotion.view };
-	const uint32_t mainColorCount = useFastSingleMrt ? 1u : 4u;
-	for (uint32_t i = 0; i < mainColorCount; ++i) {
-		const bool attNeeded = (i == 0 || i == 2 || needFullGbuf);
+	for (uint32_t i = 0; i < 4u; ++i) {
+		const bool attNeeded = (i == 0 || i == 2 || needFullGbuf || (i == 1 && widgetGbufferOutputs != 0u));
 		colorAtts[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-		colorAtts[i].imageView = gbufViews[i];
+		colorAtts[i].imageView = (attNeeded || !ctx.hasUnusedAttachments) ? gbufViews[i] : VK_NULL_HANDLE;
 		colorAtts[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 		colorAtts[i].loadOp = attNeeded ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 		colorAtts[i].storeOp = attNeeded ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
@@ -7541,26 +9122,79 @@ bool CVkRenderer::RenderWorld()
 	mainRend.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
 	mainRend.renderArea = { {0, 0}, curRenderExtent };
 	mainRend.layerCount = 1;
-	mainRend.colorAttachmentCount = mainColorCount;
+	mainRend.colorAttachmentCount = 4u;
 	mainRend.pColorAttachments = colorAtts;
 	mainRend.pDepthAttachment = &depthAtt;
 
-	ctx.fn.vkCmdBeginRendering(cmd, &mainRend);
 	VkViewport rvp{ 0.0f, 0.0f, static_cast<float>(curRenderExtent.width), static_cast<float>(curRenderExtent.height), 0.0f, 1.0f };
 	VkRect2D rsc{ {0, 0}, curRenderExtent };
-	ctx.fn.vkCmdSetViewport(cmd, 0, 1, &rvp);
-	ctx.fn.vkCmdSetScissor(cmd, 0, 1, &rsc);
+	const auto beginScenePass = [&](const VkRenderingInfo& rend) {
+		ctx.fn.vkCmdBeginRendering(cmd, &rend);
+		ctx.fn.vkCmdSetViewport(cmd, 0, 1, &rvp);
+		ctx.fn.vkCmdSetScissor(cmd, 0, 1, &rsc);
+		ctx.fn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, scenePipeLayout, 0, 2, sceneBind, 0, nullptr);
+	};
+	// Between passes that draw to the same images
+	const auto waitForAttachment = [&](const VkImageObj& img) {
+		ctx.TransitionImage(cmd, img.image, VK_IMAGE_ASPECT_COLOR_BIT,
+			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+	};
+	const auto changeDepthLayout = [&](VkImageLayout from, VkImageLayout to) {
+		constexpr VkPipelineStageFlags2 testStages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+		const bool wasRead = (from == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+		const bool isRead = (to == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+		ctx.TransitionImage(cmd, gDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT, from, to,
+			wasRead ? (testStages | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) : testStages, wasRead ? 0 : VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+			isRead ? (testStages | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) : testStages,
+			VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | (isRead ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT));
+	};
 
-	ctx.fn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, scenePipeLayout, 0, 2, sceneBind, 0, nullptr);
+	// 2a. Visible Opaque Units/Buildings followed by Features
+	const auto drawSolidModels = [&]() {
+		if (cpuIndirectCmds.empty() || modelVertBuf.buffer == VK_NULL_HANDLE)
+			return;
+		VkDeviceSize zeroOff = 0;
+		ctx.fn.vkCmdBindVertexBuffers(cmd, 0, 1, &modelVertBuf.buffer, &zeroOff);
+		ctx.fn.vkCmdBindIndexBuffer(cmd, modelIndxBuf.buffer, 0, VK_INDEX_TYPE_UINT32);
+		const uint32_t solidCmds = std::min(buildIndirectCmdStart, static_cast<uint32_t>(cpuIndirectCmds.size()));
+		const uint32_t unitCmds = std::min(unitIndirectCmdCount, solidCmds);
+		const auto drawPass = [&](ModelPipeKind unitPipe, ModelPipeKind otherPipe) {
+			if (unitCmds > 0u) {
+				ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modelPipes[plainSurfaces][unitPipe]);
+				RecordDrawModelsIndirect(ctx, cmd, indirectBufs[fi].buffer, unitCmds, 0u);
+			}
+			if (solidCmds > unitCmds) {
+				ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modelPipes[plainSurfaces][otherPipe]);
+				RecordDrawModelsIndirect(ctx, cmd, indirectBufs[fi].buffer, solidCmds - unitCmds, unitCmds);
+			}
+		};
+		// Transforming the vertices twice costs far less than shading the surfaces hidden behind others
+		drawPass(MODEL_PIPE_DEPTH_UNITS, MODEL_PIPE_DEPTH_OTHER);
+		drawPass(MODEL_PIPE_SOLID_UNITS, MODEL_PIPE_OTHER);
+	};
+	// Cloaked units and those under construction, blended into the opaque pass like cus_gl4 does.
+	// The RTX passes light the G-buffer anew, so with them these units follow later.
+	const bool translucentUnitsLate = (buildIndirectCmdCount > 0u) && anyRtx;
+	const auto drawTranslucentModels = [&]() {
+		if (buildIndirectCmdCount == 0u || translucentUnitsLate || modelVertBuf.buffer == VK_NULL_HANDLE)
+			return;
+		VkDeviceSize zeroOff = 0;
+		ctx.fn.vkCmdBindVertexBuffers(cmd, 0, 1, &modelVertBuf.buffer, &zeroOff);
+		ctx.fn.vkCmdBindIndexBuffer(cmd, modelIndxBuf.buffer, 0, VK_INDEX_TYPE_UINT32);
+		ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modelPipes[plainSurfaces][MODEL_PIPE_TRANSLUCENT]);
+		RecordDrawModelsIndirect(ctx, cmd, indirectBufs[fi].buffer, buildIndirectCmdCount, buildIndirectCmdStart);
+	};
 
-	// 2a. Sky fullscreen triangle
-	ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, useFastSingleMrt ? skyPipe1 : skyPipe);
-	ctx.fn.vkCmdDraw(cmd, 3, 1, 0, 0);
+	beginScenePass(mainRend);
+	if (!overlaysInScene)
+		drawSolidModels(); // before the terrain that they hide
 
 	// 2b. Terrain: full 1:1 heightmap resolution (8 elmos/vert)
-	if (globalRendering->drawGround) {
-		VkPipeline activeMeshPipe = useFastSingleMrt ? terrainMeshPipe1 : terrainMeshPipe;
-		VkPipeline activeTerrPipe = useFastSingleMrt ? terrainPipe1     : terrainPipe;
+	if (drawGround) {
+		const VkPipeline activeMeshPipe = terrainMeshPipes[0][terrainHasHoles][plainSurfaces];
+		const VkPipeline activeTerrPipe = terrainPipes[0][terrainHasHoles][plainSurfaces];
 		if (activeMeshPipe != VK_NULL_HANDLE && ctx.fn.vkCmdDrawMeshTasksEXT != nullptr) {
 			const uint32_t patchSpanQuads = 8u;
 			const uint32_t patchesX = (static_cast<uint32_t>(std::max(1, mapDims.mapx)) + patchSpanQuads - 1u) / patchSpanQuads;
@@ -7575,108 +9209,334 @@ bool CVkRenderer::RenderWorld()
 		}
 	}
 
-	// 2c. Visible Opaque Units/Buildings (backface-culled) followed by Features (double-sided for alpha-cutout trees)
-	if (!cpuIndirectCmds.empty() && modelVertBuf.buffer != VK_NULL_HANDLE) {
-		VkDeviceSize zeroOff = 0;
-		ctx.fn.vkCmdBindVertexBuffers(cmd, 0, 1, &modelVertBuf.buffer, &zeroOff);
-		ctx.fn.vkCmdBindIndexBuffer(cmd, modelIndxBuf.buffer, 0, VK_INDEX_TYPE_UINT32);
-		const uint32_t solidCmds = std::min(buildIndirectCmdStart, static_cast<uint32_t>(cpuIndirectCmds.size()));
-		const uint32_t unitCount = std::min(unitIndirectCmdCount, solidCmds);
-		if (unitCount > 0u) {
-			ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, useFastSingleMrt ? modelUnitPipe1 : modelUnitPipe);
-			RecordDrawModelsIndirect(ctx, cmd, indirectBufs[fi].buffer, unitCount, 0u);
-		}
-		if (solidCmds > unitCount) {
-			ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, useFastSingleMrt ? modelPipe1 : modelPipe);
-			RecordDrawModelsIndirect(ctx, cmd, indirectBufs[fi].buffer, solidCmds - unitCount, unitCount);
+	// 2c. Sky fullscreen triangle at the far plane, behind everything opaque
+	ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, skyPipe);
+	ctx.fn.vkCmdDraw(cmd, 3, 1, 0, 0);
+
+	// 2c.1 The walls below the map edges (CSMFGroundDrawer::DrawBorder), each only visible from outside its edge
+	if (const CBaseGroundDrawer* gd = readMap->GetGroundDrawer(); drawGround && gd != nullptr && gd->DrawMapEdges()) {
+		const float3 camPos = camera->GetPos();
+		const uint32_t mapx = static_cast<uint32_t>(mapDims.mapx);
+		const uint32_t mapy = static_cast<uint32_t>(mapDims.mapy);
+		const bool edgeVisible[4] = {
+			camPos.x < 0.0f, camPos.x > static_cast<float>(mapx * SQUARE_SIZE),
+			camPos.z < 0.0f, camPos.z > static_cast<float>(mapy * SQUARE_SIZE),
+		};
+		ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mapBorderPipe);
+		for (uint32_t edge = 0; edge < 4u; ++edge) {
+			if (edgeVisible[edge])
+				ctx.fn.vkCmdDraw(cmd, 6u * ((edge < 2u) ? mapy : mapx), 1u, 0u, edge);
 		}
 	}
 
+	if (!overlaysInScene)
+		drawTranslucentModels();
 	ctx.fn.vkCmdEndRendering(cmd);
 
-	if (zeroGlMode && gl4DepthCopyImg.image != VK_NULL_HANDLE && gDepth.image != VK_NULL_HANDLE
-	 && gDepth.extent.width == gl4DepthCopyImg.extent.width
-	 && gDepth.extent.height == gl4DepthCopyImg.extent.height) {
-		ctx.TransitionImage(cmd, gDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT,
-			VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-			VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-			VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-		ctx.TransitionImage(cmd, gl4DepthCopyImg.image, VK_IMAGE_ASPECT_DEPTH_BIT,
-			VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-			VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-			VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+	// The ground decals (building plates, explosion craters, unit tracks) and the ground flashes only blend into hdrA
+	const auto beginBlendPass = [&](const VkImageObj& target, VkImageLayout depthLayout) {
+		VkRenderingAttachmentInfo colorAtt{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+		colorAtt.imageView = target.view;
+		colorAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+		colorAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+		VkRenderingAttachmentInfo testAtt{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+		testAtt.imageView = gDepth.view;
+		testAtt.imageLayout = depthLayout;
+		testAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+		testAtt.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+		VkRenderingInfo rend{ VK_STRUCTURE_TYPE_RENDERING_INFO };
+		rend.renderArea = rsc;
+		rend.layerCount = 1;
+		rend.colorAttachmentCount = 1;
+		rend.pColorAttachments = &colorAtt;
+		rend.pDepthAttachment = &testAtt;
+		beginScenePass(rend);
+	};
+	const bool hasDecals = (decalCount > 0u && decalPipe != VK_NULL_HANDLE);
+	const auto drawDecals = [&]() {
+		ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, decalPipe);
+		ctx.fn.vkCmdDraw(cmd, 96u, decalCount, 0u, 0u);
+	};
+	const bool hasGroundFlashes = (groundFlashIndxCount > 0 && groundFlashPipe != VK_NULL_HANDLE);
+	const auto drawGroundFlashes = [&]() {
+		VkDeviceSize zeroOff = 0;
+		ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, groundFlashPipe);
+		ctx.fn.vkCmdBindVertexBuffers(cmd, 0, 1, &groundFlashVertBufs[fi].buffer, &zeroOff);
+		ctx.fn.vkCmdBindIndexBuffer(cmd, groundFlashIndxBufs[fi].buffer, 0, VK_INDEX_TYPE_UINT32);
+		ctx.fn.vkCmdDrawIndexed(cmd, static_cast<uint32_t>(groundFlashIndxCount), 1u, 0u, 0, 0u);
+	};
+	constexpr VkImageLayout depthWriteLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+	constexpr VkImageLayout depthReadLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
 
-		const int32_t dw = static_cast<int32_t>(gl4DepthCopyImg.extent.width);
-		const int32_t dh = static_cast<int32_t>(gl4DepthCopyImg.extent.height);
-		if (d32DepthBlitSupported && ctx.fn.vkCmdBlitImage != nullptr) {
-			VkImageBlit flipBlit{};
-			flipBlit.srcSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 };
-			flipBlit.srcOffsets[0] = { 0, dh, 0 };
-			flipBlit.srcOffsets[1] = { dw, 0, 1 };
-			flipBlit.dstSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 };
-			flipBlit.dstOffsets[0] = { 0, 0, 0 };
-			flipBlit.dstOffsets[1] = { dw, dh, 1 };
-			ctx.fn.vkCmdBlitImage(cmd,
-				gDepth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-				gl4DepthCopyImg.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-				1, &flipBlit, VK_FILTER_NEAREST);
-		} else {
-			VkImageCopy copyReg{};
-			copyReg.srcSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 };
-			copyReg.dstSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 };
-			copyReg.extent = { gl4DepthCopyImg.extent.width, gl4DepthCopyImg.extent.height, 1 };
-			ctx.fn.vkCmdCopyImage(cmd,
-				gDepth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-				gl4DepthCopyImg.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-				1, &copyReg);
+	if (overlaysInScene) {
+		const bool sceneDepthWanted = (frameCounter - sceneDepthUseFrame <= 2u);
+		const bool mapDepthWanted = sceneDepthWanted || (frameCounter - mapDepthUseFrame <= 2u);
+		VkImageLayout depthLayout = depthWriteLayout;
+		if (mapDepthWanted || hasDecals || hasGroundFlashes) {
+			changeDepthLayout(depthLayout, depthReadLayout);
+			depthLayout = depthReadLayout;
 		}
+		if (mapDepthWanted)
+			ResolveWidgetDepth(cmd, fi, gl4MapDepthImg, gl4MapDepthCopyPipe, 0u);
+		waitForAttachment(hdrA);
+		if (hasDecals || hasGroundFlashes) {
+			beginBlendPass(hdrA, depthLayout);
+			if (hasDecals)
+				drawDecals();
+			if (hasGroundFlashes)
+				drawGroundFlashes();
+			ctx.fn.vkCmdEndRendering(cmd);
+			waitForAttachment(hdrA);
+		}
+		changeDepthLayout(depthLayout, depthWriteLayout);
+		for (const VkImageObj* img : { &gAlbedo, &gNormal, &gMotion })
+			waitForAttachment(*img);
+		ctx.fn.vkEndCommandBuffer(cmd);
 
-		ctx.TransitionImage(cmd, gDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT,
-			VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-			VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
-			VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-			VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-		ctx.TransitionImage(cmd, gl4DepthCopyImg.image, VK_IMAGE_ASPECT_DEPTH_BIT,
-			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-			VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-			VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+		// See RecordGroundOverlays() for what comes in between
+		slot.finishedCmdBufs[slot.numFinishedCmdBufs++] = cmd;
+		cmd = slot.cmdBuf = slot.cmdBufs[VkFrameSlot::MAX_CMD_BUFS - 1u];
+		ctx.fn.vkBeginCommandBuffer(cmd, &bi);
+
+		for (VkRenderingAttachmentInfo& att : colorAtts) {
+			if (att.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+				att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+		}
+		depthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+		beginScenePass(mainRend);
+		drawSolidModels();
+		drawTranslucentModels();
+		ctx.fn.vkCmdEndRendering(cmd);
+
+		// Nothing writes the scene's depth from here on
+		changeDepthLayout(depthWriteLayout, depthReadLayout);
+		if (sceneDepthWanted)
+			widgetGbufferOutputs |= 1u << WIDGET_GBUFFER_COUNT;
+		if (widgetGbufferOutputs != 0u)
+			RunWidgetGbufferPass(cmd, fi, widgetGbufferOutputs);
+	} else {
+		// Later passes depth-test against, copy or sample what the opaque pass just wrote
+		changeDepthLayout(depthWriteLayout, depthWriteLayout);
+		if (widgetGbufferOutputs != 0u)
+			RunWidgetGbufferPass(cmd, fi, widgetGbufferOutputs);
+		if (hasDecals) {
+			beginBlendPass(hdrA, depthWriteLayout);
+			drawDecals();
+			ctx.fn.vkCmdEndRendering(cmd);
+		}
 	}
 
-	// 2c.5 Native Vulkan Ground Decals (building plates, explosion craters, unit tracks) — depth-tested under units!
-	if (decalCount > 0u && decalPipe != VK_NULL_HANDLE) {
-		VkRenderingAttachmentInfo dColor{};
-		dColor.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-		dColor.imageView = hdrA.view;
-		dColor.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-		dColor.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-		dColor.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	// Units and particles below the water are drawn before it, so that it tints and refracts them like in OpenGL. The
+	// pass behind the water then only shows what sticks out of it.
+	const auto drawTranslucentUnits = [&](VkPipeline pipe, const VkImageObj& target, VkImageLayout depthLayout) {
+		if (pipe == VK_NULL_HANDLE || modelVertBuf.buffer == VK_NULL_HANDLE)
+			return;
+		constexpr VkPipelineStageFlags2 depthTestStages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+		constexpr VkPipelineStageFlags2 depthReadStages = depthTestStages | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+		constexpr VkAccessFlags2 depthReads = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+		if (depthLayout != VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL) {
+			ctx.TransitionImage(cmd, gDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+				depthLayout, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+				depthReadStages, depthReads,
+				depthTestStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+		}
 
-		VkRenderingAttachmentInfo dDepth{};
-		dDepth.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-		dDepth.imageView = gDepth.view;
-		dDepth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-		dDepth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-		dDepth.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+		const VkImageLayout normalLayout = (depthLayout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL)
+			? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		constexpr VkPipelineStageFlags2 normalReadStages = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+		ctx.TransitionImage(cmd, gNormal.image, VK_IMAGE_ASPECT_COLOR_BIT,
+			normalLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+			normalReadStages | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
 
-		VkRenderingInfo dRend{};
-		dRend.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-		dRend.renderArea = { {0, 0}, curRenderExtent };
-		dRend.layerCount = 1;
-		dRend.colorAttachmentCount = 1;
-		dRend.pColorAttachments = &dColor;
-		dRend.pDepthAttachment = &dDepth;
+		VkRenderingAttachmentInfo colorAtts[3]{};
+		for (VkRenderingAttachmentInfo& att : colorAtts) {
+			att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+			att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+			att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+			att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+		}
+		colorAtts[0].imageView = target.view;
+		colorAtts[2].imageView = gNormal.view;
+		// They write depth like in OpenGL's alpha pass, which hides grass and decals behind them
+		VkRenderingAttachmentInfo unitDepthAtt = colorAtts[0];
+		unitDepthAtt.imageView = gDepth.view;
+		unitDepthAtt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+		VkRenderingInfo unitRend{};
+		unitRend.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+		unitRend.renderArea = { {0, 0}, curRenderExtent };
+		unitRend.layerCount = 1;
+		unitRend.colorAttachmentCount = 3;
+		unitRend.pColorAttachments = colorAtts;
+		unitRend.pDepthAttachment = &unitDepthAtt;
 
-		ctx.fn.vkCmdBeginRendering(cmd, &dRend);
+		VkDeviceSize zeroOff = 0;
+		ctx.fn.vkCmdBeginRendering(cmd, &unitRend);
 		ctx.fn.vkCmdSetViewport(cmd, 0, 1, &rvp);
 		ctx.fn.vkCmdSetScissor(cmd, 0, 1, &rsc);
 		ctx.fn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, scenePipeLayout, 0, 2, sceneBind, 0, nullptr);
-		ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, decalPipe);
-		ctx.fn.vkCmdDraw(cmd, 96u, decalCount, 0u, 0u);
+		ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+		ctx.fn.vkCmdBindVertexBuffers(cmd, 0, 1, &modelVertBuf.buffer, &zeroOff);
+		ctx.fn.vkCmdBindIndexBuffer(cmd, modelIndxBuf.buffer, 0, VK_INDEX_TYPE_UINT32);
+		RecordDrawModelsIndirect(ctx, cmd, indirectBufs[fi].buffer, buildIndirectCmdCount, buildIndirectCmdStart);
 		ctx.fn.vkCmdEndRendering(cmd);
+
+		ctx.TransitionImage(cmd, gDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+			VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, depthLayout,
+			depthTestStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+			depthReadStages, depthReads);
+		ctx.TransitionImage(cmd, gNormal.image, VK_IMAGE_ASPECT_COLOR_BIT,
+			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, normalLayout,
+			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+			normalReadStages | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+			VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+		ctx.TransitionImage(cmd, target.image, VK_IMAGE_ASPECT_COLOR_BIT,
+			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+	};
+	// Expects gDepth in the read-only layout
+	const auto drawParticleLayer = [&](VkPipeline particles, VkPipeline nanos) {
+		ctx.TransitionImage(cmd, particleLayerImg.image, VK_IMAGE_ASPECT_COLOR_BIT,
+			VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+			VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+
+		VkRenderingAttachmentInfo layerAtt{};
+		layerAtt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+		layerAtt.imageView = particleLayerImg.view;
+		layerAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		layerAtt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+		layerAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+		VkRenderingAttachmentInfo layerDepthAtt{};
+		layerDepthAtt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+		layerDepthAtt.imageView = gDepth.view;
+		layerDepthAtt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+		layerDepthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+		layerDepthAtt.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+		VkRenderingInfo layerRend{};
+		layerRend.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+		layerRend.renderArea = { {0, 0}, curRenderExtent };
+		layerRend.layerCount = 1;
+		layerRend.colorAttachmentCount = 1;
+		layerRend.pColorAttachments = &layerAtt;
+		layerRend.pDepthAttachment = &layerDepthAtt;
+
+		ctx.fn.vkCmdBeginRendering(cmd, &layerRend);
+		ctx.fn.vkCmdSetViewport(cmd, 0, 1, &rvp);
+		ctx.fn.vkCmdSetScissor(cmd, 0, 1, &rsc);
+		ctx.fn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, scenePipeLayout, 0, 2, sceneBind, 0, nullptr);
+		if (particleIndxCount > 0 && particles != VK_NULL_HANDLE) {
+			VkDeviceSize zeroOff = 0;
+			ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, particles);
+			ctx.fn.vkCmdBindVertexBuffers(cmd, 0, 1, &particleVertBufs[fi].buffer, &zeroOff);
+			ctx.fn.vkCmdBindIndexBuffer(cmd, particleIndxBufs[fi].buffer, 0, VK_INDEX_TYPE_UINT32);
+			ctx.fn.vkCmdDrawIndexed(cmd, static_cast<uint32_t>(particleIndxCount), 1u, 0u, 0, 0u);
+		}
+		if (nanoInstCount > 0 && nanos != VK_NULL_HANDLE) {
+			ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, nanos);
+			ctx.fn.vkCmdDraw(cmd, 42u, static_cast<uint32_t>(nanoInstCount), 0u, 0u);
+		}
+		ctx.fn.vkCmdEndRendering(cmd);
+		ctx.TransitionImage(cmd, particleLayerImg.image, VK_IMAGE_ASPECT_COLOR_BIT,
+			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+			VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+	};
+	const auto blendParticleLayer = [&](const VkImageObj& target) {
+		VkRenderingAttachmentInfo colorAtt{};
+		colorAtt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+		colorAtt.imageView = target.view;
+		colorAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+		colorAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+		VkRenderingInfo blendRend{};
+		blendRend.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+		blendRend.renderArea = { {0, 0}, curRenderExtent };
+		blendRend.layerCount = 1;
+		blendRend.colorAttachmentCount = 1;
+		blendRend.pColorAttachments = &colorAtt;
+		ctx.fn.vkCmdBeginRendering(cmd, &blendRend);
+		ctx.fn.vkCmdSetViewport(cmd, 0, 1, &rvp);
+		ctx.fn.vkCmdSetScissor(cmd, 0, 1, &rsc);
+		DrawDepthResolve(cmd, fi, particleLayerPipe, 0u);
+		ctx.fn.vkCmdEndRendering(cmd);
+	};
+
+	waitForFillJobs();
+	if (wantAlphaParticles) {
+		projectileDrawer->CopyAlphaChunks(
+			static_cast<VA_TYPE_PROJ*>(particleVertBufs[fi].mapped), maxPVerts, particleVertCount,
+			static_cast<uint32_t*>(particleIndxBufs[fi].mapped), maxPIndcs, particleIndxCount, smokeShadowIndxCount, particleBounds
+		);
+		static_cast<VkDrawIndexedIndirectCommand*>(indirectBufs[fi].mapped)[SMOKE_SHADOW_CMD] = {
+			static_cast<uint32_t>(smokeShadowIndxCount), 1u, static_cast<uint32_t>(particleIndxCount), 0, 0u
+		};
+	}
+	const bool particlesBelowWater = (particleBounds.mins.y < 0.0f);
+	const bool nanosBelowWater = (nanoBounds.mins.y < 0.0f);
+	particleBounds.Combine(nanoBounds);
+	particleScreenBounds = GetScreenBounds(particleBounds, camera->GetProjectionMatrix() * camera->GetViewMatrix());
+
+	if (drawWater && translucentUnitsLate && translucentBelowWater)
+		drawTranslucentUnits(modelBuildWaterPipe, hdrA, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+	if (drawWater && (particlesBelowWater || nanosBelowWater)) {
+		if (!overlaysInScene)
+			changeDepthLayout(depthWriteLayout, depthReadLayout);
+		drawParticleLayer(particlesBelowWater ? particlePipes[WATER_SIDE_BELOW] : VK_NULL_HANDLE, nanosBelowWater ? nanoPipes[WATER_SIDE_BELOW] : VK_NULL_HANDLE);
+		waitForAttachment(hdrA);
+		blendParticleLayer(hdrA);
+		if (!overlaysInScene)
+			changeDepthLayout(depthReadLayout, depthWriteLayout);
 	}
 
+	const uint32_t waterVerts = 32u * 32u * 6u + (bwEndlessOcean ? 24u : 0u);
 	// 2d. Exact BumpWater Pass: snapshot underwater scene HDR + Depth for distortion refraction & shallow fade!
-	if (drawWater) {
+	if (drawWater && overlaysInScene) {
+		// Refraction looks at most 60 pixels aside, see vk_water.frag
+		VkRect2D area = rsc;
+		if (!bwEndlessOcean) {
+			const float4 bounds = GetWaterScreenBounds();
+			const auto toPixel = [](float ndc, uint32_t size, float margin) {
+				return static_cast<int32_t>(std::clamp((ndc * 0.5f + 0.5f) * static_cast<float>(size) + margin, 0.0f, static_cast<float>(size)));
+			};
+			const int32_t left   = toPixel( bounds.x, curRenderExtent.width,  -64.0f);
+			const int32_t right  = toPixel( bounds.z, curRenderExtent.width,   64.0f);
+			const int32_t top    = toPixel(-bounds.w, curRenderExtent.height, -64.0f);
+			const int32_t bottom = toPixel(-bounds.y, curRenderExtent.height,  64.0f);
+			area = { { left, top }, { static_cast<uint32_t>(std::max(1, right - left)), static_cast<uint32_t>(std::max(1, bottom - top)) } };
+		}
+		ctx.TransitionImage(cmd, hdrA.image, VK_IMAGE_ASPECT_COLOR_BIT,
+			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+			VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+		ctx.TransitionImage(cmd, waterRefractImg.image, VK_IMAGE_ASPECT_COLOR_BIT,
+			VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+			VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+		VkImageCopy copy{};
+		copy.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u };
+		copy.srcOffset = { area.offset.x, area.offset.y, 0 };
+		copy.dstSubresource = copy.srcSubresource;
+		copy.dstOffset = copy.srcOffset;
+		copy.extent = { area.extent.width, area.extent.height, 1u };
+		ctx.fn.vkCmdCopyImage(cmd, hdrA.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+			waterRefractImg.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &copy);
+		ctx.TransitionImage(cmd, hdrA.image, VK_IMAGE_ASPECT_COLOR_BIT,
+			VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+			VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
+			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+		ctx.TransitionImage(cmd, waterRefractImg.image, VK_IMAGE_ASPECT_COLOR_BIT,
+			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+			VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+		beginBlendPass(hdrA, depthReadLayout);
+		ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, waterColorPipe);
+		ctx.fn.vkCmdDraw(cmd, waterVerts, 1, 0, 0);
+		ctx.fn.vkCmdEndRendering(cmd);
+	} else if (drawWater) {
 		{
 			VkImageMemoryBarrier2 wPre[4]{};
 			for (int i = 0; i < 4; ++i) {
@@ -7736,7 +9596,7 @@ bool CVkRenderer::RenderWorld()
 			wPost[0].image = hdrA.image; wPost[0].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 			wPost[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; wPost[0].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 			wPost[0].srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
-			wPost[0].dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT; wPost[0].dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+			wPost[0].dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT; wPost[0].dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
 
 			wPost[1].image = waterRefractImg.image; wPost[1].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 			wPost[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; wPost[1].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -7760,16 +9620,12 @@ bool CVkRenderer::RenderWorld()
 			ctx.fn.vkCmdPipelineBarrier2(cmd, &dep);
 		}
 
-		for (uint32_t i = 0; i < mainColorCount; ++i)
+		for (uint32_t i = 0; i < 4u; ++i)
 			colorAtts[i].loadOp = (i == 0 || i == 2 || needFullGbuf) ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 		depthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
 
-		ctx.fn.vkCmdBeginRendering(cmd, &mainRend);
-		ctx.fn.vkCmdSetViewport(cmd, 0, 1, &rvp);
-		ctx.fn.vkCmdSetScissor(cmd, 0, 1, &rsc);
-		ctx.fn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, scenePipeLayout, 0, 2, sceneBind, 0, nullptr);
-		ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, useFastSingleMrt ? waterPipe1 : waterPipe);
-		const uint32_t waterVerts = 32u * 32u * 6u + (bwEndlessOcean ? 24u : 0u);
+		beginScenePass(mainRend);
+		ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, waterPipe);
 		ctx.fn.vkCmdDraw(cmd, waterVerts, 1, 0, 0);
 		ctx.fn.vkCmdEndRendering(cmd);
 	}
@@ -7796,26 +9652,25 @@ bool CVkRenderer::RenderWorld()
 			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
 			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
 			VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-		if (!useFastSingleMrt) {
-			pushRead(gAlbedo.image, VK_IMAGE_ASPECT_COLOR_BIT,
-				VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-				VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-				VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-			pushRead(gNormal.image, VK_IMAGE_ASPECT_COLOR_BIT,
-				VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-				VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-				VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-			pushRead(gMotion.image, VK_IMAGE_ASPECT_COLOR_BIT,
-				VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-				VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-				VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-			auxGbufLayoutReady = true;
+		pushRead(gAlbedo.image, VK_IMAGE_ASPECT_COLOR_BIT,
+			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+			VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+		pushRead(gNormal.image, VK_IMAGE_ASPECT_COLOR_BIT,
+			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+			VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+		pushRead(gMotion.image, VK_IMAGE_ASPECT_COLOR_BIT,
+			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+			VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+		if (!overlaysInScene) {
+			pushRead(gDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+				VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+				VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+				VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+				VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
 		}
-		pushRead(gDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT,
-			VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-			VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-			VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-			VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
 
 		VkDependencyInfo dep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
 		dep.imageMemoryBarrierCount = rCnt;
@@ -8158,7 +10013,10 @@ bool CVkRenderer::RenderWorld()
 
 	// === PASS 3.5: Transparent Vulkan HDR Particles, GroundFlashes & Instanced Nano-Spray (before DLSS/TAAU & Frame Gen!) ===
 	bool hasPreTransGuide = false;
-	if (buildIndirectCmdCount > 0u || particleIndxCount > 0 || groundFlashIndxCount > 0 || nanoInstCount > 0) {
+	translucentUnitsLastRender = translucentUnitsLate;
+	particlesDrawnLastRender = (particleIndxCount > 0 || nanoInstCount > 0);
+	const bool drawFlashesLate = hasGroundFlashes && !overlaysInScene;
+	if (translucentUnitsLate || particlesDrawnLastRender || drawFlashesLate) {
 		VkImageObj& activeHdrObj = (activeHdrView == hdrA.view) ? hdrA : hdrB;
 		if (activeDlssRr && rrGuidesReady && activeHdrObj.image == hdrA.image
 		 && hdrB.extent.width == curRenderExtent.width && hdrB.extent.height == curRenderExtent.height) {
@@ -8195,60 +10053,23 @@ bool CVkRenderer::RenderWorld()
 				VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
 		}
 
-		VkRenderingAttachmentInfo pColorAtt{};
-		pColorAtt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-		pColorAtt.imageView = activeHdrObj.view;
-		pColorAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-		pColorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-		pColorAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-
-		VkRenderingAttachmentInfo pDepthAtt{};
-		pDepthAtt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-		pDepthAtt.imageView = gDepth.view;
-		pDepthAtt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
-		pDepthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-		pDepthAtt.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
-
-		VkRenderingInfo pRend{};
-		pRend.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-		pRend.renderArea = { {0, 0}, curRenderExtent };
-		pRend.layerCount = 1;
-		pRend.colorAttachmentCount = 1;
-		pRend.pColorAttachments = &pColorAtt;
-		pRend.pDepthAttachment = &pDepthAtt;
-
-		ctx.fn.vkCmdBeginRendering(cmd, &pRend);
-		ctx.fn.vkCmdSetViewport(cmd, 0, 1, &rvp);
-		ctx.fn.vkCmdSetScissor(cmd, 0, 1, &rsc);
-		ctx.fn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, scenePipeLayout, 0, 2, sceneBind, 0, nullptr);
-
-		if (buildIndirectCmdCount > 0u && modelBuildPipe != VK_NULL_HANDLE && modelVertBuf.buffer != VK_NULL_HANDLE) {
-			VkDeviceSize zeroOff = 0;
-			ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modelBuildPipe);
-			ctx.fn.vkCmdBindVertexBuffers(cmd, 0, 1, &modelVertBuf.buffer, &zeroOff);
-			ctx.fn.vkCmdBindIndexBuffer(cmd, modelIndxBuf.buffer, 0, VK_INDEX_TYPE_UINT32);
-			RecordDrawModelsIndirect(ctx, cmd, indirectBufs[fi].buffer, buildIndirectCmdCount, buildIndirectCmdStart);
+		if (translucentUnitsLate)
+			drawTranslucentUnits(modelBuildPipe, activeHdrObj, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+		if (particlesDrawnLastRender) {
+			// Otherwise the water has written its depth, which hides what was drawn before it
+			const bool aboveWater = overlaysInScene && drawWater;
+			drawParticleLayer(
+				particlePipes[(aboveWater && particlesBelowWater) ? WATER_SIDE_ABOVE : WATER_SIDE_BOTH],
+				nanoPipes[(aboveWater && nanosBelowWater) ? WATER_SIDE_ABOVE : WATER_SIDE_BOTH]
+			);
 		}
-		if (particleIndxCount > 0) {
-			VkDeviceSize zeroOff = 0;
-			ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, particlePipe);
-			ctx.fn.vkCmdBindVertexBuffers(cmd, 0, 1, &particleVertBufs[fi].buffer, &zeroOff);
-			ctx.fn.vkCmdBindIndexBuffer(cmd, particleIndxBufs[fi].buffer, 0, VK_INDEX_TYPE_UINT32);
-			ctx.fn.vkCmdDrawIndexed(cmd, static_cast<uint32_t>(particleIndxCount), 1u, 0u, 0, 0u);
+		if (drawFlashesLate) {
+			beginBlendPass(activeHdrObj, depthReadLayout);
+			drawGroundFlashes();
+			ctx.fn.vkCmdEndRendering(cmd);
 		}
-		if (groundFlashIndxCount > 0 && groundFlashPipe != VK_NULL_HANDLE) {
-			VkDeviceSize zeroOff = 0;
-			ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, groundFlashPipe);
-			ctx.fn.vkCmdBindVertexBuffers(cmd, 0, 1, &groundFlashVertBufs[fi].buffer, &zeroOff);
-			ctx.fn.vkCmdBindIndexBuffer(cmd, groundFlashIndxBufs[fi].buffer, 0, VK_INDEX_TYPE_UINT32);
-			ctx.fn.vkCmdDrawIndexed(cmd, static_cast<uint32_t>(groundFlashIndxCount), 1u, 0u, 0, 0u);
-		}
-		if (nanoInstCount > 0) {
-			ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, nanoPipe);
-			ctx.fn.vkCmdDraw(cmd, 42u, static_cast<uint32_t>(nanoInstCount), 0u, 0u);
-		}
-
-		ctx.fn.vkCmdEndRendering(cmd);
+		if (particlesDrawnLastRender)
+			blendParticleLayer(activeHdrObj);
 
 		ctx.TransitionImage(cmd, activeHdrObj.image, VK_IMAGE_ASPECT_COLOR_BIT,
 			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -8288,7 +10109,7 @@ bool CVkRenderer::RenderWorld()
 				rtxDiffPing.image, rtxDiffPing.view, VK_FORMAT_R16G16B16A16_SFLOAT,
 				rtxSpecPing.image, rtxSpecPing.view, VK_FORMAT_R16G16B16A16_SFLOAT,
 				rtxMomPing.image, rtxMomPing.view, VK_FORMAT_R16G16B16A16_SFLOAT,
-				gDepth.image, gDepth.view, VK_FORMAT_D32_SFLOAT,
+				gDepth.image, gDepth.view, sceneDepthFmt,
 				gMotion.image, gMotion.view, VK_FORMAT_R16G16_SFLOAT,
 				rtxSpecHitDist.image, rtxSpecHitDist.view, VK_FORMAT_R16_SFLOAT,
 				hasPreTransGuide ? hdrB.image : VK_NULL_HANDLE,
@@ -8316,7 +10137,7 @@ bool CVkRenderer::RenderWorld()
 			evaluatedNgx = dlss.Evaluate(
 				ctx, cmd,
 				activeHdrObj.image, activeHdrObj.view, VK_FORMAT_R16G16B16A16_SFLOAT,
-				gDepth.image, gDepth.view, VK_FORMAT_D32_SFLOAT,
+				gDepth.image, gDepth.view, sceneDepthFmt,
 				gMotion.image, gMotion.view, VK_FORMAT_R16G16_SFLOAT,
 				taauHistory[tWrite].image, taauHistory[tWrite].view, VK_FORMAT_R16G16B16A16_SFLOAT,
 				curRenderExtent, curDisplayExtent, dtMs
@@ -8475,6 +10296,8 @@ bool CVkRenderer::RenderWorld()
 	// world overlays + HUD + fonts + RmlUi + cursor and executes ONE vkQueueSubmit2 + vkQueuePresentKHR!
 	// Pre-world glClear calls must not wipe the freshly rendered 3D world during RecordScreenPass.
 	overlay.ClearPendingClear();
+	overlay.inGroundPhase = overlaysInScene;
+	gDepthLayout = depthReadLayout;
 	cmdOpenThisFrame = true;
 	openFrameIdx = fi;
 	presentImgHasWorld = true;

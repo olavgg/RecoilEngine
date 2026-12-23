@@ -53,21 +53,24 @@ bool VkTextureCache::Init(const VkContext& ctx)
 		return true;
 
 	// Create shared samplers across 4 anisotropy tiers (0=1x, 1=4x, 2=8x, 3=16x) for live quality switching
-	auto makeSampler = [&](VkFilter filter, VkSamplerMipmapMode mipMode, VkSamplerAddressMode addr, float anisoMax, float lodBias, float maxLod, VkSampler& out) -> bool {
+	auto makeAxisSampler = [&](VkFilter filter, VkSamplerMipmapMode mipMode, VkSamplerAddressMode addrS, VkSamplerAddressMode addrT, float anisoMax, float lodBias, float maxLod, VkSampler& out) -> bool {
 		VkSamplerCreateInfo ci{};
 		ci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
 		ci.magFilter = filter;
 		ci.minFilter = filter;
 		ci.mipmapMode = mipMode;
-		ci.addressModeU = addr;
-		ci.addressModeV = addr;
-		ci.addressModeW = addr;
+		ci.addressModeU = addrS;
+		ci.addressModeV = addrT;
+		ci.addressModeW = addrS;
 		ci.mipLodBias = lodBias;
 		ci.maxLod = maxLod;
 		const bool useAniso = (anisoMax > 1.0f) && ctx.hasAnisotropy;
 		ci.anisotropyEnable = useAniso ? VK_TRUE : VK_FALSE;
 		ci.maxAnisotropy = useAniso ? std::min(ctx.maxAnisotropy, anisoMax) : 1.0f;
 		return ctx.fn.vkCreateSampler(ctx.device, &ci, nullptr, &out) == VK_SUCCESS;
+	};
+	auto makeSampler = [&](VkFilter filter, VkSamplerMipmapMode mipMode, VkSamplerAddressMode addr, float anisoMax, float lodBias, float maxLod, VkSampler& out) -> bool {
+		return makeAxisSampler(filter, mipMode, addr, addr, anisoMax, lodBias, maxLod, out);
 	};
 
 	static constexpr float kAnisoTiers[4] = { 1.0f, 4.0f, 8.0f, 16.0f };
@@ -86,6 +89,21 @@ bool VkTextureCache::Init(const VkContext& ctx)
 		LOG_L(L_ERROR, "[VkTextureCache] Failed to create no-mip/nearest samplers");
 		Destroy(ctx);
 		return false;
+	}
+	static constexpr VkSamplerAddressMode kWrapModes[WRAP_COUNT] = {
+		VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT
+	};
+	for (uint32_t w = 0; w < WRAP_COUNT * WRAP_COUNT; ++w) {
+		const VkSamplerAddressMode addrS = kWrapModes[w / WRAP_COUNT];
+		const VkSamplerAddressMode addrT = kWrapModes[w % WRAP_COUNT];
+		if (!makeAxisSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_LINEAR, addrS, addrT, kAnisoTiers[3], 0.0f, VK_LOD_CLAMP_NONE, axisWrapSamplers[0][w])
+		 || !makeAxisSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, addrS, addrT, 1.0f, 0.0f, 0.0f, axisWrapSamplers[1][w])
+		 || !makeAxisSampler(VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST, addrS, addrT, 1.0f, 0.0f, 0.0f, axisWrapSamplers[2][w])
+		 || !makeAxisSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_LINEAR, addrS, addrT, 1.0f, 0.0f, VK_LOD_CLAMP_NONE, axisWrapSamplers[3][w])) {
+			LOG_L(L_ERROR, "[VkTextureCache] Failed to create per-axis wrap samplers");
+			Destroy(ctx);
+			return false;
+		}
 	}
 	activeAnisoTier = 3u;
 	linearRepeatSampler = linearRepeatSamplers[activeAnisoTier];
@@ -217,6 +235,7 @@ void VkTextureCache::ResetDynamic(const VkContext& ctx)
 		DestroyImage(ctx, slots[i].image);
 		slots[i].sourceGlTex = 0;
 		slots[i].inUse = false;
+		slots[i].axisWrap = 0u;
 		slots[i].pinned = false;
 		if (bindlessSet != VK_NULL_HANDLE && !slots.empty()) {
 			WriteDescriptor(ctx, static_cast<uint32_t>(i), slots[FALLBACK_WHITE].image.view, linearRepeatSampler);
@@ -307,6 +326,11 @@ void VkTextureCache::Destroy(const VkContext& ctx)
 		if (linearRepeatSamplers[t] != VK_NULL_HANDLE) { ctx.fn.vkDestroySampler(ctx.device, linearRepeatSamplers[t], nullptr); linearRepeatSamplers[t] = VK_NULL_HANDLE; }
 		if (linearClampSamplers[t]  != VK_NULL_HANDLE) { ctx.fn.vkDestroySampler(ctx.device, linearClampSamplers[t],  nullptr); linearClampSamplers[t]  = VK_NULL_HANDLE; }
 	}
+	for (auto& samplers : axisWrapSamplers) {
+		for (VkSampler& s : samplers) {
+			if (s != VK_NULL_HANDLE) { ctx.fn.vkDestroySampler(ctx.device, s, nullptr); s = VK_NULL_HANDLE; }
+		}
+	}
 	linearRepeatSampler = VK_NULL_HANDLE;
 	linearClampSampler  = VK_NULL_HANDLE;
 	if (linearRepeatNoMipSampler != VK_NULL_HANDLE) { ctx.fn.vkDestroySampler(ctx.device, linearRepeatNoMipSampler, nullptr); linearRepeatNoMipSampler = VK_NULL_HANDLE; }
@@ -324,6 +348,42 @@ VkSampler VkTextureCache::SelectSampler(bool clampEdge, bool nearest, bool useMi
 	return clampEdge ? linearClampSampler : linearRepeatSampler;
 }
 
+VkSampler VkTextureCache::SamplerForEntry(const Entry& entry) const
+{
+	if (entry.axisWrap == 0u)
+		return SelectSampler(entry.clampEdge, entry.nearest, entry.useMipmaps);
+	return axisWrapSamplers[entry.nearest ? 2u : (entry.useMipmaps ? 0u : 1u)][entry.axisWrap - 1u];
+}
+
+VkSampler VkTextureCache::SamplerForGLDraw(const Entry& entry) const
+{
+	if (entry.nearest || !entry.useMipmaps)
+		return SamplerForEntry(entry);
+	if (entry.axisWrap != 0u)
+		return axisWrapSamplers[entry.glAnisoTier == 0u ? 3u : 0u][entry.axisWrap - 1u];
+	return entry.clampEdge ? linearClampSamplers[entry.glAnisoTier] : linearRepeatSamplers[entry.glAnisoTier];
+}
+
+void VkTextureCache::SetSlotAnisotropy(uint32_t slot, float anisotropy)
+{
+	if (slot >= FIRST_DYNAMIC_SLOT && slot < slots.size())
+		slots[slot].glAnisoTier = (anisotropy <= 1.0f) ? 0u : ((anisotropy <= 4.0f) ? 1u : ((anisotropy <= 8.0f) ? 2u : 3u));
+}
+
+void VkTextureCache::SetSlotWrap(const VkContext& ctx, uint32_t slot, WrapMode wrapS, WrapMode wrapT)
+{
+	if (slot < FIRST_DYNAMIC_SLOT || slot >= slots.size() || !slots[slot].inUse || slots[slot].image.view == VK_NULL_HANDLE)
+		return;
+	Entry& entry = slots[slot];
+	const uint8_t axisWrap = (wrapS == wrapT && wrapS != WRAP_MIRROR) ? 0u : static_cast<uint8_t>(wrapS * WRAP_COUNT + wrapT + 1u);
+	const bool clampEdge = (wrapS == WRAP_CLAMP);
+	if (entry.axisWrap == axisWrap && entry.clampEdge == clampEdge)
+		return;
+	entry.axisWrap = axisWrap;
+	entry.clampEdge = clampEdge;
+	WriteDescriptor(ctx, slot, entry.image.view, SamplerForEntry(entry));
+}
+
 void VkTextureCache::SetAnisotropyTier(const VkContext& ctx, uint32_t tier)
 {
 	tier = std::min(tier, 3u);
@@ -338,7 +398,7 @@ void VkTextureCache::SetAnisotropyTier(const VkContext& ctx, uint32_t tier)
 	linearClampSampler  = linearClampSamplers[tier];
 
 	for (size_t i = 0; i < slots.size(); ++i) {
-		if (!slots[i].inUse || slots[i].nearest || !slots[i].useMipmaps || slots[i].image.view == VK_NULL_HANDLE)
+		if (!slots[i].inUse || slots[i].nearest || slots[i].axisWrap != 0u || !slots[i].useMipmaps || slots[i].image.view == VK_NULL_HANDLE)
 			continue;
 		WriteDescriptor(ctx, static_cast<uint32_t>(i), slots[i].image.view,
 			slots[i].clampEdge ? linearClampSampler : linearRepeatSampler);
@@ -976,7 +1036,7 @@ uint32_t VkTextureCache::UploadBC1Mips(
 	}
 
 	VkImageObj img{};
-	if (!CreateImage2D(ctx, { baseWidth, baseHeight }, VK_FORMAT_BC1_RGB_UNORM_BLOCK,
+	if (!CreateImage2D(ctx, { baseWidth, baseHeight }, VK_FORMAT_BC1_RGBA_UNORM_BLOCK,
 		VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
 		VK_IMAGE_ASPECT_COLOR_BIT, img, false, mipCount))
 	{
@@ -990,7 +1050,7 @@ uint32_t VkTextureCache::UploadBC1Mips(
 	slots[slot].pinned = false;
 	slots[slot].inUse = true;
 	slots[slot].needsLayoutInit = true;
-	pendingLayoutInits.push_back({ slot, img.image, mipCount, VK_FORMAT_BC1_RGB_UNORM_BLOCK });
+	pendingLayoutInits.push_back({ slot, img.image, mipCount, VK_FORMAT_BC1_RGBA_UNORM_BLOCK });
 
 	bool allQueued = true;
 	for (uint32_t m = 0; m < mipCount; ++m) {
@@ -1001,6 +1061,7 @@ uint32_t VkTextureCache::UploadBC1Mips(
 			if (!UploadCompressedMip(ctx, slot, m, mw, mh, mipData[m], mipSizes[m])) {
 				DestroyImage(ctx, slots[slot].image);
 				slots[slot].inUse = false;
+				slots[slot].axisWrap = 0u;
 				return FALLBACK_GREY;
 			}
 		}
@@ -1245,7 +1306,8 @@ uint32_t VkTextureCache::AllocateEmptyTexture(
 	bool renderTarget,
 	uint32_t existingSlot,
 	bool pinned,
-	bool useMipmaps
+	bool useMipmaps,
+	bool cube
 )
 {
 	if (width == 0 || height == 0)
@@ -1284,7 +1346,7 @@ uint32_t VkTextureCache::AllocateEmptyTexture(
 		usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 
 	VkImageObj img{};
-	if (!CreateImage2D(ctx, { width, height }, format, usage, VK_IMAGE_ASPECT_COLOR_BIT, img, false, mipLevels)) {
+	if (!CreateImage2D(ctx, { width, height }, format, usage, VK_IMAGE_ASPECT_COLOR_BIT, img, false, mipLevels, cube)) {
 		if (allocatedNewSlot)
 			freeSlots.push_back(slot);
 		if (oldSlotToRelease != UINT32_MAX)
@@ -1296,7 +1358,7 @@ uint32_t VkTextureCache::AllocateEmptyTexture(
 		++slotReallocGeneration;
 	}
 
-	if (VkGLShim::IsActive()) {
+	if (VkGLShim::IsActive() && !cube) {
 		slots[slot].needsLayoutInit = true;
 		pendingLayoutInits.push_back({ slot, img.image, mipLevels, format });
 	} else {
@@ -1308,9 +1370,9 @@ uint32_t VkTextureCache::AllocateEmptyTexture(
 					VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 					VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
 					VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-					mipLevels, 1u);
+					mipLevels, img.layerCount);
 				const VkClearColorValue zeroClear{};
-				const VkImageSubresourceRange range{ VK_IMAGE_ASPECT_COLOR_BIT, 0u, mipLevels, 0u, 1u };
+				const VkImageSubresourceRange range{ VK_IMAGE_ASPECT_COLOR_BIT, 0u, mipLevels, 0u, img.layerCount };
 				ctx.fn.vkCmdClearColorImage(cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zeroClear, 1, &range);
 				ctx.TransitionImage(cmd, img.image, VK_IMAGE_ASPECT_COLOR_BIT,
 					VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -1319,14 +1381,14 @@ uint32_t VkTextureCache::AllocateEmptyTexture(
 						| VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
 					VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
 						| VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-					mipLevels, 1u);
+					mipLevels, img.layerCount);
 			} else {
 				ctx.TransitionImage(cmd, img.image, VK_IMAGE_ASPECT_COLOR_BIT,
 					VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
 					VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
 					VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
 					VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-					mipLevels, 1u);
+					mipLevels, img.layerCount);
 			}
 			ctx.EndOneShot(cmd);
 		}
@@ -1334,6 +1396,7 @@ uint32_t VkTextureCache::AllocateEmptyTexture(
 
 	slots[slot].image = img;
 	slots[slot].clampEdge = clampEdge;
+	slots[slot].axisWrap = 0u;
 	slots[slot].nearest = nearest;
 	slots[slot].useMipmaps = useMipmaps && (mipLevels > 1u);
 	slots[slot].pinned = pinned;
@@ -1341,6 +1404,63 @@ uint32_t VkTextureCache::AllocateEmptyTexture(
 
 	VkSampler samp = SelectSampler(clampEdge, nearest, slots[slot].useMipmaps);
 	WriteDescriptor(ctx, slot, img.view, samp);
+	return slot;
+}
+
+uint32_t VkTextureCache::CreateVolumeTexture(
+	const VkContext& ctx, uint32_t w, uint32_t h, uint32_t d, VkFormat format,
+	const void* pixels, uint32_t bytesPerPixel, bool clampEdge, bool nearest
+)
+{
+	if (w == 0u || h == 0u || d < 2u || pixels == nullptr || bytesPerPixel == 0u)
+		return FALLBACK_WHITE;
+
+	const VkDeviceSize byteSize = static_cast<VkDeviceSize>(w) * h * d * bytesPerPixel;
+	VkBufferObj staging{};
+	if (!CreateBuffer(ctx, byteSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true, staging))
+		return FALLBACK_WHITE;
+	std::memcpy(staging.mapped, pixels, static_cast<size_t>(byteSize));
+
+	VkImageObj img{};
+	const uint32_t slot = AllocSlotIndex();
+	VkCommandBuffer cmd = VK_NULL_HANDLE;
+	const bool created = slot != UINT32_MAX
+		&& CreateImage2D(ctx, { w, h }, format, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+			VK_IMAGE_ASPECT_COLOR_BIT, img, false, 1u, false, d)
+		&& (cmd = ctx.BeginOneShot()) != VK_NULL_HANDLE;
+	if (!created) {
+		DestroyImage(ctx, img);
+		DestroyBuffer(ctx, staging);
+		if (slot != UINT32_MAX)
+			freeSlots.push_back(slot);
+		return FALLBACK_WHITE;
+	}
+
+	ctx.TransitionImage(cmd, img.image, VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+		VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, 1u, 1u);
+	VkBufferImageCopy region{};
+	region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u };
+	region.imageExtent = { w, h, d };
+	ctx.fn.vkCmdCopyBufferToImage(cmd, staging.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+	ctx.TransitionImage(cmd, img.image, VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, 1u, 1u);
+	ctx.EndOneShot(cmd);
+	DestroyBuffer(ctx, staging);
+
+	Entry& entry = slots[slot];
+	entry = {};
+	entry.image = img;
+	entry.clampEdge = clampEdge;
+	entry.nearest = nearest;
+	entry.useMipmaps = false;
+	entry.pinned = true;
+	entry.inUse = true;
+	WriteDescriptor(ctx, slot, img.view, SamplerForEntry(entry));
 	return slot;
 }
 
@@ -1353,7 +1473,8 @@ bool VkTextureCache::UploadSubImage2D(
 	uint32_t h,
 	uint32_t mipLevel,
 	const void* pixels,
-	uint32_t bytesPerPixel
+	uint32_t bytesPerPixel,
+	uint32_t layer
 )
 {
 	if (slot >= slots.size() || !slots[slot].inUse || slots[slot].image.image == VK_NULL_HANDLE
@@ -1361,7 +1482,7 @@ bool VkTextureCache::UploadSubImage2D(
 		return false;
 
 	const VkImageObj& img = slots[slot].image;
-	if (mipLevel >= img.mipLevels)
+	if (mipLevel >= img.mipLevels || layer >= img.layerCount)
 		return false;
 	const uint32_t mipW = std::max(1u, img.extent.width >> mipLevel);
 	const uint32_t mipH = std::max(1u, img.extent.height >> mipLevel);
@@ -1437,7 +1558,7 @@ bool VkTextureCache::UploadSubImage2D(
 		toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		toDst.image = img.image;
-		toDst.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, mipLevel, 1u, 0u, 1u };
+		toDst.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, mipLevel, 1u, layer, 1u };
 		VkDependencyInfo dep{};
 		dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
 		dep.imageMemoryBarrierCount = 1;
@@ -1445,7 +1566,7 @@ bool VkTextureCache::UploadSubImage2D(
 		ctx.fn.vkCmdPipelineBarrier2(cmd, &dep);
 
 		VkBufferImageCopy region{};
-		region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mipLevel, 0u, 1u };
+		region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mipLevel, layer, 1u };
 		region.imageOffset = { static_cast<int32_t>(x), static_cast<int32_t>(y), 0 };
 		region.imageExtent = { cw, ch, 1u };
 		ctx.fn.vkCmdCopyBufferToImage(cmd, staging.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
@@ -1473,7 +1594,8 @@ bool VkTextureCache::UploadCompressedMip(
 	uint32_t width,
 	uint32_t height,
 	const void* data,
-	uint32_t dataSize
+	uint32_t dataSize,
+	uint32_t layer
 )
 {
 	if (slot >= slots.size() || !slots[slot].inUse || slots[slot].image.image == VK_NULL_HANDLE
@@ -1481,7 +1603,7 @@ bool VkTextureCache::UploadCompressedMip(
 		return false;
 
 	const VkImageObj& img = slots[slot].image;
-	if (mipLevel >= img.mipLevels)
+	if (mipLevel >= img.mipLevels || layer >= img.layerCount)
 		return false;
 
 	VkBufferObj staging{};
@@ -1533,7 +1655,7 @@ bool VkTextureCache::UploadCompressedMip(
 		toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		toDst.image = img.image;
-		toDst.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, mipLevel, 1u, 0u, 1u };
+		toDst.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, mipLevel, 1u, layer, 1u };
 		VkDependencyInfo dep{};
 		dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
 		dep.imageMemoryBarrierCount = 1;
@@ -1541,7 +1663,7 @@ bool VkTextureCache::UploadCompressedMip(
 		ctx.fn.vkCmdPipelineBarrier2(cmd, &dep);
 
 		VkBufferImageCopy region{};
-		region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mipLevel, 0u, 1u };
+		region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mipLevel, layer, 1u };
 		region.imageExtent = { width, height, 1u };
 		ctx.fn.vkCmdCopyBufferToImage(cmd, staging.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 
@@ -1682,7 +1804,7 @@ void VkTextureCache::UpdateSamplerForSlot(const VkContext& ctx, uint32_t slot, b
 	slots[slot].clampEdge = clampEdge;
 	slots[slot].nearest = nearest;
 	slots[slot].useMipmaps = effMip;
-	WriteDescriptor(ctx, slot, slots[slot].image.view, SelectSampler(clampEdge, nearest, effMip));
+	WriteDescriptor(ctx, slot, slots[slot].image.view, SamplerForEntry(slots[slot]));
 }
 
 /*
@@ -1712,12 +1834,31 @@ void VkTextureCache::ReleaseSlot(const VkContext& ctx, uint32_t slot)
 	DestroyImage(ctx, slots[slot].image);
 	slots[slot].sourceGlTex = 0;
 	slots[slot].inUse = false;
+	slots[slot].axisWrap = 0u;
+	slots[slot].glAnisoTier = 0u;
 	slots[slot].pinned = false;
 	slots[slot].needsLayoutInit = false;
 	if (bindlessSet != VK_NULL_HANDLE && !slots.empty()) {
 		WriteDescriptor(ctx, slot, slots[FALLBACK_WHITE].image.view, linearRepeatSampler);
 	}
 	freeSlots.push_back(slot);
+}
+
+uint32_t VkTextureCache::BindExternalView(const VkContext& ctx, VkImageView view, uint32_t slot, bool nearest)
+{
+	if (slot == UINT32_MAX) {
+		slot = AllocSlotIndex();
+		if (slot == UINT32_MAX)
+			return UINT32_MAX;
+		slots[slot] = {};
+		slots[slot].inUse = true;
+		slots[slot].pinned = true;
+		slots[slot].clampEdge = true;
+		slots[slot].nearest = nearest;
+	}
+	slots[slot].externalView = view;
+	WriteDescriptor(ctx, slot, view, nearest ? nearestClampSampler : linearClampSampler);
+	return slot;
 }
 
 void VkTextureCache::DeferDestroyImageView(VkImageView view)
@@ -1746,6 +1887,7 @@ void VkTextureCache::BeginFrameUploads(const VkContext& ctx, uint32_t frameIdx)
 			slots[s].image = {};
 		}
 		slots[s].inUse = false;
+		slots[s].axisWrap = 0u;
 		slots[s].pinned = false;
 		slots[s].needsLayoutInit = false;
 		deferredFreeSlots[uploadRingFrame].push_back(s);

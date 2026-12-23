@@ -157,7 +157,8 @@ struct VkRayTracing {
 		uint32_t tex1Slot = 0,
 		uint32_t tex2Slot = 0,
 		uint32_t vertAttrBase = 0,
-		uint32_t normalTexSlot = 0
+		uint32_t normalTexSlot = 0,
+		bool cutout = false // leaves cut out by the alpha of tex2
 	);
 
 	// Records the dynamic TLAS build into `cmd` for `frameIdx` (must be called outside a render pass)

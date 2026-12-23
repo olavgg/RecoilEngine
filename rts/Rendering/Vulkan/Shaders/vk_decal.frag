@@ -16,27 +16,6 @@ layout(location = 4) flat in uint vAtlasSlot;
 
 layout(location = 0) out vec4 outHdr;
 
-float SampleDecalShadowPCF(vec3 wp, float NdotL) {
-	vec4 sc = ubo.shadowViewProj * vec4(wp, 1.0);
-	vec3 proj = sc.xyz / max(sc.w, 1e-6);
-	vec2 uv = proj.xy * 0.5 + 0.5;
-	if (uv.x <= 0.001 || uv.x >= 0.999 || uv.y <= 0.001 || uv.y >= 0.999 || proj.z <= 0.0 || proj.z >= 1.0)
-		return 1.0;
-
-	float bias = max(0.0003, 0.0012 * (1.0 - NdotL));
-	vec2 texelSize = 1.0 / vec2(textureSize(uShadowMap, 0));
-	const vec2 offs[4] = vec2[4](
-		vec2(-0.6, -0.45), vec2( 0.6, -0.5),
-		vec2(-0.5,  0.6),  vec2( 0.6,  0.45)
-	);
-	float sum = 0.0;
-	for (int i = 0; i < 4; ++i) {
-		float sd = texture(uShadowMap, uv + offs[i] * texelSize * 1.25).r;
-		sum += (proj.z - bias <= sd) ? 1.0 : 0.0;
-	}
-	return sum * 0.25;
-}
-
 void main() {
 	vec4 tex = texture(uBindlessTex[nonuniformEXT(vAtlasSlot)], vUV);
 	float alpha = tex.a * vTintAlpha.a;
@@ -47,12 +26,14 @@ void main() {
 	vec3 N = vec3(0.0, 1.0, 0.0);
 	float nDotL = max(dot(N, sunDir), 0.0);
 
-	float shadowVis = 1.0;
+	vec3 shadowVis = vec3(1.0);
 	if ((ubo.featureFlags.x & VK_FLAG_USE_SHADOWMAP) != 0u) {
-		shadowVis = SampleDecalShadowPCF(vWorldPos, nDotL);
+		shadowVis = vec3(SampleShadowMap(uShadowMap, ubo.shadowViewProj, vWorldPos, 0.5));
+		if (ubo.smokeShadow.x != 0u)
+			shadowVis *= SampleSmokeShadow(uBindlessTex[nonuniformEXT(ubo.smokeShadow.x)], ubo.shadowViewProj, vWorldPos);
 	}
 	float shadowDens = clamp(ubo.sunDiffuseMap.a, 0.0, 1.0);
-	float effVis = mix(1.0, shadowVis, shadowDens);
+	vec3 effVis = mix(vec3(1.0), shadowVis, shadowDens);
 
 	vec3 light = ubo.sunAmbientMap.rgb + ubo.sunDiffuseMap.rgb * (nDotL * effVis);
 	vec3 col = tex.rgb * vTintAlpha.rgb * light + vGlowParams.rgb * vGlowParams.a;

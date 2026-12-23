@@ -1,6 +1,9 @@
 #include "ModelUtils.h"
 
+#include <algorithm>
+#include <array>
 #include <cassert>
+#include <cmath>
 #include <string>
 #include <numeric>
 
@@ -468,6 +471,135 @@ void ModelUtils::CalculateTangents(std::vector<SVertexData>& verts, const std::v
 		B = N.cross(T) * handednessSign;
 		B.SafeANormalize();
 	}
+}
+
+void ModelUtils::OptimizeVertexCache(std::vector<uint32_t>& indcs, size_t numVerts)
+{
+	// Tom Forsyth, "Linear-Speed Vertex Cache Optimisation"
+	static constexpr int CACHE_SIZE = 32;
+	static constexpr uint32_t NO_TRIANGLE = uint32_t(-1);
+
+	if (indcs.size() < 6 || indcs.size() % 3 != 0)
+		return;
+	if (std::any_of(indcs.begin(), indcs.end(), [numVerts](uint32_t idx) { return idx >= numVerts; }))
+		return;
+
+	static const auto cacheScores = [] {
+		std::array<float, CACHE_SIZE> scores;
+		for (int i = 0; i < CACHE_SIZE; ++i) {
+			// a fixed score for the last triangle, otherwise long strips are preferred
+			scores[i] = (i < 3) ? 0.75f : std::pow(1.0f - float(i - 3) / (CACHE_SIZE - 3), 1.5f);
+		}
+		return scores;
+	} ();
+	static const auto valenceScores = [] {
+		std::array<float, 32> scores;
+		scores[0] = 0.0f;
+		for (size_t i = 1; i < scores.size(); ++i) {
+			scores[i] = 2.0f / std::sqrt(float(i)); // finish off vertices with few triangles left
+		}
+		return scores;
+	} ();
+
+	struct VertexState {
+		uint32_t firstTri = 0; // in vertTris
+		uint32_t numTris = 0;  // not emitted yet
+		int cachePos = -1;
+		float score = 0.0f;
+	};
+	const auto calcScore = [](const VertexState& v) {
+		if (v.numTris == 0)
+			return -1.0f;
+		return ((v.cachePos >= 0) ? cacheScores[v.cachePos] : 0.0f) + valenceScores[std::min<size_t>(v.numTris, valenceScores.size() - 1)];
+	};
+
+	const uint32_t numTris = static_cast<uint32_t>(indcs.size() / 3);
+	std::vector<VertexState> verts(numVerts);
+	std::vector<uint32_t> vertTris(indcs.size());
+	std::vector<uint8_t> emitted(numTris, 0);
+
+	for (const uint32_t idx : indcs) {
+		verts[idx].numTris++;
+	}
+	for (uint32_t i = 0, offset = 0; i < numVerts; ++i) {
+		verts[i].firstTri = offset;
+		offset += verts[i].numTris;
+		verts[i].score = calcScore(verts[i]);
+		verts[i].numTris = 0;
+	}
+	for (uint32_t i = 0; i < indcs.size(); ++i) {
+		auto& v = verts[indcs[i]];
+		vertTris[v.firstTri + v.numTris++] = i / 3;
+	}
+
+	const auto triScore = [&](uint32_t tri) {
+		return verts[indcs[tri * 3 + 0]].score + verts[indcs[tri * 3 + 1]].score + verts[indcs[tri * 3 + 2]].score;
+	};
+
+	std::vector<uint32_t> result;
+	result.reserve(indcs.size());
+
+	std::array<uint32_t, CACHE_SIZE + 3> cache;
+	int cacheCount = 0;
+	uint32_t nextTri = 0;
+	uint32_t bestTri = NO_TRIANGLE;
+
+	while (result.size() < indcs.size()) {
+		if (bestTri == NO_TRIANGLE) {
+			while (emitted[nextTri]) {
+				++nextTri;
+			}
+			bestTri = nextTri;
+		}
+
+		const std::array<uint32_t, 3> tri = { indcs[bestTri * 3 + 0], indcs[bestTri * 3 + 1], indcs[bestTri * 3 + 2] };
+		result.insert(result.end(), tri.begin(), tri.end());
+		emitted[bestTri] = 1;
+
+		for (const uint32_t idx : tri) {
+			auto& v = verts[idx];
+			const auto begin = vertTris.begin() + v.firstTri;
+			const auto it = std::find(begin, begin + v.numTris, bestTri);
+			if (it != begin + v.numTris) // degenerate triangles use a vertex twice
+				std::iter_swap(it, begin + --v.numTris);
+		}
+
+		std::array<uint32_t, CACHE_SIZE + 3> newCache;
+		int newCount = 0;
+		const auto addToCache = [&](uint32_t idx) {
+			if (std::find(newCache.begin(), newCache.begin() + newCount, idx) == newCache.begin() + newCount)
+				newCache[newCount++] = idx;
+		};
+		for (const uint32_t idx : tri) {
+			addToCache(idx);
+		}
+		for (int i = 0; i < cacheCount; ++i) {
+			addToCache(cache[i]);
+		}
+
+		for (int i = 0; i < newCount; ++i) {
+			auto& v = verts[newCache[i]];
+			v.cachePos = (i < CACHE_SIZE) ? i : -1;
+			v.score = calcScore(v);
+		}
+		cache = newCache;
+		cacheCount = std::min(newCount, CACHE_SIZE);
+
+		bestTri = NO_TRIANGLE;
+		float bestScore = -1.0f;
+		for (int i = 0; i < cacheCount; ++i) {
+			const auto& v = verts[cache[i]];
+			for (uint32_t j = 0; j < v.numTris; ++j) {
+				const uint32_t candidate = vertTris[v.firstTri + j];
+				if (const float score = triScore(candidate); score > bestScore) {
+					bestScore = score;
+					bestTri = candidate;
+				}
+			}
+		}
+	}
+
+	indcs = std::move(result);
 }
 
 void ModelLog::LogModelProperties(const S3DModel& model)

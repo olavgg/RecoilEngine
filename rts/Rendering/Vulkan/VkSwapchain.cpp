@@ -361,6 +361,7 @@ bool VkSwapchain::InitZeroGL(const VkContext& ctx, SDL_Window* vulkanWindow, uin
 
 	active = true;
 	zeroGlMode = true;
+	ApplyHdrMetadata(ctx);
 	LOG("[VkSwapchain] Pure Zero-OpenGL VK_KHR_swapchain active: %ux%u (%zu images, mode=%s, ZERO compat FBOs)",
 		swapExtent.width, swapExtent.height, swapImages.size(), GetPresentModeName());
 	return true;
@@ -398,7 +399,7 @@ bool VkSwapchain::SubmitAndPresentZeroGL(
 	const VkContext& ctx,
 	uint32_t imgIdx,
 	VkSemaphore imgAvailSem,
-	VkCommandBuffer cmd,
+	std::span<const VkCommandBufferSubmitInfo> cmdBufs,
 	VkFence fence,
 	uint32_t winW,
 	uint32_t winH,
@@ -413,10 +414,6 @@ bool VkSwapchain::SubmitAndPresentZeroGL(
 	waitSem.semaphore = imgAvailSem;
 	waitSem.stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
 
-	VkCommandBufferSubmitInfo cbSub{};
-	cbSub.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-	cbSub.commandBuffer = cmd;
-
 	VkSemaphoreSubmitInfo sigSem{};
 	sigSem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
 	sigSem.semaphore = renderFinishedSems[imgIdx];
@@ -426,8 +423,8 @@ bool VkSwapchain::SubmitAndPresentZeroGL(
 	sub.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
 	sub.waitSemaphoreInfoCount = 1;
 	sub.pWaitSemaphoreInfos = &waitSem;
-	sub.commandBufferInfoCount = 1;
-	sub.pCommandBufferInfos = &cbSub;
+	sub.commandBufferInfoCount = static_cast<uint32_t>(cmdBufs.size());
+	sub.pCommandBufferInfos = cmdBufs.data();
 	sub.signalSemaphoreInfoCount = 1;
 	sub.pSignalSemaphoreInfos = &sigSem;
 

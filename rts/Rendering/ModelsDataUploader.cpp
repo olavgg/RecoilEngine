@@ -25,6 +25,7 @@
 #include "Rendering/Models/ModelsLock.h"
 #include "Rendering/Units/UnitDrawer.h"
 #include "Rendering/Features/FeatureDrawer.h"
+#include "Rendering/Vulkan/VkRenderer.h"
 #include "Sim/Misc/GlobalSynced.h"
 #include "Game/GlobalUnsynced.h"
 
@@ -201,6 +202,8 @@ void TransformsUploader::Update()
 		return;
 
 	SCOPED_TIMER("TransformsUploader::Update");
+
+	vkRenderer.NotifyTransformsChanged();
 
 	//auto lock = CModelsLock::GetScopedLock();
 

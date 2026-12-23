@@ -17,27 +17,26 @@ struct TerrainTaskPayload {
 taskPayloadSharedEXT TerrainTaskPayload payload;
 
 layout(location = 0) out vec3 outWorldPos[];
-layout(location = 1) out vec2 outMapUV[];
-layout(location = 2) out vec4 outCurrClip[];
-layout(location = 3) out vec4 outPrevClip[];
-layout(location = 4) out vec3 outNormal[];
+layout(location = 1) out vec3 outNormal[];
 
-vec2 AlignHeightUV(vec2 mapUV, vec2 hmSize) {
-	return (clamp(mapUV, vec2(0.0), vec2(1.0)) * (hmSize - 1.0) + 0.5) / hmSize;
-}
+ivec2 gHeightMax;
 
-void EvalTerrainVertex(uint heightSlot, vec2 mapUV, vec2 hmSize, vec2 eps, out vec3 outWp, out vec3 outN) {
-	vec2 hUV = AlignHeightUV(mapUV, hmSize);
-	float h  = textureLod(uBindlessTex[nonuniformEXT(heightSlot)], hUV, 0.0).r;
-	float hL = textureLod(uBindlessTex[nonuniformEXT(heightSlot)], hUV - vec2(eps.x, 0.0), 0.0).r;
-	float hR = textureLod(uBindlessTex[nonuniformEXT(heightSlot)], hUV + vec2(eps.x, 0.0), 0.0).r;
-	float hD = textureLod(uBindlessTex[nonuniformEXT(heightSlot)], hUV - vec2(0.0, eps.y), 0.0).r;
-	float hU = textureLod(uBindlessTex[nonuniformEXT(heightSlot)], hUV + vec2(0.0, eps.y), 0.0).r;
-	float dx = ubo.mapSize.x * eps.x * 2.0;
-	float dz = ubo.mapSize.y * eps.y * 2.0;
-	outN = normalize(vec3((hL - hR) / max(dx, 1.0), 1.0, (hD - hU) / max(dz, 1.0)));
-
-	vec2 worldXZ = mapUV * ubo.mapSize.xy;
+void EvalTerrainVertex(uint heightSlot, uvec2 grid, vec2 invGrid, out vec3 outWp, out vec3 outN) {
+	ivec2 texel = ivec2(grid);
+	float h = texelFetch(uBindlessTex[nonuniformEXT(heightSlot)], texel, 0).r;
+	if (ubo.mapTexSlots0.x >= 4u) {
+		vec2 n = texelFetch(uBindlessTex[nonuniformEXT(ubo.mapTexSlots0.x)], texel, 0).rg;
+		outN = vec3(n.x, sqrt(max(1.0 - dot(n, n), 0.0)), n.y);
+	} else {
+		ivec2 lo = max(texel - 1, ivec2(0));
+		ivec2 hi = min(texel + 1, gHeightMax);
+		float hL = texelFetch(uBindlessTex[nonuniformEXT(heightSlot)], ivec2(lo.x, texel.y), 0).r;
+		float hR = texelFetch(uBindlessTex[nonuniformEXT(heightSlot)], ivec2(hi.x, texel.y), 0).r;
+		float hD = texelFetch(uBindlessTex[nonuniformEXT(heightSlot)], ivec2(texel.x, lo.y), 0).r;
+		float hU = texelFetch(uBindlessTex[nonuniformEXT(heightSlot)], ivec2(texel.x, hi.y), 0).r;
+		outN = normalize(vec3((hL - hR) / 16.0, 1.0, (hD - hU) / 16.0));
+	}
+	vec2 worldXZ = vec2(grid) * invGrid * ubo.mapSize.xy;
 	outWp = vec3(worldXZ.x, h, worldXZ.y);
 }
 
@@ -56,12 +55,10 @@ void main() {
 	SetMeshOutputsEXT(totalVerts, totalPrims);
 
 	uint heightSlot = ubo.featureFlags.z;
-	vec2 hmSize = vec2(textureSize(uBindlessTex[nonuniformEXT(heightSlot)], 0));
-	uvec2 mapQuadsU = max(uvec2(hmSize) - uvec2(1u), uvec2(1u));
-	vec2 eps = vec2(1.0) / max(hmSize, vec2(2.0));
+	gHeightMax = textureSize(uBindlessTex[nonuniformEXT(heightSlot)], 0) - 1;
 
 	// Exact 1:1 heightmap quads (mapx x mapy, 8 elmos/vertex)
-	uvec2 gridMaxU = mapQuadsU;
+	uvec2 gridMaxU = uvec2(max(gHeightMax, ivec2(1)));
 	vec2 invGrid = vec2(1.0) / vec2(gridMaxU);
 	uint stepG = 8u / max(lod, 1u);
 
@@ -76,40 +73,36 @@ void main() {
 		// Bit-exact integer grid coordinates guarantee ZERO cracks across all patch borders!
 		uint gx = min(patchX * 8u + ix * stepG, gridMaxU.x);
 		uint gz = min(patchZ * 8u + iz * stepG, gridMaxU.y);
-		vec2 mapUV = vec2(gx, gz) * invGrid;
 
 		vec3 wp;
 		vec3 nrm;
 		bool stitched = false;
 
 		if ((ix == 0u && stitchL && (iz & 1u) == 1u) || (ix == lod && stitchR && (iz & 1u) == 1u)) {
-			vec2 uvA = vec2(gx, max(gz, stepG) - stepG) * invGrid;
-			vec2 uvB = vec2(gx, min(gz + stepG, gridMaxU.y)) * invGrid;
+			uvec2 gridA = uvec2(gx, max(gz, stepG) - stepG);
+			uvec2 gridB = uvec2(gx, min(gz + stepG, gridMaxU.y));
 			vec3 wpA, wpB, nA, nB;
-			EvalTerrainVertex(heightSlot, uvA, hmSize, eps, wpA, nA);
-			EvalTerrainVertex(heightSlot, uvB, hmSize, eps, wpB, nB);
+			EvalTerrainVertex(heightSlot, gridA, invGrid, wpA, nA);
+			EvalTerrainVertex(heightSlot, gridB, invGrid, wpB, nB);
 			wp = 0.5 * (wpA + wpB);
 			nrm = normalize(nA + nB);
 			stitched = true;
 		} else if ((iz == 0u && stitchD && (ix & 1u) == 1u) || (iz == lod && stitchU && (ix & 1u) == 1u)) {
-			vec2 uvA = vec2(max(gx, stepG) - stepG, gz) * invGrid;
-			vec2 uvB = vec2(min(gx + stepG, gridMaxU.x), gz) * invGrid;
+			uvec2 gridA = uvec2(max(gx, stepG) - stepG, gz);
+			uvec2 gridB = uvec2(min(gx + stepG, gridMaxU.x), gz);
 			vec3 wpA, wpB, nA, nB;
-			EvalTerrainVertex(heightSlot, uvA, hmSize, eps, wpA, nA);
-			EvalTerrainVertex(heightSlot, uvB, hmSize, eps, wpB, nB);
+			EvalTerrainVertex(heightSlot, gridA, invGrid, wpA, nA);
+			EvalTerrainVertex(heightSlot, gridB, invGrid, wpB, nB);
 			wp = 0.5 * (wpA + wpB);
 			nrm = normalize(nA + nB);
 			stitched = true;
 		}
 
 		if (!stitched) {
-			EvalTerrainVertex(heightSlot, mapUV, hmSize, eps, wp, nrm);
+			EvalTerrainVertex(heightSlot, uvec2(gx, gz), invGrid, wp, nrm);
 		}
 
 		outWorldPos[v] = wp;
-		outMapUV[v] = mapUV;
-		outCurrClip[v] = ubo.unjitteredViewProj * vec4(wp, 1.0);
-		outPrevClip[v] = ubo.prevViewProj * vec4(wp, 1.0);
 		outNormal[v] = nrm;
 		gl_MeshVerticesEXT[v].gl_Position = ubo.viewProj * vec4(wp, 1.0);
 	}

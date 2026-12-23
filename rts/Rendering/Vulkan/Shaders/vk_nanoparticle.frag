@@ -3,6 +3,8 @@
 #extension GL_GOOGLE_include_directive : require
 #include "vk_common.glsl"
 
+layout(constant_id = 0) const uint WATER_SIDE = 0u; // 1 = only what is below the water, 2 = only what is above it
+
 layout(set = 1, binding = 0) uniform FrameUBOBinding { FrameUBOData ubo; };
 
 layout(location = 0) in vec4 inColor;
@@ -46,6 +48,9 @@ float ValueNoise3(vec3 value) {
 }
 
 void main() {
+	if ((WATER_SIDE == 1u && inWorldPos.y > 0.0) || (WATER_SIDE == 2u && inWorldPos.y <= 0.0))
+		discard;
+
 	float hueJitter = ubo.nanoParams2.y;
 	vec3 tint = vec3(1.0) + hueJitter * vec3(
 		sin(inSeed),
@@ -95,5 +100,6 @@ void main() {
 	vec4 solidOut = vec4(baseCol, inColor.a * alphaMul) * inFade;
 	if (any(isnan(solidOut)) || any(isinf(solidOut)))
 		discard;
+	solidOut.rgb /= ParticleLayerPeak(ubo.hdrParams);
 	outHdr = clamp(solidOut, vec4(0.0), vec4(64.0));
 }

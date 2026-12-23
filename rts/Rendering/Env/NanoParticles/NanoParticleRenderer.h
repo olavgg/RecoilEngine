@@ -11,6 +11,7 @@
 #include "Rendering/GL/myGL.h"
 #include "Rendering/GL/VAO.h"
 #include "Rendering/GL/VBO.h"
+#include "System/AABB.hpp"
 #include "System/UnorderedMap.hpp"
 
 namespace Shader {
@@ -57,7 +58,7 @@ public:
 	void Draw(bool drawAboveWater, bool drawBelowWater, bool drawReflection, bool drawRefraction);
 
 	/// Collects visible nano-particle instances directly into a 64-byte-per-instance Vulkan SSBO buffer.
-	size_t CollectForVulkan(void* dstBuf, size_t maxInstances);
+	size_t CollectForVulkan(void* dstBuf, size_t maxInstances, AABB& outBounds);
 
 	/// Adds this frame's visible particles to the shared projectile minimap buffer.
 	void DrawOnMinimap() const;
@@ -171,7 +172,7 @@ extern Renderer* renderer;
 
 /// Null-safe wrappers for the draw call sites.
 void Draw(bool drawAboveWater, bool drawBelowWater, bool drawReflection, bool drawRefraction);
-size_t CollectForVulkan(void* dstBuf, size_t maxInstances);
+size_t CollectForVulkan(void* dstBuf, size_t maxInstances, AABB& outBounds);
 void DrawOnMinimap();
 
 } // namespace NanoParticles

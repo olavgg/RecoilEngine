@@ -65,6 +65,9 @@ struct VkTextureCache {
 	VkSampler linearClampNoMipSampler = VK_NULL_HANDLE;
 	VkSampler nearestClampSampler = VK_NULL_HANDLE;
 	VkSampler nearestRepeatSampler = VK_NULL_HANDLE;
+	// Textures that wrap differently per axis or mirror: [linear, linear without mips, nearest, linear isotropic][S * WRAP_COUNT + T]
+	enum WrapMode : uint8_t { WRAP_REPEAT = 0, WRAP_CLAMP = 1, WRAP_MIRROR = 2, WRAP_COUNT = 3 };
+	VkSampler axisWrapSamplers[4][WRAP_COUNT * WRAP_COUNT]{};
 	VkSampler linearRepeatSamplers[4]{};
 	VkSampler linearClampSamplers[4]{};
 	uint32_t activeAnisoTier = 3;
@@ -78,8 +81,13 @@ struct VkTextureCache {
 		bool nearest = false;
 		bool useMipmaps = true;
 		bool pinned = false;
+		VkImageView externalView = VK_NULL_HANDLE; // BindExternalView, image is empty then
 		bool inUse = false;
 		bool needsLayoutInit = false;
+		// 0: both axes follow clampEdge, else index + 1 into axisWrapSamplers
+		uint8_t axisWrap = 0;
+		// Sampler tier the GL texture asked for with GL_TEXTURE_MAX_ANISOTROPY; see SamplerForGLDraw
+		uint8_t glAnisoTier = 0;
 	};
 
 	struct PendingLayoutInit {
@@ -252,7 +260,8 @@ struct VkTextureCache {
 		bool renderTarget,
 		uint32_t existingSlot = UINT32_MAX,
 		bool pinned = true,
-		bool useMipmaps = true
+		bool useMipmaps = true,
+		bool cube = false
 	);
 
 	bool UploadSubImage2D(
@@ -264,7 +273,8 @@ struct VkTextureCache {
 		uint32_t h,
 		uint32_t mipLevel,
 		const void* pixels,
-		uint32_t bytesPerPixel
+		uint32_t bytesPerPixel,
+		uint32_t layer = 0 // cube map face
 	);
 
 	bool UploadCompressedMip(
@@ -274,13 +284,25 @@ struct VkTextureCache {
 		uint32_t width,
 		uint32_t height,
 		const void* data,
-		uint32_t dataSize
+		uint32_t dataSize,
+		uint32_t layer = 0 // cube map face
 	);
 
 	bool GenerateMipmapsForSlot(const VkContext& ctx, uint32_t slot);
 	bool QueueMipGen(uint32_t slot);
 	void UpdateSamplerForSlot(const VkContext& ctx, uint32_t slot, bool clampEdge, bool nearest, bool useMipmaps = true);
+	void SetSlotWrap(const VkContext& ctx, uint32_t slot, WrapMode wrapS, WrapMode wrapT);
+	// Single-mip 3D texture holding w * h * d tightly packed texels; FALLBACK_WHITE when it can't be created
+	uint32_t CreateVolumeTexture(const VkContext& ctx, uint32_t w, uint32_t h, uint32_t d, VkFormat format,
+		const void* pixels, uint32_t bytesPerPixel, bool clampEdge, bool nearest);
+	VkSampler SamplerForEntry(const Entry& entry) const;
+	// Scripted shaders get the anisotropy their texture asked for (none by default), as in OpenGL.
+	// Foliage sparkles when it is filtered more sharply than its author saw it.
+	VkSampler SamplerForGLDraw(const Entry& entry) const;
+	void SetSlotAnisotropy(uint32_t slot, float anisotropy);
 	void ReleaseSlot(const VkContext& ctx, uint32_t slot);
+	// Makes an image owned by someone else sampleable through the bindless set. Returns the (reserved) slot.
+	uint32_t BindExternalView(const VkContext& ctx, VkImageView view, uint32_t slot, bool nearest = true);
 
 	// Zero-stall async upload ring & deferred resource retirement for Zero-GL single-cmd loop
 	void BeginFrameUploads(const VkContext& ctx, uint32_t frameIdx);

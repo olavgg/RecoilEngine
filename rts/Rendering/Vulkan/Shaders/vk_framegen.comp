@@ -16,74 +16,75 @@ layout(set = 1, binding = 7, rgba8)   writeonly uniform image2D uOutDisplay;
 layout(set = 1, binding = 8, r32f)    writeonly uniform image2D uOutDepth;
 layout(set = 1, binding = 9, rgba8)   writeonly uniform image2D uOutNormal;
 
-// Flicker-Free Zero-Latency Forward-Reprojection 2x Frame Generation:
+// Zero-Latency Forward-Reprojection 2x Frame Generation:
 //  - ubo.unjitteredViewProj = current generated frame's exact camera VP (t = N + 0.5)
-//  - ubo.invViewProj        = inverse(current VP)
 //  - ubo.prevViewProj       = latest real frame's exact camera VP (t = N)
 //  - ubo.viewProj           = inverse(latest real frame's VP)
+//  - ubo.invViewProj        = clip space of the latest real frame to the current one's
 //  - ubo.shadowViewProj     = previous-previous real frame's VP (t = N - 1) for separating camera vs object motion
+//  - ubo.jitterParams.xy    = sub-pixel NDC jitter the latest real frame's G-buffer was rasterized with
+
+// Catmull-Rom keeps the sharpness of real frames; plain bilinear alternates sharp/soft every other frame in motion
+vec3 SampleDisplaySharp(vec2 uv, vec2 res) {
+	vec2 p = uv * res;
+	vec2 c = floor(p - 0.5) + 0.5;
+	vec2 f = p - c;
+	vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+	vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+	vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+	vec2 w3 = f * f * (-0.5 + 0.5 * f);
+	vec2 w12 = w1 + w2;
+	vec2 t0  = (c - 1.0) / res;
+	vec2 t3  = (c + 2.0) / res;
+	vec2 t12 = (c + w2 / w12) / res;
+
+	vec3 mid = textureLod(uCurrDisplay, t12, 0.0).rgb;
+	vec3 top = textureLod(uCurrDisplay, vec2(t12.x, t0.y), 0.0).rgb;
+	vec3 lft = textureLod(uCurrDisplay, vec2(t0.x, t12.y), 0.0).rgb;
+	vec3 rgt = textureLod(uCurrDisplay, vec2(t3.x, t12.y), 0.0).rgb;
+	vec3 bot = textureLod(uCurrDisplay, vec2(t12.x, t3.y), 0.0).rgb;
+	float wMid = w12.x * w12.y, wTop = w12.x * w0.y, wLft = w0.x * w12.y, wRgt = w3.x * w12.y, wBot = w12.x * w3.y;
+	vec3 sum = mid * wMid + top * wTop + lft * wLft + rgt * wRgt + bot * wBot;
+	vec3 lo = min(mid, min(min(top, bot), min(lft, rgt)));
+	vec3 hi = max(mid, max(max(top, bot), max(lft, rgt)));
+	return clamp(sum / (wMid + wTop + wLft + wRgt + wBot), lo, hi);
+}
+
 void main() {
 	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 dispRes = ivec2(ubo.renderParams.zw);
 	if (px.x >= dispRes.x || px.y >= dispRes.y) return;
 
 	vec2 uv = (vec2(px) + 0.5) / vec2(dispRes);
+	vec2 jitterUV = 0.5 * ubo.jitterParams.xy;
 
-	// 1. Two-step exact 3D depth-aware camera reprojection from current camera (t = N + 0.5) into latest real frame (t = N)
-	float d0 = texture(uDepthTex, uv).r;
+	// 1. Exact 3D depth-aware camera reprojection from current camera (t = N + 0.5) into latest real frame (t = N)
 	vec2 srcUV = uv;
+	float d0 = SampleNearestDepth(uDepthTex, uv + jitterUV);
 	float outDepth = d0;
-
-	if (d0 < 0.9999) {
-		// Step 1: initial estimate using depth at uv
-		vec3 wp0 = ReconstructWorldPos(uv, d0, ubo.invViewProj);
-		vec4 p0 = ubo.prevViewProj * vec4(wp0, 1.0);
-		if (p0.w > 1e-5) {
-			vec2 uv1 = clamp((p0.xy / p0.w) * 0.5 + 0.5, vec2(0.0), vec2(1.0));
-			// Step 2: refine using depth sampled at uv1 in the real frame's camera space
-			float d1 = texture(uDepthTex, uv1).r;
-			if (d1 < 0.9999) {
-				vec3 wp1 = ReconstructWorldPos(uv1, d1, ubo.viewProj);
-				vec4 c1 = ubo.unjitteredViewProj * vec4(wp1, 1.0);
-				if (c1.w > 1e-5) {
-					vec2 proj1 = (c1.xy / c1.w) * 0.5 + 0.5;
-					// Newton step corrects residual parallax on slopes & unit silhouettes
-					vec2 uv2 = uv1 + (uv - proj1);
-					if (uv2.x >= 0.0 && uv2.x <= 1.0 && uv2.y >= 0.0 && uv2.y <= 1.0) {
-						float d2 = texture(uDepthTex, uv2).r;
-						if (d2 < 0.9999) {
-							vec3 wp2 = ReconstructWorldPos(uv2, d2, ubo.viewProj);
-							vec4 c2 = ubo.unjitteredViewProj * vec4(wp2, 1.0);
-							if (c2.w > 1e-5) {
-								srcUV = uv2;
-								outDepth = clamp(c2.z / c2.w, 0.0, 1.0);
-							}
-						}
-					} else {
-						srcUV = uv1;
-						outDepth = clamp(c1.z / c1.w, 0.0, 1.0);
-					}
-				}
-			}
-		}
-	}
+	bool cameraMoved = (ubo.unjitteredViewProj != ubo.prevViewProj);
+	if (cameraMoved)
+		ReprojectRenderedDepth(uDepthTex, uv, jitterUV, ubo.invViewProj, srcUV, outDepth);
 
 	// 2. Smooth forward extrapolation (+0.5 frame) for moving units ONLY (zero backward ping-pong, zero static flicker!)
-	vec4 gn = texture(uNormalTex, srcUV);
+	vec4 gn = texture(uNormalTex, srcUV + jitterUV);
 	bool isModel = (gn.w > 0.01);
 	if (isModel && outDepth < 0.9999) {
-		// Isolate dynamic object velocity by subtracting static camera reprojection between real frames N-1 and N
-		float dReal = texture(uDepthTex, srcUV).r;
-		vec3 wpReal = ReconstructWorldPos(srcUV, dReal, ubo.viewProj);
+		// Isolate dynamic object velocity by subtracting static camera reprojection between real frames N-1 and N.
+		// Motion and depth must come from the same texel, or camera parallax at silhouettes reads as object motion.
+		ivec2 rendRes = textureSize(uDepthTex, 0);
+		ivec2 rendPx = clamp(ivec2((srcUV + jitterUV) * vec2(rendRes)), ivec2(0), rendRes - 1);
+		vec2 texelUV = (vec2(rendPx) + 0.5) / vec2(rendRes) - jitterUV;
+		vec3 wpReal = ReconstructWorldPos(texelUV, texelFetch(uDepthTex, rendPx, 0).r, ubo.viewProj);
 		vec4 prevPrevClip = ubo.shadowViewProj * vec4(wpReal, 1.0);
-		vec2 camMv = (prevPrevClip.w > 1e-5) ? (((prevPrevClip.xy / prevPrevClip.w) * 0.5 + 0.5) - srcUV) : vec2(0.0);
-		vec2 totalMv = texture(uMotionTex, srcUV).rg;
+		vec2 camMv = (prevPrevClip.w > 1e-5) ? (((prevPrevClip.xy / prevPrevClip.w) * 0.5 + 0.5) - texelUV) : vec2(0.0);
+		vec2 totalMv = texelFetch(uMotionTex, rendPx, 0).rg;
 		vec2 objMv = totalMv - camMv;
 		float objSpeed = length(objMv);
 		// Only apply bounded forward extrapolation for smooth moving units (never smears fast teleports/projectiles)
 		if (objSpeed > 0.00025 && objSpeed < 0.035) {
 			vec2 candUV = clamp(srcUV + objMv * 0.5, vec2(0.0), vec2(1.0));
-			vec4 candGn = texture(uNormalTex, candUV);
+			vec4 candGn = texture(uNormalTex, candUV + jitterUV);
 			if (candGn.w > 0.01) {
 				srcUV = candUV;
 				gn = candGn;
@@ -96,11 +97,11 @@ void main() {
 	if (max(camJump.x, camJump.y) > 0.25) {
 		srcUV = uv;
 		outDepth = d0;
-		gn = texture(uNormalTex, uv);
+		gn = texture(uNormalTex, uv + jitterUV);
 		isModel = (gn.w > 0.01);
 	}
 
-	vec3 outRgb = texture(uCurrDisplay, srcUV).rgb;
+	vec3 outRgb = (srcUV == uv) ? texelFetch(uCurrDisplay, px, 0).rgb : SampleDisplaySharp(srcUV, vec2(dispRes));
 	float emitAmt = clamp(max(outRgb.r, max(outRgb.g, outRgb.b)) - 0.85, 0.0, 1.0);
 	float meta = isModel ? (0.50 + 0.50 * emitAmt) : ((outDepth < 0.9999) ? 0.25 : 0.0);
 	vec3 encN = (dot(gn.xyz, gn.xyz) > 0.01) ? (normalize(gn.xyz) * 0.5 + 0.5) : vec3(0.5, 1.0, 0.5);

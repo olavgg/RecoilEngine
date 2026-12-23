@@ -2,10 +2,12 @@
 /* This file is part of the Spring engine (GPL v2 or later), see LICENSE.html */
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
 #include "vk_common.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
+layout(set = 0, binding = 0) uniform sampler2D uBindlessTex[];
 layout(set = 1, binding = 0) uniform FrameUBOBinding { FrameUBOData ubo; };
 layout(set = 1, binding = 1) uniform accelerationStructureEXT uTlas;
 layout(std430, set = 1, binding = 2) readonly buffer RTMetaBuf { RTInstanceMeta rtMeta[]; };
@@ -17,6 +19,8 @@ layout(set = 1, binding = 7) uniform sampler2D uRtxHistory;
 layout(set = 1, binding = 8) uniform sampler2D uHdrIn;
 layout(set = 1, binding = 9, rgba16f) writeonly uniform image2D uRtxOut;
 layout(set = 1, binding = 10, rgba16f) writeonly uniform image2D uHdrOut;
+
+#include "vk_sun_ray.glsl"
 
 void main() {
 	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -54,14 +58,9 @@ void main() {
 		float camDist = length(wp - ubo.cameraPos.xyz);
 		vec3 rayOrigin = wp + liftDir * max(1.4, camDist * 0.0018) + L * 0.4;
 
-		rayQueryEXT rq;
-		rayQueryInitializeEXT(
-			rq, uTlas,
-			gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
-			0xFF, rayOrigin, 0.4, rayDir, 15000.0
-		);
-		while (rayQueryProceedEXT(rq)) {}
-		shadowVis = (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
+		shadowVis = TraceSunRay(rayOrigin, 0.4, rayDir);
+		if (nrmMeta.w <= 0.02 && ubo.smokeShadow.x != 0u)
+			shadowVis *= dot(SampleSmokeShadow(uBindlessTex[nonuniformEXT(ubo.smokeShadow.x)], ubo.shadowViewProj, wp), vec3(0.299, 0.587, 0.114));
 	}
 
 	// Temporal stabilization via exact motion vectors

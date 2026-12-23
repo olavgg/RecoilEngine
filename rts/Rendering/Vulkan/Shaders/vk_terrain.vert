@@ -8,10 +8,7 @@ layout(set = 0, binding = 0) uniform sampler2D uBindlessTex[];
 layout(set = 1, binding = 0) uniform FrameUBOBinding { FrameUBOData ubo; };
 
 layout(location = 0) out vec3 outWorldPos;
-layout(location = 1) out vec2 outMapUV;
-layout(location = 2) out vec4 outCurrClip;
-layout(location = 3) out vec4 outPrevClip;
-layout(location = 4) out vec3 outNormal;
+layout(location = 1) out vec3 outNormal;
 
 // Frustum-culled instanced fallback terrain (16x16 quad patches with dynamic 1x/2x LOD for non-mesh-shader GPUs)
 void main() {
@@ -63,8 +60,5 @@ void main() {
 	vec3 wp = vec3(mapUV.x * ubo.mapSize.x, h, mapUV.y * ubo.mapSize.y);
 
 	outWorldPos = wp;
-	outMapUV = mapUV;
-	outCurrClip = ubo.unjitteredViewProj * vec4(wp, 1.0);
-	outPrevClip = ubo.prevViewProj * vec4(wp, 1.0);
 	gl_Position = ubo.viewProj * vec4(wp, 1.0);
 }

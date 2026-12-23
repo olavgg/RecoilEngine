@@ -38,6 +38,8 @@ layout(set = 1, binding = 9, rgba8)   writeonly uniform image2D uOutNormal;
 
 // Hue-preserving highlight roll-off (avoids per-channel Reinhard boosting G/R on bright blue team armor into teal!)
 vec3 ToneMapBAR(vec3 hdr) {
+	if ((ubo.featureFlags.x & VK_FLAG_CLAMP_OUTPUT) != 0u)
+		return clamp(hdr, vec3(0.0), vec3(1.0));
 	vec3 x = max(hdr, vec3(0.0));
 	float peak = max(x.r, max(x.g, x.b));
 	if (peak <= 0.96)
@@ -94,18 +96,18 @@ float Luma(vec3 c) {
 }
 
 vec3 SampleDisplayColor(vec2 uv, bool hdrOut, float maxGammaPeak) {
-	vec3 hdr = texture(uHdrIn, uv).rgb;
+	vec3 hdr = textureLod(uHdrIn, uv, 0.0).rgb;
 	return hdrOut ? ToneMapBAR_HDR(hdr, maxGammaPeak) : ToneMapBAR(hdr);
 }
 
 // Crisp FXAA 3.11 edge-guided anti-aliasing for native (DLSS=Off) rendering:
 // Smooths unit silhouettes, antennas, cliff edges & shadows without blurring flat terrain/armor textures!
-vec3 ApplyFXAA(vec2 uv, vec2 invRes, vec3 rgbM, bool hdrOut, float maxGammaPeak) {
+vec3 ApplyFXAA(vec2 uv, vec2 invRes, vec3 rgbM, vec3 nU, vec3 nD, vec3 nL, vec3 nR, bool hdrOut, float maxGammaPeak) {
 	float lumaM = Luma(rgbM);
-	float lumaN = Luma(SampleDisplayColor(uv + vec2(0.0, -invRes.y), hdrOut, maxGammaPeak));
-	float lumaS = Luma(SampleDisplayColor(uv + vec2(0.0,  invRes.y), hdrOut, maxGammaPeak));
-	float lumaW = Luma(SampleDisplayColor(uv + vec2(-invRes.x, 0.0), hdrOut, maxGammaPeak));
-	float lumaE = Luma(SampleDisplayColor(uv + vec2( invRes.x, 0.0), hdrOut, maxGammaPeak));
+	float lumaN = Luma(nU);
+	float lumaS = Luma(nD);
+	float lumaW = Luma(nL);
+	float lumaE = Luma(nR);
 
 	float lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
 	float lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
@@ -182,11 +184,13 @@ vec3 ApplyFXAA(vec2 uv, vec2 invRes, vec3 rgbM, bool hdrOut, float maxGammaPeak)
 	bool correctVar = (((isDir1 ? end1 : end2) < 0.0) != isMltAvg);
 	float edgeBlend = correctVar ? max(pixelOff, 0.0) : 0.0;
 
-	// Conservative subpixel AA (0.50 cap preserves crisp armor & ground details)
+	// Weak, to keep armor and ground details crisp, except for a pixel that differs from all others around it: that is
+	// a part of a model narrower than a pixel, of which multisampling would only show the share that it covers
 	float lumaAvg3x3 = (2.0 * (lumaNS + lumaWE) + lumaNWSW + lumaNESE) * (1.0 / 12.0);
 	float subpixOff = clamp(abs(lumaAvg3x3 - lumaM) / max(lumaRange, 1e-5), 0.0, 1.0);
+	float isolated = smoothstep(0.65, 0.95, subpixOff) * smoothstep(0.12, 0.30, lumaRange);
 	subpixOff = (-2.0 * subpixOff + 3.0) * subpixOff * subpixOff;
-	float subpixBlend = subpixOff * subpixOff * 0.22;
+	float subpixBlend = subpixOff * subpixOff * mix(0.22, 0.75, isolated);
 
 	float finalBlend = max(edgeBlend, subpixBlend);
 	vec2 finalUv = uv;
@@ -211,34 +215,26 @@ void main() {
 	bool ngxDlss = (flags & VK_FLAG_NGX_DLSS) != 0u;
 	bool zeroGl = (flags & VK_FLAG_ZERO_GL) != 0u;
 	bool hdrOut = (flags & VK_FLAG_HDR_OUTPUT) != 0u;
+	bool widgetSharpens = (flags & VK_FLAG_WIDGET_SHARPEN) != 0u;
 	float maxGammaPeak = hdrOut ? max(ubo.hdrParams.z, 1.0) : 1.0;
 	bool isDlaa = (ubo.jitterParams.z > 0.5 && ubo.jitterParams.z < 1.5);
 
-	vec3 hdrC = texture(uHdrIn, uv).rgb;
-	vec3 finalRgb;
-	if (dlssOn) {
-		// Anti-ringing display-res RCAS sharpening (BAR's gfx_cas.lua is skipped in Zero-GL Vulkan)
-		vec3 c  = hdrOut ? ToneMapBAR_HDR(hdrC, maxGammaPeak) : ToneMapBAR(hdrC);
+	vec3 hdrC = textureLod(uHdrIn, uv, 0.0).rgb;
+	vec3 c = hdrOut ? ToneMapBAR_HDR(hdrC, maxGammaPeak) : ToneMapBAR(hdrC);
+	bool fxaa = !dlssOn && (flags & VK_FLAG_SKIP_FXAA) == 0u;
+	bool sharpen = !widgetSharpens && (dlssOn || fxaa); // BAR's gfx_cas.lua does it otherwise
+
+	vec3 finalRgb = c;
+	if (fxaa || sharpen) {
 		vec3 nU = SampleDisplayColor(uv + vec2(0.0, -invRes.y), hdrOut, maxGammaPeak);
 		vec3 nD = SampleDisplayColor(uv + vec2(0.0,  invRes.y), hdrOut, maxGammaPeak);
 		vec3 nL = SampleDisplayColor(uv + vec2(-invRes.x, 0.0), hdrOut, maxGammaPeak);
 		vec3 nR = SampleDisplayColor(uv + vec2( invRes.x, 0.0), hdrOut, maxGammaPeak);
-		float rcasStrength = ngxDlss
-			? (isDlaa ? 0.58 : 0.78)
-			: (isDlaa ? 0.58 : 0.80);
-		finalRgb = clamp(ApplyRCAS(c, nU, nD, nL, nR, rcasStrength, maxGammaPeak), vec3(0.0), vec3(maxGammaPeak));
-	} else {
-		// Native resolution: FXAA 3.11 edge smoothing + BAR gfx_cas-matched RCAS (skipped on Low quality for iGPU speed)
-		vec3 baseSdr = hdrOut ? ToneMapBAR_HDR(hdrC, maxGammaPeak) : ToneMapBAR(hdrC);
-		if ((flags & VK_FLAG_SKIP_FXAA) != 0u) {
-			finalRgb = clamp(baseSdr, vec3(0.0), vec3(maxGammaPeak));
-		} else {
-			finalRgb = clamp(ApplyFXAA(uv, invRes, baseSdr, hdrOut, maxGammaPeak), vec3(0.0), vec3(maxGammaPeak));
-			vec3 nU = SampleDisplayColor(uv + vec2(0.0, -invRes.y), hdrOut, maxGammaPeak);
-			vec3 nD = SampleDisplayColor(uv + vec2(0.0,  invRes.y), hdrOut, maxGammaPeak);
-			vec3 nL = SampleDisplayColor(uv + vec2(-invRes.x, 0.0), hdrOut, maxGammaPeak);
-			vec3 nR = SampleDisplayColor(uv + vec2( invRes.x, 0.0), hdrOut, maxGammaPeak);
-			finalRgb = clamp(ApplyRCAS(finalRgb, nU, nD, nL, nR, 0.72, maxGammaPeak), vec3(0.0), vec3(maxGammaPeak));
+		if (fxaa)
+			finalRgb = clamp(ApplyFXAA(uv, invRes, c, nU, nD, nL, nR, hdrOut, maxGammaPeak), vec3(0.0), vec3(maxGammaPeak));
+		if (sharpen) {
+			float strength = !dlssOn ? 0.72 : (isDlaa ? 0.58 : (ngxDlss ? 0.78 : 0.80));
+			finalRgb = ApplyRCAS(finalRgb, nU, nD, nL, nR, strength, maxGammaPeak);
 		}
 	}
 

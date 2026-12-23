@@ -383,6 +383,9 @@ void CWorldDrawer::Draw() const
 			DebugVisibilityDrawer::DrawWorld();
 			pathDrawer->DrawAll();
 		}
+#ifndef HEADLESS
+		vkRenderer.GetOverlayRenderer().MarkPostUnitPhase();
+#endif
 		DrawAlphaObjects();
 		if (globalRendering->drawWater && readMap->HasVisibleWater()) {
 			eventHandler.DrawWaterPost();
@@ -390,9 +393,6 @@ void CWorldDrawer::Draw() const
 		{
 			SCOPED_TIMER("Draw::World::DrawWorld");
 			SCOPED_GL_DEBUGGROUP("Draw::World::DrawWorld");
-#ifndef HEADLESS
-			vkRenderer.GetOverlayRenderer().MarkPostUnitPhase();
-#endif
 			eventHandler.DrawWorld();
 		}
 		DrawMiscObjects();

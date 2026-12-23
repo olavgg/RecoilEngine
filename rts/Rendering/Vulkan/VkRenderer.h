@@ -22,8 +22,11 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <span>
 #include <string>
+#include <unordered_set>
 
 #ifndef HEADLESS
 #include "VkContext.h"
@@ -36,11 +39,16 @@
 #include "VkRayTracing.h"
 #include "VkNeuralTex.h"
 #include "VkSharedTypes.h"
+#include "System/AABB.hpp"
 #include <vector>
 #endif
 
 class CUnit;
 class CFeature;
+class CSolidObject;
+struct FeatureDef;
+struct SolidObjectDef;
+struct UnitDef;
 class CMatrix44f;
 struct S3DModel;
 
@@ -85,20 +93,40 @@ public:
 	RecoilVk::VkTextureCache& GetTextureCache() { return texCache; }
 	RecoilVk::VkOverlayRenderer& GetOverlayRenderer() { return overlay; }
 	RecoilVk::VkGL4Runtime& GetGL4Runtime() { return gl4Runtime; }
-	VkImageView GetGL4DepthCopyView() const { return gl4DepthCopyImg.view; }
-	VkImageView GetShadowMapView() const { return shadowMap.view; }
+	// What is drawn before the units only sees the ground
+	VkImageView GetGL4DepthCopyView() const { return overlay.inGroundPhase ? gl4MapDepthImg.view : gl4DepthCopyImg.view; }
+	VkImageView GetGL4MapDepthView() const { return gl4MapDepthImg.view; }
+	VkImageView GetShadowMapView() const { return shadowMapValid ? shadowMap.view : VK_NULL_HANDLE; } // null: everything is lit
+	// Bindless slot of what's behind $map_gbuffer_* and $model_gbuffer_*, 0 without it
+	uint32_t GetWidgetGbufferSlot(uint32_t output) const { return widgetGbufferSlots[output]; }
 #endif
 
 	void ConfigNotify(const std::string& key, const std::string& value);
 
 	// True only in Pure Zero-OpenGL Vulkan mode (switching OpenGL <-> Vulkan always requires restart)
 	bool IsEnabled() const { return zeroGlMode && enabledConfig && !initFailed; }
+	// A widget sharpens the finished image, so vk_post.comp must not do it as well
+	void NotifyWidgetSharpening() { widgetSharpenFrame = frameCounter; }
+	// A shader reads the scene depth, or the one without models. They are only made on demand.
+	void NotifySceneDepthUse() { sceneDepthUseFrame = frameCounter; }
+	void NotifyMapDepthUse() { mapDepthUseFrame = frameCounter; }
+	enum WidgetGbufferOutput : uint32_t { WIDGET_GBUFFER_NORM, WIDGET_GBUFFER_DIFF, WIDGET_GBUFFER_EMIT, WIDGET_GBUFFER_MISC, WIDGET_GBUFFER_COUNT };
+	// Same for the G-buffer colours. Path tracing has its own lights and bloom, and doesn't provide them.
+	bool HasWidgetGbuffer() const;
+	/// Same, but for the settings as they are now: ConfigNotify hears of a change only on the next update
+	bool WillHaveWidgetGbuffer() const;
+	void NotifyWidgetGbufferUse(uint32_t output) { widgetGbufferUseFrame[output] = frameCounter; }
+	bool IsPresentTargetHdr() const { return presentHdrAllocated; }
+
 	bool IsActive() const { return zeroGlMode && enabledConfig && initialized && !initFailed; }
 	bool HasInitFailed() const { return initFailed; }
 	void MarkInitFailed() { initFailed = true; }
 
 	// Called when a map changes / reloads to invalidate cached map textures & RT terrain BLAS
 	void OnMapChanged();
+
+	// Called before transformsUploader clears the update list of transformsMemStorage
+	void NotifyTransformsChanged();
 
 	// Called when explosions or terraforming deform the heightmap so Vulkan terrain & RT BLAS update live
 	void NotifyHeightMapChanged();
@@ -159,11 +187,16 @@ private:
 	static constexpr uint32_t SHADOW_MAP_SIZE = 2048;
 	static constexpr uint32_t WATER_REFL_SIZE = 512;
 	static constexpr uint32_t MAX_INSTANCES = 32768;
+	static constexpr uint32_t SMOKE_SHADOW_CMD = MAX_INSTANCES; // in indirectBufs
+	static constexpr VkFormat SMOKE_SHADOW_FORMAT = VK_FORMAT_R8G8B8A8_UNORM;
 	static constexpr uint32_t MAX_TRANSFORMS = 1u << 19; // 512k transforms = 16 MB
+	static constexpr uint32_t MAX_STORED_TRANSFORMS = 1u << 20; // a larger transformsMemStorage is copied per object
+	static constexpr VkDeviceSize TRANSFORM_COPY_SIZE = 65536; // at most, in bytes
 	static constexpr uint32_t MAX_PARTICLE_VERTS = 131072;
 	static constexpr uint32_t MAX_PARTICLE_INDCS = 196608;
 	static constexpr uint32_t MAX_NANO_PARTICLES = 65536;
 	static constexpr uint32_t MAX_GROUND_DECALS  = 4096;
+	static constexpr uint32_t MAX_TERRAIN_PATCHES = 512 * 512; // a 64x64 map; beyond that patches keep full detail
 	static constexpr uint32_t MAX_GHOSTS         = 1024;
 	static constexpr uint32_t GHOST_TRA_RESERVE  = 32768;
 
@@ -206,27 +239,42 @@ private:
 	VkPipelineLayout hdrPresentPipeLayout = VK_NULL_HANDLE;
 
 	VkPipeline shadowPipe = VK_NULL_HANDLE;
+	VkPipeline smokeShadowPipe = VK_NULL_HANDLE;
+	VkPipeline shadowCutoutPipe = VK_NULL_HANDLE;
 	VkPipeline terrainShadowPipe = VK_NULL_HANDLE;
 	VkPipeline skyPipe = VK_NULL_HANDLE;
-	VkPipeline terrainPipe = VK_NULL_HANDLE;
-	VkPipeline terrainMeshPipe = VK_NULL_HANDLE;
-	VkPipeline modelUnitPipe = VK_NULL_HANDLE;
-	VkPipeline modelPipe = VK_NULL_HANDLE;
+	// [water reflection][map with voidGround or voidWater][neither ray tracing nor neural textures nor motion vectors]
+	VkPipeline terrainPipes[2][2][2]{};
+	VkPipeline terrainMeshPipes[2][2][2]{};
+	enum ModelPipeKind : uint32_t {
+		MODEL_PIPE_SOLID_UNITS, // finished units that aren't cloaked
+		MODEL_PIPE_OTHER,       // features and projectiles
+		MODEL_PIPE_TRANSLUCENT, // units under construction or cloaked
+		MODEL_PIPE_DEPTH_UNITS, // only the depth of MODEL_PIPE_SOLID_UNITS
+		MODEL_PIPE_DEPTH_OTHER,
+		MODEL_PIPE_COUNT
+	};
+	// [neither ray tracing nor neural textures nor motion vectors]
+	VkPipeline modelPipes[2][MODEL_PIPE_COUNT]{};
+	VkPipeline modelReflectionPipes[2][MODEL_PIPE_TRANSLUCENT]{};
 	VkPipeline modelBuildPipe = VK_NULL_HANDLE;
+	VkPipeline modelBuildWaterPipe = VK_NULL_HANDLE; // only draws what is below the water surface
 	VkPipeline ghostPipe = VK_NULL_HANDLE;
 	VkFormat ghostPipeColorFmt = VK_FORMAT_UNDEFINED;
 	VkPipeline waterPipe = VK_NULL_HANDLE;
 	// 1-attachment (hdrA-only, 8 B/px vs 24 B/px) fast pipelines for water reflection & Zero-GL non-RTX/non-DLSS!
 	VkPipeline skyPipe1 = VK_NULL_HANDLE;
-	VkPipeline terrainPipe1 = VK_NULL_HANDLE;
-	VkPipeline terrainMeshPipe1 = VK_NULL_HANDLE;
-	VkPipeline modelUnitPipe1 = VK_NULL_HANDLE;
-	VkPipeline modelPipe1 = VK_NULL_HANDLE;
-	VkPipeline waterPipe1 = VK_NULL_HANDLE;
+	VkPipeline mapBorderPipe = VK_NULL_HANDLE;
+	VkPipeline waterColorPipe = VK_NULL_HANDLE; // for overlaysInScene
 	VkPipeline depthResolvePipe = VK_NULL_HANDLE;
-	VkPipeline particlePipe = VK_NULL_HANDLE;
+	VkPipeline gl4DepthResolvePipe = VK_NULL_HANDLE;
+	VkPipeline coveredOverlayPipes[2]{}; // [HDR present target]
+	VkPipeline widgetGbufferPipes[2u << WIDGET_GBUFFER_COUNT]{}; // [outputs in use, see RunWidgetGbufferPass], made on first use
+	enum WaterSide : uint32_t { WATER_SIDE_BOTH, WATER_SIDE_BELOW, WATER_SIDE_ABOVE, WATER_SIDE_COUNT };
+	VkPipeline particlePipes[WATER_SIDE_COUNT]{};
+	VkPipeline particleLayerPipe = VK_NULL_HANDLE; // blends particleLayerImg into the scene
 	VkPipeline groundFlashPipe = VK_NULL_HANDLE;
-	VkPipeline nanoPipe = VK_NULL_HANDLE;
+	VkPipeline nanoPipes[WATER_SIDE_COUNT]{};
 	VkPipeline decalPipe = VK_NULL_HANDLE;
 
 	VkPipeline rtxShadowsPipe = VK_NULL_HANDLE;
@@ -248,16 +296,22 @@ private:
 	VkExtent2D curDisplayExtent{0, 0};
 
 	RecoilVk::VkImageObj shadowMap{};
+	RecoilVk::VkImageObj smokeShadowImg{}; // light left by the particles that cast shadows, in the view of shadowMap
 	RecoilVk::VkImageObj waterReflColorImg{};
 	RecoilVk::VkImageObj waterReflDepthImg{};
 	RecoilVk::VkImageObj waterRefractImg{};
 	RecoilVk::VkImageObj waterDepthCopyImg{};
-	RecoilVk::VkImageObj gl4DepthCopyImg{};
+	RecoilVk::VkImageObj gl4DepthCopyImg{}; // full scene depth for LuaUI shaders, display-res, GL texture origin
+	RecoilVk::VkImageObj gl4MapDepthImg{};  // same, with models left out like $map_gbuffer_zvaltex
+	RecoilVk::VkImageObj widgetGbufferImgs[WIDGET_GBUFFER_COUNT]{};
+	uint32_t widgetGbufferSlots[WIDGET_GBUFFER_COUNT]{};
 	RecoilVk::VkImageObj screenDepthStencilImg{};
 	VkFormat screenDepthStencilFmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
-	bool screenDepthStencilBlitDst = false;
+	VkFormat sceneDepthFmt = VK_FORMAT_D32_SFLOAT;
+	VkFormat sceneColorFmt = VK_FORMAT_R16G16B16A16_SFLOAT; // of hdrA and what is copied from or reflected in it
 	RecoilVk::VkImageObj hdrA{};
 	RecoilVk::VkImageObj hdrB{};
+	RecoilVk::VkImageObj particleLayerImg{};
 	RecoilVk::VkImageObj gAlbedo{};
 	RecoilVk::VkImageObj gNormal{};
 	RecoilVk::VkImageObj gMotion{};
@@ -291,8 +345,54 @@ private:
 	bool didPostUnitThisFrame = false;
 	bool didScreenUiThisFrame = false;
 	bool drewGhostsThisFrame = false;
+	// The world is drawn in OpenGL's order, with the widgets' ground overlays in the scene between the ground and the
+	// units. That needs a scene in the resolution of the screen and without ray tracing. Otherwise the overlays are
+	// drawn onto the finished image, with copies of the scene depth to put them below units, water and particles.
+	bool overlaysInScene = false;
+	bool sceneStencilCleared = false; // for this frame's overlays
+	VkImageLayout gDepthLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL; // after RenderWorld()
+	VkFormat GetParticleLayerFormat() const;
+	void DrawDepthResolve(VkCommandBuffer cb, uint32_t fi, VkPipeline pipe, uint32_t flags);
+	void RecordSmokeShadow(VkCommandBuffer cb, uint32_t fi, const VkDescriptorSet (&sceneBind)[2]);
+	void SetWorldViewport(VkCommandBuffer cb, VkExtent2D targetExtent);
+	void ResolveWidgetDepth(VkCommandBuffer cb, uint32_t fi, const RecoilVk::VkImageObj& img, VkPipeline pipe, uint32_t flags);
+	void RunGL4DepthResolve(VkCommandBuffer cb, uint32_t fi);
+	void RunWidgetGbufferPass(VkCommandBuffer cb, uint32_t fi, uint32_t outputs);
+	bool CreateWidgetGbufferPipeline(uint32_t outputs);
 	void RunDepthResolve(VkCommandBuffer cb, uint32_t fi, const RecoilVk::VkImageObj& curPresentImg, uint32_t occludeModels, bool firstPass);
+	// Scene before the pre-unit overlays, for drawing those beneath the water and the particles
+	RecoilVk::VkImageObj coveredOverlayImg;
+	bool coveredOverlayPending = false;
+	std::array<VkRect2D, 2> coveredOverlayAreas{};
+	uint32_t numCoveredOverlayAreas = 0;
+	uint32_t uiLayerSlots[RecoilVk::MAX_FRAMES_IN_FLIGHT]{};
+	void UpdatePresentTargetDescriptors();
+	void UpdateTerrainPatches(int x1, int z1, int x2, int z2);
+	uint64_t GetWaterCells(int patchX, int patchZ);
+	float4 GetWaterScreenBounds();
+	CMatrix44f waterBoundsViewProj;
+	float4 waterBounds; // for waterBoundsViewProj
+	bool waterBoundsValid = false;
+	void UpdateCoveredOverlayAreas(VkExtent2D targetExtent, bool drewWater);
+	std::vector<uint64_t> waterCells; // per map patch, see GetWaterCells
+	std::vector<uint8_t> waterCellsDirty;
+	bool MayWaterBeOnScreen();
+	bool waterDrawnLastRender = false;
+	bool translucentUnitsLastRender = false;
+	bool particlesDrawnLastRender = false;
+	AABB particleBounds; // of the last rendered frame
+	float4 particleScreenBounds; // particleBounds seen by the camera of that frame
+	bool renderedJittered = false;
+	VkPipeline depthResolveOccluderPipe = VK_NULL_HANDLE; // models write 0.0
+	VkPipeline gl4MapDepthResolvePipe = VK_NULL_HANDLE;
+	VkPipeline gl4MapDepthCopyPipe = VK_NULL_HANDLE; // of a scene that has no models yet
+	void CopyPresentImage(VkCommandBuffer cb, const RecoilVk::VkImageObj& presentImg, const RecoilVk::VkImageObj& dst, std::span<const VkRect2D> areas);
+	void BeginCoveredOverlays(VkCommandBuffer cb, const RecoilVk::VkImageObj& curPresentImg);
+	void FinishCoveredOverlays(VkCommandBuffer cb, uint32_t fi, const RecoilVk::VkImageObj& curPresentImg);
 	void CloseOpenFrameBeforeWorld();
+	void SubmitFrame(RecoilVk::VkFrameSlot& slot);
+	void RecordGroundOverlays(RecoilVk::VkFrameSlot& slot);
+	void RecordQueuedOverlays(VkCommandBuffer cmd, uint32_t fi, bool endOfFrame);
 	bool FlushCurrentFrameForReadback(bool forOffscreenFbo);
 	RecoilVk::VkImageObj dummyZeroGlDepthImg{};
 	RecoilVk::VkImageObj dummyZeroGlNormImg{};
@@ -301,9 +401,6 @@ private:
 	VkRect2D worldViewRect{ {0, 0}, {0, 0} };
 	bool targetsInitialized = false;
 	bool gDepthValid = false;
-	bool auxGbufLayoutReady = false;
-	bool d32DepthBlitChecked = false;
-	bool d32DepthBlitSupported = false;
 	bool curNeedRtxTargets = false;
 	bool curNeedTaauTargets = false;
 	bool curNeedFgTargets = false;
@@ -311,6 +408,9 @@ private:
 	uint32_t curShadowMapSize = 0;
 	uint32_t curWaterReflSize = 0;
 	bool shadowMapValid = false;
+	uint32_t smokeShadowSlot = 0u;
+	size_t smokeShadowIndxCount = 0u; // of the last frame
+	bool smokeShadowValid = false;
 	float cachedShadowVP[16]{};
 
 	// Cached descriptor-set bindings to eliminate redundant per-frame vkUpdateDescriptorSets calls
@@ -334,11 +434,16 @@ private:
 	RecoilVk::VkBufferObj waterReflUboBufs[RecoilVk::MAX_FRAMES_IN_FLIGHT]{};
 	RecoilVk::VkFrameUBO lastRealFrameUbo{};
 	bool hasLastRealFrameUbo = false;
-	RecoilVk::VkBufferObj transformBufs[RecoilVk::MAX_FRAMES_IN_FLIGHT]{};
+	// A copy of transformsMemStorage, followed by MAX_TRANSFORMS for each frame in flight that the CPU writes
+	RecoilVk::VkBufferObj transformBuf{};
+	RecoilVk::VkBufferObj transformStagingBufs[RecoilVk::MAX_FRAMES_IN_FLIGHT]{};
+	std::vector<std::pair<uint32_t, uint32_t>> changedTransforms; // first, end
+	std::vector<VkBufferCopy> transformCopies;
 	RecoilVk::VkBufferObj instanceBufs[RecoilVk::MAX_FRAMES_IN_FLIGHT]{};
 	RecoilVk::VkBufferObj indirectBufs[RecoilVk::MAX_FRAMES_IN_FLIGHT]{};
 	RecoilVk::VkBufferObj particleVertBufs[RecoilVk::MAX_FRAMES_IN_FLIGHT]{};
 	RecoilVk::VkBufferObj particleIndxBufs[RecoilVk::MAX_FRAMES_IN_FLIGHT]{};
+	RecoilVk::VkBufferObj terrainPatchIndxBuf{}; // one 16x16 patch of the terrain shadow pass
 	RecoilVk::VkBufferObj groundFlashVertBufs[RecoilVk::MAX_FRAMES_IN_FLIGHT]{};
 	RecoilVk::VkBufferObj groundFlashIndxBufs[RecoilVk::MAX_FRAMES_IN_FLIGHT]{};
 	RecoilVk::VkBufferObj nanoInstBufs[RecoilVk::MAX_FRAMES_IN_FLIGHT]{};
@@ -347,6 +452,8 @@ private:
 	uint32_t recoilLightTileCapacity = 0u;
 	RecoilVk::VkBufferObj decalBufs[RecoilVk::MAX_FRAMES_IN_FLIGHT]{};
 	RecoilVk::VkBufferObj terrainSquareBuf{};
+	RecoilVk::VkBufferObj terrainPatchBuf{}; // VkTerrainPatch per 8x8 heightmap quads
+	std::vector<RecoilVk::VkTerrainPatch> terrainPatches; // same, before halfDetailDist takes the neighbours into account
 
 	// Mirrored unified S3DModelVAO geometry buffers
 	RecoilVk::VkBufferObj modelVertBuf{};
@@ -373,9 +480,6 @@ private:
 	uint32_t grassDensityTexSlot = 2;
 	uint32_t envCubeSlot = UINT32_MAX;
 	uint32_t lastEnvCubeFrame = 0;
-	uint32_t infoTexSlot = UINT32_MAX;
-	uint32_t lastInfoTexFrame = 0;
-	std::string lastInfoTexMode;
 	uint32_t waterNormalSlot = 1;
 	uint32_t waterFoamSlot = 2;
 	uint32_t waterWaveRandSlot = 0;
@@ -398,11 +502,19 @@ private:
 	std::vector<uint32_t> luaSquareTexGlIds;
 	uint64_t cachedSlotReallocGen = 0u;
 	void RefreshSlotCachesIfReallocated();
-	bool infoTexSupported = false;
 
 	// O(1) unit/feature normal-map slot caches & commander flag cache (indexed by unitDef->id / featureDef->id)
 	std::vector<uint32_t> unitDefNormalSlots;
 	std::vector<uint32_t> featureDefNormalSlots;
+	std::vector<uint8_t> featureDefKinds; // VkFeatureKind by FeatureDef id
+	std::unordered_set<std::string> knownTreeNames;
+	struct UnitDefMaterial {
+		bool resolved = false;
+		uint32_t kind = 0u; // VkUnitKind | isScavenger << 4
+		uint32_t wreck[3] = {}; // bindless slots, see VkModelInstance::wreck
+	};
+	std::vector<UnitDefMaterial> unitDefMaterials; // by UnitDef id
+	uint32_t damageNoiseSlot = 0u; // 3D noise that spreads damage over units, 0 = not loaded
 	std::vector<uint8_t> unitDefIsCommander;
 
 	// Mirrored projectile particle & groundFX atlas pages (bindless slots)
@@ -428,16 +540,45 @@ private:
 	struct MeshBatch {
 		uint32_t firstIndex = 0;
 		uint32_t indexCount = 0;
-		std::vector<RecoilVk::VkModelInstance> instances;
+		uint32_t instanceCount = 0;
+		uint32_t firstInstance = 0;
 	};
+	// A unit or feature that is in view or casts a shadow into the view
+	struct VisibleModel {
+		const CSolidObject* object;
+		const S3DModel* model;
+		const SolidObjectDef* def;
+		size_t srcTransform; // in transformsMemStorage
+		bool inMainView;
+		bool translucent; // under construction or cloaked
+	};
+	// One instance to draw. FillModelItems completes those that have an object.
+	struct ModelItem {
+		const CSolidObject* object;
+		const S3DModel* model;
+		size_t srcTransform;
+		uint32_t packedTransform; // UINT32_MAX: the copy of transformsMemStorage is used
+		uint32_t batchId;
+		uint32_t indexInBatch;
+		uint32_t featureKind;
+		bool isFeature;
+		bool inMainView;
+		RecoilVk::VkModelInstance instance;
+	};
+	static constexpr size_t MODEL_ITEMS_PER_BLOCK = 64;
+	std::vector<ModelItem> modelItems;
+	std::vector<float4> teamColors;
 	std::vector<MeshBatch> meshBatches;
 	std::vector<uint32_t> modelIdToBatch;
 	std::vector<uint32_t> buildModelIdToBatch;
+	spring::unordered_map<uint32_t, uint32_t> pieceToBatch; // flying pieces, by S3DModelPiece::indxStart
 	std::vector<uint32_t> activeBatchIds;
 	std::vector<VkDrawIndexedIndirectCommand> cpuIndirectCmds;
 	uint32_t unitIndirectCmdCount = 0;
+	uint32_t treeIndirectCmdStart = 0; // trees come last before the units under construction
 	uint32_t buildIndirectCmdStart = 0;
 	uint32_t buildIndirectCmdCount = 0;
+	bool translucentBelowWater = false;
 	struct GhostDraw {
 		const S3DModel* model = nullptr;
 		float worldMat[16]{};
@@ -453,6 +594,15 @@ private:
 		double startSecs = 0.0;
 	};
 	std::vector<NuclearAfterglow> nuclearAfterglows;
+	struct CrystalGlow {
+		float color[3]{};
+		float intensity = 0.0f;
+		float pulseRate = 0.0f; // radians per sim-frame
+		float size = 0.0f; // 1 to 3
+	};
+	std::vector<CrystalGlow> crystalGlows; // by FeatureDef id
+	std::vector<std::pair<int, int>> crystalFeatures; // ids of features and their FeatureDefs
+	uint32_t nextCrystalScanFrame = 0u;
 	uint32_t lastPackedTraEnd = 0u;
 	uint32_t lastInstanceCount = 0u;
 
@@ -462,6 +612,10 @@ private:
 	float prevFrameTimeOffset = 0.0f;
 	bool hasPrevFrame = false;
 	uint32_t frameCounter = 0;
+	uint32_t widgetSharpenFrame = UINT32_MAX / 2u; // last frame a widget sharpened the image
+	uint32_t sceneDepthUseFrame = UINT32_MAX / 2u; // last frame a shader read gl4DepthCopyImg
+	uint32_t mapDepthUseFrame = UINT32_MAX / 2u;   // same for gl4MapDepthImg
+	uint32_t widgetGbufferUseFrame[WIDGET_GBUFFER_COUNT] = { UINT32_MAX / 2u, UINT32_MAX / 2u, UINT32_MAX / 2u, UINT32_MAX / 2u };
 	bool pausedSeedValid = false;
 	uint32_t pausedSeedFrame = 0;
 	uint32_t rtxHistIdx = 0;
@@ -470,7 +624,6 @@ private:
 	int lastInfoSimFrame = -999;
 	int lastInfoAllyTeam = -999;
 	bool lastInfoFullView = false;
-	uint32_t lastInfoColorsHash = 0;
 	bool fgHasTwoRealFrames = false;
 	bool fgNextIsGenerated = false;
 	bool heightMapDirty = false;
@@ -501,9 +654,12 @@ private:
 
 	bool EnsureInitialized();
 	bool CreateDescriptorLayoutsAndPools();
+	bool CreatePipelineLayouts();
 	bool CreatePipelines();
+	void DestroyPipelines();
 	bool EnsureComputePipeline(const uint32_t* spvWords, size_t spvLen, VkPipelineLayout layout, VkPipeline& outPipe);
 	bool CreateRenderTargets(
+		VkFormat colorFmt,
 		VkExtent2D renderExt,
 		VkExtent2D displayExt,
 		bool needRtxTargets,
@@ -521,15 +677,18 @@ private:
 	void SyncWaterTextures();
 	void SyncWaterCoastmap();
 	void SyncModelBuffers();
-	void GatherVisibleModels(
-		uint32_t frameIdx,
-		bool buildTlas,
-		bool needShadowCasters,
-		const std::vector<const CUnit*>* preCulledUnits = nullptr,
-		uint32_t preCulledUnitSlices = 0u,
-		const std::vector<const CFeature*>* preCulledFeatures = nullptr,
-		uint32_t preCulledFeatureSlices = 0u
-	);
+	RecoilVk::VkFeatureKind GetFeatureKind(const FeatureDef* def);
+	const UnitDefMaterial& GetUnitMaterial(const UnitDef* def, const S3DModel* model);
+	// Assigns the models their places in the draw batches and returns the number of FillModelItems blocks to run
+	int GatherVisibleModels(const std::vector<VisibleModel>* units, uint32_t numUnitSlices, const std::vector<VisibleModel>* features, uint32_t numFeatureSlices, uint32_t frameIdx);
+	void FillModelItems(uint32_t frameIdx, int block); // thread-safe
+	static constexpr uint32_t GetFrameTransformBase(uint32_t frameIdx) { return MAX_STORED_TRANSFORMS + frameIdx * MAX_TRANSFORMS; }
+	int PrepareTransformCopies(uint32_t frameIdx); // returns the number of FillTransformCopy calls to make
+	void FillTransformCopy(uint32_t frameIdx, int copy); // thread-safe
+	void RecordTransformCopies(VkCommandBuffer cmd, uint32_t frameIdx);
+	void AddModelItemsToTlas();
+	const CrystalGlow& GetCrystalGlow(const FeatureDef* def);
+	static float GetCrystalPulse(const CrystalGlow& glow);
 	uint32_t GatherDynamicLights(uint32_t frameIdx, bool includeUnitLights, bool highRecoilLights = false, uint32_t* outSpotCount = nullptr);
 	uint32_t GatherGroundDecals(
 		uint32_t frameIdx,
@@ -542,7 +701,7 @@ private:
 	bool EnsureSubViewTargets(uint32_t w, uint32_t h);
 	bool EnsureHdrPresentPipeline(VkFormat swapFmt);
 	void EnsureGhostPipeline(VkFormat colorFmt);
-	void RecordDrawGhostModels(VkCommandBuffer cb, uint32_t fi, const RecoilVk::VkImageObj& colorTarget);
+	void RecordDrawGhostModels(VkCommandBuffer cb, uint32_t fi, const RecoilVk::VkImageObj& colorTarget, VkImageView depthView);
 	void WriteComputeSet(
 		VkDescriptorSet dstSet,
 		VkBuffer uboBuf,

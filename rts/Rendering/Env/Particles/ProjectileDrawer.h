@@ -13,6 +13,7 @@
 #include "Rendering/Shaders/Shader.h"
 #include "Rendering/Models/ModelRenderContainer.h"
 #include "Rendering/DepthBufferCopy.h"
+#include "System/AABB.hpp"
 #include "System/EventClient.h"
 #include "System/UnorderedSet.hpp"
 
@@ -22,6 +23,7 @@ struct AtlasedTexture;
 class CGroundFlash;
 struct FlyingPiece;
 class LuaTable;
+class ITaskGroup;
 
 
 class CProjectileDrawer: public CEventClient {
@@ -38,7 +40,21 @@ public:
 
 	void DrawOpaque(bool drawReflection, bool drawRefraction = false);
 	void DrawAlpha(bool drawAboveWater, bool drawBelowWater, bool drawReflection, bool drawRefraction);
-	void FillAlphaForVulkan(void* dstVerts, size_t maxVerts, size_t& outVertCount, uint32_t* dstIndcs, size_t maxIndcs, size_t& outIndxCount);
+	const std::array<ModelRenderContainer<CProjectile>, MODELTYPE_CNT>& GetModelRenderers() const { return modelRenderers; }
+
+	// Alpha particle geometry for the Vulkan renderer, in these steps: collect the visible particles (slices may run
+	// on any thread), sort and split them into chunks (any thread), reserve the buffers (main thread, their
+	// registration is not thread-safe), generate the chunks (onWorker ones on any thread), then generate the
+	// remaining ones and start copying all of them to the destination buffers (main thread).
+	// The destination buffers and the chunks are in use until WaitForAlphaCopy returns. The indices of the particles
+	// that cast shadows are repeated after all the others
+	uint32_t BeginAlphaSlices();
+	void CollectAlphaSlice(uint32_t slice, uint32_t numSlices);
+	int PrepareAlphaChunks(uint32_t numSlices, size_t maxQuads);
+	void ReserveFillBuffers();
+	void FillAlphaChunk(int ci, bool onWorker);
+	void CopyAlphaChunks(VA_TYPE_PROJ* dstVerts, size_t maxVerts, size_t& outVertCount, uint32_t* dstIndcs, size_t maxIndcs, size_t& outIndxCount, size_t& outShadowIndxCount, AABB& outBounds);
+	void WaitForAlphaCopy();
 
 	int GetWantSoften() const { return wantSoften; }
 	static float GetSoftenThreshold() { return softenThreshold[0]; }
@@ -195,6 +211,30 @@ private:
 	/// on the main thread only, since (de)registration in the RenderBuffer
 	/// registry is not thread-safe.
 	std::vector<TypedRenderBuffer<VA_TYPE_PROJ>> mtFillBuffers;
+	std::vector<std::vector<uint32_t>> mtShadowIndcs; // of the particles in mtFillBuffers that cast shadows
+
+	struct AlphaChunk {
+		size_t begin;
+		size_t end;
+		bool onWorker; // false for particles that make GL calls or run Lua
+		AABB bounds;
+		size_t vertPos = 0;
+		size_t indxPos = 0;
+		size_t shadowIndxPos = 0;
+	};
+	struct AlphaSlice {
+		std::vector<SortableParticle> sorted;
+		std::vector<CProjectile*> unsorted;
+	};
+	static constexpr size_t MAX_ALPHA_SLICES = 8;
+	std::array<AlphaSlice, MAX_ALPHA_SLICES> alphaSlices;
+	std::vector<AlphaChunk> alphaChunks;
+	bool threadedAlphaFill = false;
+	std::shared_ptr<ITaskGroup> alphaCopyTask;
+
+	CProjectile* GetAlphaParticle(size_t i) const {
+		return (i < sortedParticles.size()) ? sortedParticles[i].proj : unsortedParticles[i - sortedParticles.size()];
+	}
 
 	/// geometry range submitted by the below-water alpha pass, re-drawn by the
 	/// above-water pass of the same frame instead of refilling the buffer

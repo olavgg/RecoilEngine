@@ -38,6 +38,9 @@ const uint VK_FLAG_SPLAT_NORMAL_DIFFUSE_ALPHA = 1u << 14;
 const uint VK_FLAG_HAS_SKY_REFLECT_MOD        = 1u << 15;
 const uint VK_FLAG_HAS_LIGHT_EMISSION         = 1u << 16;
 const uint VK_FLAG_HDR_OUTPUT                 = 1u << 17;
+const uint VK_FLAG_WIDGET_SHARPEN             = 1u << 18; // gfx_cas.lua sharpens the finished image itself
+const uint VK_FLAG_WIDGET_GBUFFER             = 1u << 19; // models write what $model_gbuffer_emittex and _misctex need, see vk_model.frag
+const uint VK_FLAG_CLAMP_OUTPUT               = 1u << 20; // no highlight roll-off, as in OpenGL
 const uint VK_FLAG_NEURAL_SUPERDET            = 1u << 22;
 const uint VK_FLAG_RTX_PATHTRACING_QUALITY    = 1u << 23;
 const uint VK_FLAG_ZERO_GL                    = 1u << 24;
@@ -46,7 +49,13 @@ const uint VK_FLAG_NGX_DLSS                   = 1u << 26;
 const uint VK_FLAG_RECOILLIGHTS                 = 1u << 27;
 const uint VK_FLAG_RECOILLIGHTS_HIGH            = 1u << 28;
 const uint VK_FLAG_DLSS_RR_ACTIVE               = 1u << 29;
-const uint VK_FLAG_HAS_LOS_TEX                  = 1u << 30;
+
+// The model and terrain shaders have a variant without ray tracing, neural textures and motion vectors
+#ifdef PLAIN_SURFACE
+const uint FLAGS_LEFT_OUT = VK_FLAG_RTX_SHADOWS | VK_FLAG_RTX_GI | VK_FLAG_RTX_PATHTRACING | VK_FLAG_NEURAL_SUPERDET;
+#else
+const uint FLAGS_LEFT_OUT = 0u;
+#endif
 
 struct FrameUBOData {
 	mat4 viewProj;
@@ -115,6 +124,14 @@ struct FrameUBOData {
 	uvec4 waterTexSlots;    // [0]=normalmap, [1]=foam, [2]=waverand, [3]=coastmap
 	uvec4 waterTexSlots2;   // [0]=caustic, [1]=waterFlags (bit0=shore, bit1=refr, bit2=refl, bit3=blurRefl, bit4=endless), [2]=0, [3]=0
 	vec4 hdrParams;         // peakNits, uiNits, maxGammaPeak, hdrMode (0=SDR, 1=HDR10_ST2084, 2=scRGB)
+
+	// Sky (CSkyBox / CModernSky)
+	vec4 skyBoxRot[3];      // xyz = world -> skybox rotation rows; w: [0] = bindless slot, [1] = kind (0 = procedural, 1 = cube, 2 = equirect), [2] = sun intensity
+	vec4 skyPlaneColor;     // rgb = water plane colour, a = has water plane
+	vec4 skyCloudColor;     // rgb = cloud colour, a = animation time
+
+	vec4 voidParams;        // voidGround (0/1), voidWater (0/1), voidAlphaMin, 3D noise slot for unit damage
+	uvec4 smokeShadow;      // x = bindless slot of the light left by particles that cast shadows (0 = all of it), y = in grey, zw = address of the particle vertices
 };
 
 struct NanoParticleInstance {
@@ -129,6 +146,106 @@ struct Transform {
 	vec4 trSc;
 };
 
+// cus_gl4.vert.glsl's TREE_RANDOMIZATION and DoWindVertexMove, on a piece-space position
+vec3 ApplyTreeVariation(vec3 pos, float featureID, bool sway, float simFrame) {
+	pos *= fract(featureID * 0.01) * 0.2 + 0.9;
+	if (!sway)
+		return pos;
+	float period = simFrame * 0.001333;
+	vec2 curWind  = sin(vec2(0.0, 1.56) + floor(period) * 5.0) * 10.0;
+	vec2 nextWind = sin(vec2(0.0, 1.56) + (floor(period) + 1.0) * 5.0) * 10.0;
+	vec2 wind = mix(curWind, nextWind, smoothstep(0.0, 1.0, fract(period)));
+
+	vec3 p3 = fract(vec3(featureID) * vec3(0.1031, 0.1030, 0.0973));
+	p3 += dot(p3, p3.yzx + 19.19);
+	vec3 seed = clamp(fract(16.0 * fract((p3.xxy + p3.yzz) * p3.zyx)), 0.4, 1.0);
+
+	float simTime = 0.02 * simFrame;
+	vec3 wave = vec3(simTime * seed.x + pos.x, simTime * seed.z / 3.0 + seed.x, simTime + pos.z);
+	vec3 tri = abs(fract(wave + 0.5) * 2.0 - 1.0);
+	wave = tri * tri * (3.0 - 2.0 * tri);
+
+	float limit = clamp((pos.x * pos.z * pos.y) / 3000.0, 0.0, 0.2);
+	float bend = wave.y * clamp(pos.y / 30.0, 0.05, 0.2);
+	pos += wave.z * limit * clamp(abs(wind.x) + abs(wind.y), 1.2, 1.7);
+	pos.xz += wave.x * limit + bend * wind;
+	return pos;
+}
+
+// VkUnitKind
+#define VK_UNIT_ARM 1u
+#define VK_UNIT_CORE 2u
+#define VK_UNIT_LEG 3u
+#define VK_UNIT_RAPTOR 4u
+#define VK_UNIT_KIND(wreck) (((wreck).w >> 16u) & 7u)
+#define VK_UNIT_IS_SCAV(wreck) ((((wreck).w >> 20u) & 1u) != 0u)
+
+float UnitHash(float p) {
+	vec3 p3 = fract(vec3(p) * 0.1031);
+	p3 += dot(p3, p3.yzx + 19.19);
+	return fract((p3.x + p3.y) * p3.z);
+}
+
+float Perlin3D( vec3 P ) {
+	//  https://github.com/BrianSharpe/Wombat/blob/master/Perlin3D.glsl
+
+	// establish our grid cell and unit position
+	vec3 Pi = floor(P);
+	vec3 Pf = P - Pi;
+	vec3 Pf_min1 = Pf - 1.0;
+
+	// clamp the domain
+	Pi.xyz = Pi.xyz - floor(Pi.xyz * ( 1.0 / 69.0 )) * 69.0;
+	vec3 Pi_inc1 = step( Pi, vec3( 69.0 - 1.5 ) ) * ( Pi + 1.0 );
+
+	// calculate the hash
+	vec4 Pt = vec4( Pi.xy, Pi_inc1.xy ) + vec2( 50.0, 161.0 ).xyxy;
+	Pt *= Pt;
+	Pt = Pt.xzxz * Pt.yyww;
+	const vec3 SOMELARGEFLOATS = vec3( 635.298681, 682.357502, 668.926525 );
+	const vec3 ZINC = vec3( 48.500388, 65.294118, 63.934599 );
+	vec3 lowz_mod = vec3( 1.0 / ( SOMELARGEFLOATS + Pi.zzz * ZINC ) );
+	vec3 highz_mod = vec3( 1.0 / ( SOMELARGEFLOATS + Pi_inc1.zzz * ZINC ) );
+	vec4 hashx0 = fract( Pt * lowz_mod.xxxx );
+	vec4 hashx1 = fract( Pt * highz_mod.xxxx );
+	vec4 hashy0 = fract( Pt * lowz_mod.yyyy );
+	vec4 hashy1 = fract( Pt * highz_mod.yyyy );
+	vec4 hashz0 = fract( Pt * lowz_mod.zzzz );
+	vec4 hashz1 = fract( Pt * highz_mod.zzzz );
+
+	// calculate the gradients
+	vec4 grad_x0 = hashx0 - 0.49999;
+	vec4 grad_y0 = hashy0 - 0.49999;
+	vec4 grad_z0 = hashz0 - 0.49999;
+	vec4 grad_x1 = hashx1 - 0.49999;
+	vec4 grad_y1 = hashy1 - 0.49999;
+	vec4 grad_z1 = hashz1 - 0.49999;
+	vec4 grad_results_0 = inversesqrt( grad_x0 * grad_x0 + grad_y0 * grad_y0 + grad_z0 * grad_z0 ) * ( vec2( Pf.x, Pf_min1.x ).xyxy * grad_x0 + vec2( Pf.y, Pf_min1.y ).xxyy * grad_y0 + Pf.zzzz * grad_z0 );
+	vec4 grad_results_1 = inversesqrt( grad_x1 * grad_x1 + grad_y1 * grad_y1 + grad_z1 * grad_z1 ) * ( vec2( Pf.x, Pf_min1.x ).xyxy * grad_x1 + vec2( Pf.y, Pf_min1.y ).xxyy * grad_y1 + Pf_min1.zzzz * grad_z1 );
+
+	// Classic Perlin Interpolation
+	vec3 blend = Pf * Pf * Pf * (Pf * (Pf * 6.0 - 15.0) + 10.0);
+	vec4 res0 = mix( grad_results_0, grad_results_1, blend.z );
+	vec4 blend2 = vec4( blend.xy, vec2( 1.0 - blend.xy ) );
+	float final = dot( res0, blend2.zxzx * blend2.wwyy );
+	return ( final * 1.1547005383792515290182975610039 );  // scale things to a strict -1.0->1.0 range  *= 1.0/sqrt(0.75)
+}
+
+// cus_gl4's healthFraction: a unit under construction is only damaged below the health its progress gives it
+float UnitHealthFraction(uint flags, float buildProgress) {
+	float health = float((flags >> 8u) & 0xFFu) / 255.0;
+	return (buildProgress > -0.5) ? clamp(health / max(buildProgress, 1e-4), 0.0, 1.0) : health;
+}
+
+// cus_gl4.vert.glsl's OPTION_HEALTH_DISPLACE, on a piece-space position
+vec3 ApplyDamageDisplacement(vec3 pos, float healthFraction, float baseDisplacement, float unitID) {
+	if (healthFraction >= 0.95 && baseDisplacement <= 0.01)
+		return pos;
+	vec3 seed = 0.1 * pos;
+	seed.y += 1024.0 * UnitHash(unitID);
+	return pos + max((1.0 - healthFraction) * 0.8, baseDisplacement) * 6.0 * Perlin3D(seed) * (pos / max(length(pos), 1e-4));
+}
+
 struct ModelInstance {
 	uint matOffset;
 	uint bposeOffset;
@@ -141,6 +258,9 @@ struct ModelInstance {
 	float buildProgress;
 	uint normalTexSlot;
 	uint ntcMatId;
+
+	vec4 effects;
+	uvec4 wreck;
 };
 
 struct NtcMaterial {
@@ -376,6 +496,12 @@ Transform LerpTransform(Transform t0, Transform t1, float a) {
 }
 
 // Compute screen-space motion vector (prevUV - currUV) in [0, 1] UV coordinates
+// The particle layer has a UNORM format, so that glows saturate while they add up like in OpenGL's framebuffer and what
+// is drawn over them stays visible. In HDR its 1.0 stands for the display's peak.
+float ParticleLayerPeak(vec4 hdrParams) {
+	return max(hdrParams.z, 1.0);
+}
+
 vec2 ComputeMotionVector(vec4 currUnjitteredClip, vec4 prevClip) {
 	vec2 currNdc = currUnjitteredClip.xy / max(abs(currUnjitteredClip.w), 1e-6);
 	vec2 prevNdc = prevClip.xy / max(abs(prevClip.w), 1e-6);
@@ -389,6 +515,75 @@ vec3 ReconstructWorldPos(vec2 uv, float depth, mat4 invViewProj) {
 	vec4 clip = vec4(uv * 2.0 - 1.0, depth, 1.0);
 	vec4 wp = invViewProj * clip;
 	return wp.xyz / max(abs(wp.w), 1e-6);
+}
+
+bool IsDepthStep(float before, float a, float b, float after) {
+	// A slope keeps stepping on at least one side of the pair, a silhouette does not
+	float side = max(abs(a - before), abs(after - b));
+	return abs(b - a) > 2.0 * side + 0.0015 * (1.0 - min(a, b));
+}
+
+// Resolves scene depth between texels. Device depth is affine in screen space along a plane, so bilinear
+// weights are exact on slopes; across a silhouette they would invent a surface, so that axis snaps to a texel.
+float SampleSceneDepth(sampler2D depthTex, vec2 uv) {
+	ivec2 maxPx = textureSize(depthTex, 0) - 1;
+	vec2 p = clamp(uv, vec2(0.0), vec2(1.0)) * vec2(maxPx + 1) - 0.5;
+	if (all(lessThan(abs(p - round(p)), vec2(0.01)))) // texel centre: nothing to interpolate without upscaling
+		return texelFetch(depthTex, clamp(ivec2(round(p)), ivec2(0), maxPx), 0).r;
+	vec2 f = fract(p);
+	vec2 texel = 1.0 / vec2(maxPx + 1);
+	vec2 c = (floor(p) + 1.0) * texel;
+	// textureGather order: (0,1), (1,1), (1,0), (0,0)
+	vec4 m = textureGather(depthTex, c);
+	float lo = min(min(m.x, m.y), min(m.z, m.w));
+	float hi = max(max(m.x, m.y), max(m.z, m.w));
+	if (hi - lo > 0.0015 * (1.0 - hi)) { // less than IsDepthStep's tolerance everywhere otherwise
+		vec4 l = textureGather(depthTex, c + vec2(-texel.x, 0.0));
+		vec4 r = textureGather(depthTex, c + vec2( texel.x, 0.0));
+		vec4 t = textureGather(depthTex, c + vec2(0.0, -texel.y));
+		vec4 u = textureGather(depthTex, c + vec2(0.0,  texel.y));
+		if (IsDepthStep(l.w, m.w, m.z, r.z) || IsDepthStep(l.x, m.x, m.y, r.y))
+			f.x = step(0.5, f.x);
+		if (IsDepthStep(t.w, m.w, m.x, u.x) || IsDepthStep(t.z, m.z, m.y, u.y))
+			f.y = step(0.5, f.y);
+	}
+	return mix(mix(m.w, m.z, f.x), mix(m.x, m.y, f.x), f.y);
+}
+
+float SampleNearestDepth(sampler2D depthTex, vec2 uv) {
+	ivec2 size = textureSize(depthTex, 0);
+	return texelFetch(depthTex, clamp(ivec2(uv * vec2(size)), ivec2(0), size - 1), 0).r;
+}
+
+// Finds which point of the last rendered frame is visible at uv through the current camera, and its depth there.
+// jitterUV is the sub-pixel offset the rendered depth was rasterized with, reprojection maps the rendered frame's clip
+// space to the current one. Returns false for sky. Depth is only read at whole texels.
+bool ReprojectRenderedDepth(
+	sampler2D depthTex, vec2 uv, vec2 jitterUV, mat4 reprojection,
+	out vec2 srcUV, out float outDepth
+) {
+	srcUV = uv;
+	outDepth = SampleNearestDepth(depthTex, uv + jitterUV);
+	if (outDepth >= 0.9999)
+		return false;
+
+	float depth = outDepth;
+	for (int i = 0; i < 4; ++i) {
+		vec4 clip = reprojection * vec4(srcUV * 2.0 - 1.0, depth, 1.0);
+		if (clip.w <= 1e-5)
+			return true;
+		outDepth = clamp(clip.z / clip.w, 0.0, 1.0);
+		vec2 miss = uv - ((clip.xy / clip.w) * 0.5 + 0.5);
+		if (i == 3 || dot(miss, miss) < 1e-10)
+			break;
+		vec2 nextUV = clamp(srcUV + miss, vec2(0.0), vec2(1.0));
+		float nextDepth = SampleNearestDepth(depthTex, nextUV + jitterUV);
+		if (nextDepth >= 0.9999)
+			break;
+		srcUV = nextUV;
+		depth = nextDepth;
+	}
+	return true;
 }
 
 // Equirectangular UV projection matching VkTextureCache::MirrorGLCubeMapToEquirect
@@ -717,4 +912,53 @@ vec3 EvalNeuralNormalSuperDetail(
 	sharpXY = clamp(sharpXY, vec2(-0.96), vec2(0.96));
 	float nz = sqrt(max(1.0 - dot(sharpXY, sharpXY), 0.04));
 	return normalize(vec3(sharpXY, nz));
+}
+// One bilinearly filtered shadow map comparison like OpenGL's sampler2DShadow, 0 in shadow. The bias is in elmos.
+float SampleShadowMap(sampler2D shadowMap, mat4 shadowViewProj, vec3 worldPos, float bias) {
+	vec3 pos = (shadowViewProj * vec4(worldPos, 1.0)).xyz;
+	vec2 uv = pos.xy * 0.5 + 0.5;
+	if (any(lessThan(vec3(uv, pos.z), vec3(0.0))) || any(greaterThan(vec3(uv, pos.z), vec3(1.0))))
+		return 1.0;
+	pos.z -= bias * length(vec3(shadowViewProj[0].z, shadowViewProj[1].z, shadowViewProj[2].z));
+	vec2 size = vec2(textureSize(shadowMap, 0));
+	vec2 texel = uv * size - 0.5;
+	vec2 corner = floor(texel);
+	vec4 lit = step(vec4(pos.z), textureGather(shadowMap, (corner + 1.0) / size));
+	vec2 f = texel - corner;
+	return mix(mix(lit.w, lit.z, f.x), mix(lit.x, lit.y, f.x), f.y);
+}
+
+// The share of sunlight that comes through smoke and other particles that cast shadows
+vec3 SampleSmokeShadow(sampler2D smokeShadow, mat4 shadowViewProj, vec3 worldPos) {
+	vec2 uv = (shadowViewProj * vec4(worldPos, 1.0)).xy * 0.5 + 0.5;
+	if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))))
+		return vec3(1.0);
+	return textureLod(smokeShadow, uv, 0.0).rgb;
+}
+
+// In elmos. Shadow maps are not square on the ground, this is the longer side.
+float ShadowTexelSize(sampler2D shadowMap, mat4 shadowViewProj) {
+	vec2 scale = vec2(
+		length(vec3(shadowViewProj[0].x, shadowViewProj[1].x, shadowViewProj[2].x)),
+		length(vec3(shadowViewProj[0].y, shadowViewProj[1].y, shadowViewProj[2].y))
+	);
+	return 2.0 / (min(scale.x, scale.y) * float(textureSize(shadowMap, 0).x));
+}
+
+#define VK_IS_TREE(instFlags) (((instFlags) & 0x31u) == 0x11u) // a feature of kind 1
+
+// cus_gl4's textureLODBias, plus the difference between render and display resolution
+float ModelMipBias(FrameUBOData ubo, bool isFeature) {
+	float bias = -0.5;
+	if ((ubo.featureFlags.x & VK_FLAG_DLSS_ACTIVE) != 0u)
+		bias += log2(clamp(ubo.renderParams.x / max(ubo.renderParams.z, 1.0), 0.25, 1.0));
+	return isFeature ? max(bias, -1.0) : bias; // sharper leaves would flicker
+}
+
+// Features fade by dithering
+bool IsFadedOut(uint instFlags, vec2 fragCoord) {
+	float alpha = float((instFlags >> 16u) & 0xFFu) / 255.0;
+	if ((instFlags & 1u) == 0u || alpha >= 0.999)
+		return false;
+	return fract(52.9829189 * fract(dot(fragCoord, vec2(0.06711056, 0.00583715)))) > alpha;
 }

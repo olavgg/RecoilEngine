@@ -58,11 +58,11 @@ protected:
 	void DelObject(const T* co, bool del);
 	void UpdateObject(const T* co, bool init);
 protected:
-	void UpdateCommon(T* o);
+	ModelUniformData& UpdateCommon(T* o);
 	virtual void UpdateObjectDrawFlags(CSolidObject* o) const = 0;
 private:
 	void UpdateObjectTrasform(const T* o);
-	void UpdateObjectUniforms(const T* o);
+	ModelUniformData& UpdateObjectUniforms(const T* o);
 public:
 	const std::vector<T*>& GetUnsortedObjects() const { return unsortedObjects; }
 	const ModelRenderContainer<T>& GetModelRenderer(int modelType) const { return modelRenderers[modelType]; }
@@ -201,7 +201,7 @@ inline void CModelDrawerDataBase<T>::UpdateObjectTrasform(const T* o)
 }
 
 template<typename T>
-inline void CModelDrawerDataBase<T>::UpdateObjectUniforms(const T* o)
+inline ModelUniformData& CModelDrawerDataBase<T>::UpdateObjectUniforms(const T* o)
 {
 	auto& uni = modelUniformsStorage.GetObjUniformsArray(o);
 	uni.drawFlag = o->drawFlag;
@@ -215,10 +215,11 @@ inline void CModelDrawerDataBase<T>::UpdateObjectUniforms(const T* o)
 		uni.maxHealth = o->maxHealth;
 		uni.health = o->health;
 	}
+	return uni;
 }
 
 template<typename T>
-inline void CModelDrawerDataBase<T>::UpdateCommon(T* o)
+inline ModelUniformData& CModelDrawerDataBase<T>::UpdateCommon(T* o)
 {
 	assert(o);
 	o->previousDrawFlag = o->drawFlag;
@@ -227,5 +228,5 @@ inline void CModelDrawerDataBase<T>::UpdateCommon(T* o)
 	if (o->alwaysUpdateMat || (o->drawFlag > DrawFlags::SO_NODRAW_FLAG && o->drawFlag < DrawFlags::SO_DRICON_FLAG))
 		UpdateObjectTrasform(o);
 
-	UpdateObjectUniforms(o);
+	return UpdateObjectUniforms(o);
 }

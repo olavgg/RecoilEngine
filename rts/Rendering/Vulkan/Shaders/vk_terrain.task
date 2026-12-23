@@ -18,29 +18,28 @@ taskPayloadSharedEXT TerrainTaskPayload payload;
 
 shared uint sVisibleCount;
 
-vec2 AlignHeightUV(vec2 mapUV, vec2 hmSize) {
-	return (clamp(mapUV, vec2(0.0), vec2(1.0)) * (hmSize - 1.0) + 0.5) / hmSize;
+// Mirrors VkTerrainPatch, one per 8x8 heightmap quads
+struct TerrainPatch {
+	float fullDetailDist; // within this camera distance the patch needs every vertex (lod 8)
+	float halfDetailDist; // and within this one every second (lod 4)
+	float minHeight;
+	float maxHeight;
+};
+layout(std430, set = 1, binding = 13) readonly buffer TerrainPatchBuf { TerrainPatch terrainPatches[]; };
+
+TerrainPatch GetPatch(uint px, uint pz, uint patchesX) {
+	uint idx = pz * patchesX + px;
+	if (idx >= uint(terrainPatches.length()))
+		return TerrainPatch(1e9, 1e9, ubo.heightBounds.x, ubo.heightBounds.y);
+	return terrainPatches[idx];
 }
 
-uint CalcBasePatchLod(uint px, uint pz, uint hSlot, vec2 hmSize, vec2 mapQuads) {
-	// Crack-free adaptive LOD for default raster terrain (8x8 heightmap quads per patch):
-	// Near/cliffs = lod 8 (exact 1:1 8-elmo heightmap!), mid = lod 4 (2x), far = lod 2 (4x).
-	// Distance thresholds are 1600 elmos apart (> max 64+900 neighbor delta), guaranteeing max 2:1 ratio across every edge!
-	vec2 quadCenter = min((vec2(px, pz) + 0.5) * 8.0, mapQuads);
-	vec2 uvC = quadCenter / max(mapQuads, vec2(1.0));
-	vec2 duv = vec2(4.0) / max(mapQuads, vec2(1.0));
-	float hC = textureLod(uBindlessTex[nonuniformEXT(hSlot)], AlignHeightUV(uvC, hmSize), 0.0).r;
-	float hL = textureLod(uBindlessTex[nonuniformEXT(hSlot)], AlignHeightUV(uvC - vec2(duv.x, 0.0), hmSize), 0.0).r;
-	float hR = textureLod(uBindlessTex[nonuniformEXT(hSlot)], AlignHeightUV(uvC + vec2(duv.x, 0.0), hmSize), 0.0).r;
-	float hD = textureLod(uBindlessTex[nonuniformEXT(hSlot)], AlignHeightUV(uvC - vec2(0.0, duv.y), hmSize), 0.0).r;
-	float hU = textureLod(uBindlessTex[nonuniformEXT(hSlot)], AlignHeightUV(uvC + vec2(0.0, duv.y), hmSize), 0.0).r;
-	float slopeSpan = max(max(abs(hL - hC), abs(hR - hC)), max(abs(hD - hC), abs(hU - hC)));
-	vec2 centerXZ = uvC * ubo.mapSize.xy;
-	float dist = length(vec3(centerXZ.x, hC, centerXZ.y) - ubo.cameraPos.xyz);
-	float effDist = dist - min(slopeSpan * 28.0, 900.0);
-	if (effDist < 1500.0) return 8u;
-	if (effDist < 3100.0) return 4u;
-	return 2u;
+// CVkRenderer::UpdateTerrainPatches chose the distances such that neighbours never differ by more than one level
+uint CalcPatchLod(uint px, uint pz, uint patchesX, vec2 quadToWorld) {
+	TerrainPatch tp = GetPatch(px, pz, patchesX);
+	vec2 centerXZ = (vec2(px, pz) * 8.0 + 4.0) * quadToWorld;
+	precise float dist = length(vec3(centerXZ.x, 0.5 * (tp.minHeight + tp.maxHeight), centerXZ.y) - ubo.cameraPos.xyz);
+	return (dist < tp.fullDetailDist) ? 8u : ((dist < tp.halfDetailDist) ? 4u : 2u);
 }
 
 bool AabbOutsideFrustum(vec3 bmin, vec3 bmax) {
@@ -77,8 +76,9 @@ void main() {
 		vec2 quadToWorld = ubo.mapSize.xy / max(mapQuads, vec2(1.0));
 		vec2 minXZ = vec2(patchX * patchSpanQuads, patchZ * patchSpanQuads) * quadToWorld;
 		vec2 maxXZ = min(vec2((patchX + 1u) * patchSpanQuads, (patchZ + 1u) * patchSpanQuads), mapQuads) * quadToWorld;
-		vec3 bmin = vec3(minXZ.x, ubo.heightBounds.x, minXZ.y);
-		vec3 bmax = vec3(maxXZ.x, ubo.heightBounds.y, maxXZ.y);
+		TerrainPatch tp = GetPatch(patchX, patchZ, patchesX);
+		vec3 bmin = vec3(minXZ.x, tp.minHeight, minXZ.y);
+		vec3 bmax = vec3(maxXZ.x, tp.maxHeight, maxXZ.y);
 
 		if (!AabbOutsideFrustum(bmin, bmax)) {
 			bool keepPatch = true;
@@ -86,26 +86,15 @@ void main() {
 			uint stitchMask = 0u;
 			if (isWaterRefl) {
 				// Fast reflection pass: cull fully submerged patches and render hills/cliffs at uniform lod=2 (16x faster!)
-				vec2 uvMin = vec2(patchX * 8u, patchZ * 8u) / max(mapQuads, vec2(1.0));
-				vec2 uvMax = min(vec2((patchX + 1u) * 8u, (patchZ + 1u) * 8u), mapQuads) / max(mapQuads, vec2(1.0));
-				vec2 uvMid = 0.5 * (uvMin + uvMax);
-				float maxH = textureLod(uBindlessTex[nonuniformEXT(hSlot)], AlignHeightUV(uvMid, hmSize), 0.0).r;
-				maxH = max(maxH, textureLod(uBindlessTex[nonuniformEXT(hSlot)], AlignHeightUV(vec2(uvMin.x, uvMin.y), hmSize), 0.0).r);
-				maxH = max(maxH, textureLod(uBindlessTex[nonuniformEXT(hSlot)], AlignHeightUV(vec2(uvMax.x, uvMin.y), hmSize), 0.0).r);
-				maxH = max(maxH, textureLod(uBindlessTex[nonuniformEXT(hSlot)], AlignHeightUV(vec2(uvMin.x, uvMax.y), hmSize), 0.0).r);
-				maxH = max(maxH, textureLod(uBindlessTex[nonuniformEXT(hSlot)], AlignHeightUV(vec2(uvMax.x, uvMax.y), hmSize), 0.0).r);
-				if (maxH < -6.0) {
-					keepPatch = false;
-				} else {
-					lod = 2u;
-				}
+				keepPatch = (tp.maxHeight >= -6.0);
+				lod = 2u;
 			} else {
-				lod = CalcBasePatchLod(patchX, patchZ, hSlot, hmSize, mapQuads);
+				lod = CalcPatchLod(patchX, patchZ, patchesX, quadToWorld);
 				if (lod > 2u) {
-					if (patchX > 0u && CalcBasePatchLod(patchX - 1u, patchZ, hSlot, hmSize, mapQuads) < lod) stitchMask |= 1u;
-					if (patchX + 1u < patchesX && CalcBasePatchLod(patchX + 1u, patchZ, hSlot, hmSize, mapQuads) < lod) stitchMask |= 2u;
-					if (patchZ > 0u && CalcBasePatchLod(patchX, patchZ - 1u, hSlot, hmSize, mapQuads) < lod) stitchMask |= 4u;
-					if (patchZ + 1u < patchesZ && CalcBasePatchLod(patchX, patchZ + 1u, hSlot, hmSize, mapQuads) < lod) stitchMask |= 8u;
+					if (patchX > 0u && CalcPatchLod(patchX - 1u, patchZ, patchesX, quadToWorld) < lod) stitchMask |= 1u;
+					if (patchX + 1u < patchesX && CalcPatchLod(patchX + 1u, patchZ, patchesX, quadToWorld) < lod) stitchMask |= 2u;
+					if (patchZ > 0u && CalcPatchLod(patchX, patchZ - 1u, patchesX, quadToWorld) < lod) stitchMask |= 4u;
+					if (patchZ + 1u < patchesZ && CalcPatchLod(patchX, patchZ + 1u, patchesX, quadToWorld) < lod) stitchMask |= 8u;
 				}
 			}
 			if (keepPatch) {

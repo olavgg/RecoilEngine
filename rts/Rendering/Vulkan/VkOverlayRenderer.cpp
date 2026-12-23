@@ -52,6 +52,14 @@ uint32_t VkOverlayRenderer::PackRGBA8(float r, float g, float b, float a)
 	return cr | (cg << 8u) | (cb << 16u) | (ca << 24u);
 }
 
+void VkOverlayRenderer::SetLineWidth(const VkContext& ctx, VkCommandBuffer cmd, float width)
+{
+	if (width <= 0.0f)
+		return;
+	const auto& range = ctx.deviceProps.limits.lineWidthRange;
+	ctx.fn.vkCmdSetLineWidth(cmd, ctx.hasWideLines ? std::clamp(width, std::max(range[0], 1.0f), range[1]) : 1.0f);
+}
+
 uint8_t VkOverlayRenderer::PipeIndex(VkUiTopology topo, VkUiBlend blend, VkUiDepth depth)
 {
 	return static_cast<uint8_t>(
@@ -209,7 +217,7 @@ bool VkOverlayRenderer::BuildPipeline(
 	const bool fmtHasStencil = (depthFmt == VK_FORMAT_D32_SFLOAT_S8_UINT || depthFmt == VK_FORMAT_D24_UNORM_S8_UINT);
 	const bool wantStencil = (custom != nullptr && custom->stencilEnable != 0u && fmtHasStencil);
 	const bool wantPolyOffset = (custom != nullptr && custom->polygonOffsetEnable != 0u);
-	VkDynamicState dynStates[6]{};
+	VkDynamicState dynStates[7]{};
 	uint32_t dynCount = 0u;
 	dynStates[dynCount++] = VK_DYNAMIC_STATE_VIEWPORT;
 	dynStates[dynCount++] = VK_DYNAMIC_STATE_SCISSOR;
@@ -220,6 +228,9 @@ bool VkOverlayRenderer::BuildPipeline(
 	}
 	if (wantPolyOffset) {
 		dynStates[dynCount++] = VK_DYNAMIC_STATE_DEPTH_BIAS;
+	}
+	if (topo == VkUiTopology::Lines) {
+		dynStates[dynCount++] = VK_DYNAMIC_STATE_LINE_WIDTH;
 	}
 	VkPipelineDynamicStateCreateInfo dyn{};
 	dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
@@ -346,6 +357,9 @@ bool VkOverlayRenderer::BuildPipeline(
 				break;
 		}
 	}
+	// Offscreen pipelines have no depth format; their alpha belongs to the Lua texture being drawn
+	if (depthFmt != VK_FORMAT_UNDEFINED)
+		TrackUiCoverage(att);
 
 	VkPipelineColorBlendStateCreateInfo cb{};
 	cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
@@ -527,13 +541,13 @@ void VkOverlayRenderer::ClearOffscreenState(const VkContext& ctx)
 		DestroyImage(ctx, de.img);
 	}
 	offscreenDepthCache.clear();
-	queuedOffscreenPasses.clear();
+	ClearQueuedOffscreenPasses();
 }
 
 void VkOverlayRenderer::ResetMatchState(const VkContext& ctx)
 {
 	ClearOffscreenState(ctx);
-	queuedCmds.clear();
+	ClearQueuedCmds();
 	vertCursor = 0;
 	indxCursor = 0;
 	pendingClear = false;
@@ -546,8 +560,8 @@ void VkOverlayRenderer::BeginFrame(uint32_t frameIdx)
 	++frameSeq;
 	vertCursor = 0;
 	indxCursor = 0;
-	queuedCmds.clear();
-	queuedOffscreenPasses.clear();
+	ClearQueuedCmds();
+	ClearQueuedOffscreenPasses();
 	pendingClear = false;
 	pendingClearStencil = 0u;
 }
@@ -561,7 +575,7 @@ void VkOverlayRenderer::RequestClear(float r, float g, float b, float a, uint32_
 	pendingClearColor[3] = a;
 	pendingClearStencil = stencilVal & 0xFFu;
 	// Clearing the full screen discards earlier screen draws; preserve ring cursor if offscreen passes hold verts
-	queuedCmds.clear();
+	ClearQueuedCmds();
 	if (queuedOffscreenPasses.empty()) {
 		vertCursor = 0;
 		indxCursor = 0;
@@ -608,12 +622,12 @@ void VkOverlayRenderer::ClearPendingClear()
 		}
 	}
 	if (onlyClears)
-		queuedCmds.clear();
+		ClearQueuedCmds();
 }
 
 void VkOverlayRenderer::DiscardQueuedDraws()
 {
-	queuedCmds.clear();
+	ClearQueuedCmds();
 	if (queuedOffscreenPasses.empty()) {
 		vertCursor = 0;
 		indxCursor = 0;
@@ -838,6 +852,7 @@ void VkOverlayRenderer::SubmitIndexed(
 	if (!queuedCmds.empty()) {
 		QueuedCmd& prev = queuedCmds.back();
 		if (prev.pipeIdx == pIdx
+		 && prev.lineWidth == LineWidth(desc)
 		 && !prev.isClear && !prev.isScreenCopy && prev.gl4DrawIdx < 0
 		 && prev.hasCustomState == desc.hasCustomState
 		 && (!desc.hasCustomState || std::memcmp(&prev.customState, &desc.customState, sizeof(VkOverlayCustomState)) == 0)
@@ -870,6 +885,7 @@ void VkOverlayRenderer::SubmitIndexed(
 	cmd.firstIndex = firstI;
 	cmd.indexCount = indxCount;
 	cmd.pipeIdx = pIdx;
+	cmd.lineWidth = LineWidth(desc);
 	cmd.hasScissor = desc.hasScissor;
 	cmd.scissor = desc.scissor;
 	cmd.hasViewport = desc.hasViewport;
@@ -912,6 +928,7 @@ void VkOverlayRenderer::SubmitArrays(
 	if (!queuedCmds.empty()) {
 		QueuedCmd& prev = queuedCmds.back();
 		if (prev.pipeIdx == pIdx
+		 && prev.lineWidth == LineWidth(desc)
 		 && !prev.isClear && !prev.isScreenCopy && prev.gl4DrawIdx < 0
 		 && prev.hasCustomState == desc.hasCustomState
 		 && (!desc.hasCustomState || std::memcmp(&prev.customState, &desc.customState, sizeof(VkOverlayCustomState)) == 0)
@@ -944,6 +961,7 @@ void VkOverlayRenderer::SubmitArrays(
 	cmd.firstIndex = firstI;
 	cmd.indexCount = vertCount;
 	cmd.pipeIdx = pIdx;
+	cmd.lineWidth = LineWidth(desc);
 	cmd.hasScissor = desc.hasScissor;
 	cmd.scissor = desc.scissor;
 	cmd.hasViewport = desc.hasViewport;
@@ -992,6 +1010,7 @@ void VkOverlayRenderer::SubmitQuads(
 	if (!queuedCmds.empty()) {
 		QueuedCmd& prev = queuedCmds.back();
 		if (prev.pipeIdx == pIdx
+		 && prev.lineWidth == LineWidth(desc)
 		 && !prev.isClear && !prev.isScreenCopy && prev.gl4DrawIdx < 0
 		 && prev.hasCustomState == desc.hasCustomState
 		 && (!desc.hasCustomState || std::memcmp(&prev.customState, &desc.customState, sizeof(VkOverlayCustomState)) == 0)
@@ -1024,6 +1043,7 @@ void VkOverlayRenderer::SubmitQuads(
 	cmd.firstIndex = firstI;
 	cmd.indexCount = iCount;
 	cmd.pipeIdx = pIdx;
+	cmd.lineWidth = LineWidth(desc);
 	cmd.hasScissor = desc.hasScissor;
 	cmd.scissor = desc.scissor;
 	cmd.hasViewport = desc.hasViewport;
@@ -1161,6 +1181,7 @@ void VkOverlayRenderer::QueueOffscreenIndexed(
 	if (!pass->cmds.empty()) {
 		QueuedCmd& prev = pass->cmds.back();
 		if (prev.pipeIdx == pIdx
+		 && prev.lineWidth == LineWidth(desc)
 		 && !prev.isClear && !prev.isScreenCopy && prev.gl4DrawIdx < 0
 		 && prev.hasCustomState == desc.hasCustomState
 		 && (!desc.hasCustomState || std::memcmp(&prev.customState, &desc.customState, sizeof(VkOverlayCustomState)) == 0)
@@ -1193,6 +1214,7 @@ void VkOverlayRenderer::QueueOffscreenIndexed(
 	cmd.firstIndex = firstI;
 	cmd.indexCount = indxCount;
 	cmd.pipeIdx = pIdx;
+	cmd.lineWidth = LineWidth(desc);
 	cmd.hasScissor = desc.hasScissor;
 	cmd.scissor = desc.scissor;
 	cmd.hasViewport = desc.hasViewport;
@@ -1272,6 +1294,8 @@ void VkOverlayRenderer::QueueMipGen(VkImage image, VkExtent2D extent, uint32_t m
 
 void VkOverlayRenderer::QueueScreenImageCopy(
 	VkImage dstImage,
+	VkImageView dstView,
+	VkFormat dstFormat,
 	VkExtent2D dstExtent,
 	uint32_t dstMip,
 	int32_t dstX,
@@ -1289,6 +1313,8 @@ void VkOverlayRenderer::QueueScreenImageCopy(
 	cmd.pipeIdx = 0xFFu;
 	cmd.isScreenCopy = true;
 	cmd.copyDstImage = dstImage;
+	cmd.copyDstView = dstView;
+	cmd.copyDstFormat = dstFormat;
 	cmd.copyDstExtent = dstExtent;
 	cmd.copyDstMip = dstMip;
 	cmd.copyDstX = dstX;
@@ -1297,7 +1323,136 @@ void VkOverlayRenderer::QueueScreenImageCopy(
 	cmd.copySrcY = srcY;
 	cmd.copyWidth = width;
 	cmd.copyHeight = height;
+	if (dstView != VK_NULL_HANDLE && uiLayerSlots[activeFrame] != 0u
+	 && vertCursor + 6u <= MAX_VERTS_PER_FRAME && indxCursor + 6u <= MAX_INDCS_PER_FRAME) {
+		// Full-screen quad for BlendUiLayerIntoScreenCopy; the texture's first row is the bottom of the screen
+		static constexpr float CORNERS[6][2] = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 0 }, { 1, 1 }, { 0, 1 } };
+		auto* dstV = static_cast<VkUiVertex*>(vertBufs[activeFrame].mapped) + vertCursor;
+		auto* dstI = static_cast<uint32_t*>(indxBufs[activeFrame].mapped) + indxCursor;
+		for (uint32_t c = 0; c < 6u; ++c) {
+			dstV[c] = {};
+			dstV[c].x = CORNERS[c][0] * 2.0f - 1.0f;
+			dstV[c].y = CORNERS[c][1] * 2.0f - 1.0f;
+			dstV[c].u = CORNERS[c][0];
+			dstV[c].v = 1.0f - CORNERS[c][1];
+			dstV[c].rgba = 0xFFFFFFFFu;
+			dstI[c] = vertCursor + c;
+		}
+		cmd.firstIndex = indxCursor;
+		cmd.indexCount = 6u;
+		vertCursor += 6u;
+		indxCursor += 6u;
+	}
 	queuedCmds.push_back(cmd);
+}
+
+bool VkOverlayRenderer::HasPreUnitDraws() const
+{
+	for (const QueuedCmd& qc : queuedCmds) {
+		if (qc.isPostUnitSplit || qc.isScreenUiSplit)
+			return false;
+		if (!qc.isClear && !qc.isScreenCopy)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * BlendUiLayerIntoScreenCopy
+ *    In HDR the UI lives in its own layer until present, so a copy of the
+ *    screen taken while the UI is drawn (blur behind panels) also needs the
+ *    UI drawn so far.  Expects both images in the layouts the copy left them.
+ */
+void VkOverlayRenderer::BlendUiLayerIntoScreenCopy(
+	const VkContext& ctx,
+	const VkTextureCache& texCache,
+	VkCommandBuffer cmd,
+	const QueuedCmd& qc,
+	VkImage uiImage,
+	VkExtent2D screenExtent
+)
+{
+	const uint32_t uiSlot = uiLayerSlots[activeFrame];
+	if (qc.indexCount == 0u || qc.copyDstView == VK_NULL_HANDLE || uiSlot == 0u)
+		return;
+	const VkPipeline pipe = GetOrCreateOffscreenPipe(ctx, qc.copyDstFormat, PipeIndex(VkUiTopology::Triangles, VkUiBlend::PremulAlpha, VkUiDepth::Off));
+	if (pipe == VK_NULL_HANDLE)
+		return;
+
+	const auto uiToLayout = [&](VkImageLayout from, VkImageLayout to, VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess, VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess) {
+		ctx.TransitionImage(cmd, uiImage, VK_IMAGE_ASPECT_COLOR_BIT, from, to, srcStage, srcAccess, dstStage, dstAccess);
+	};
+	const auto dstToLayout = [&](VkImageLayout from, VkImageLayout to, VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess, VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess) {
+		VkImageMemoryBarrier2 bar{};
+		bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+		bar.srcStageMask = srcStage; bar.srcAccessMask = srcAccess;
+		bar.dstStageMask = dstStage; bar.dstAccessMask = dstAccess;
+		bar.oldLayout = from; bar.newLayout = to;
+		bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		bar.image = qc.copyDstImage;
+		bar.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, qc.copyDstMip, 1u, 0u, 1u };
+		VkDependencyInfo dep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+		dep.imageMemoryBarrierCount = 1u;
+		dep.pImageMemoryBarriers = &bar;
+		ctx.fn.vkCmdPipelineBarrier2(cmd, &dep);
+	};
+
+	uiToLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+	dstToLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+		VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+
+	VkRenderingAttachmentInfo att{};
+	att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+	att.imageView = qc.copyDstView;
+	att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	VkRenderingInfo ri{};
+	ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+	ri.renderArea = { { 0, 0 }, qc.copyDstExtent };
+	ri.layerCount = 1;
+	ri.colorAttachmentCount = 1;
+	ri.pColorAttachments = &att;
+	ctx.fn.vkCmdBeginRendering(cmd, &ri);
+
+	// The quad spans the whole screen, shifted like the copy and cut to the copied rectangle
+	const VkViewport vp{
+		static_cast<float>(qc.copyDstX - qc.copySrcX), static_cast<float>(qc.copyDstY - qc.copySrcY),
+		static_cast<float>(screenExtent.width), static_cast<float>(screenExtent.height), 0.0f, 1.0f
+	};
+	const int32_t x0 = std::clamp(qc.copyDstX, 0, static_cast<int32_t>(qc.copyDstExtent.width));
+	const int32_t y0 = std::clamp(qc.copyDstY, 0, static_cast<int32_t>(qc.copyDstExtent.height));
+	const VkRect2D sc{ { x0, y0 }, {
+		std::min(qc.copyWidth,  qc.copyDstExtent.width  - static_cast<uint32_t>(x0)),
+		std::min(qc.copyHeight, qc.copyDstExtent.height - static_cast<uint32_t>(y0))
+	} };
+	VkUiPushConstants pc{};
+	std::memcpy(pc.mvp, kIdentityMvp, sizeof(pc.mvp));
+	std::fill(std::begin(pc.colorMod), std::end(pc.colorMod), 1.0f);
+	pc.texSlot = uiSlot;
+	pc.mode = static_cast<uint32_t>(VkUiMode::TexPremulRGBA);
+
+	const VkDeviceSize zeroOff = 0;
+	ctx.fn.vkCmdSetViewport(cmd, 0, 1, &vp);
+	ctx.fn.vkCmdSetScissor(cmd, 0, 1, &sc);
+	ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+	ctx.fn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeLayout, 0, 1, &texCache.bindlessSet, 0, nullptr);
+	ctx.fn.vkCmdBindVertexBuffers(cmd, 0, 1, &vertBufs[activeFrame].buffer, &zeroOff);
+	ctx.fn.vkCmdBindIndexBuffer(cmd, indxBufs[activeFrame].buffer, 0, VK_INDEX_TYPE_UINT32);
+	ctx.fn.vkCmdPushConstants(cmd, pipeLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+	ctx.fn.vkCmdDrawIndexed(cmd, qc.indexCount, 1u, qc.firstIndex, 0, 0u);
+	ctx.fn.vkCmdEndRendering(cmd);
+
+	uiToLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+	dstToLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 }
 
 void VkOverlayRenderer::QueueOffscreenImageCopy(
@@ -1350,12 +1505,12 @@ void VkOverlayRenderer::FlushOffscreenPassesImmediate(
 		return;
 	RecordOffscreenPasses(ctx, texCache, cmd, gl4);
 	ctx.EndOneShot(cmd);
-	queuedOffscreenPasses.clear();
+	ClearQueuedOffscreenPasses();
 }
 
 void VkOverlayRenderer::FinishOffscreenPasses(const VkContext& ctx)
 {
-	queuedOffscreenPasses.clear();
+	ClearQueuedOffscreenPasses();
 
 	// Evict stale offscreen depth buffers unused for > 180 frames (guaranteed idle past MAX_FRAMES_IN_FLIGHT).
 	for (size_t i = 0; i < offscreenDepthCache.size(); ) {
@@ -1376,7 +1531,7 @@ void VkOverlayRenderer::RecordOffscreenPasses(
 	VkGL4Runtime* gl4
 )
 {
-	RecordOffscreenPassRange(ctx, texCache, cmd, gl4, 0u, queuedOffscreenPasses.size());
+	RecordOffscreenPassRange(ctx, texCache, cmd, gl4, numRecordedOffscreen, queuedOffscreenPasses.size());
 	FinishOffscreenPasses(ctx);
 }
 
@@ -1730,6 +1885,7 @@ void VkOverlayRenderer::RecordOffscreenPassRange(
 					ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, targetPipe);
 					curBoundPipe = targetPipe;
 				}
+				SetLineWidth(ctx, cmd, qc.lineWidth);
 				if (qc.hasCustomState && qc.customState.polygonOffsetEnable != 0u && ctx.fn.vkCmdSetDepthBias != nullptr) {
 					ctx.fn.vkCmdSetDepthBias(cmd, qc.customState.polygonOffsetUnits, 0.0f, qc.customState.polygonOffsetFactor);
 				}
@@ -1815,6 +1971,7 @@ void VkOverlayRenderer::RecordOffscreenPassRange(
  */
 void VkOverlayRenderer::MarkPostUnitPhase()
 {
+	inGroundPhase = false;
 	if (!initialized)
 		return;
 	if (!queuedCmds.empty() && queuedCmds.back().isPostUnitSplit)
@@ -1827,10 +1984,10 @@ void VkOverlayRenderer::MarkPostUnitPhase()
 
 /*
  * MarkScreenUiPhase
- *	  Records a marker at the start of Draw::Screen (2D HUD, tooltips,
- *	  RmlUi, and cursor). When HDR output is active, RecordScreenPass uses
- *	  this marker to switch from the FP16 HDR world target to the dedicated
- *	  RGBA8_UNORM UI overlay target.
+ *	  Records a marker after the full-screen effects of Draw::Screen, at the
+ *	  start of the 2D HUD, tooltips, RmlUi, and cursor. When HDR output is
+ *	  active, RecordScreenPass uses this marker to switch from the FP16 HDR
+ *	  world target to the dedicated RGBA8_UNORM UI overlay target.
  */
 void VkOverlayRenderer::MarkScreenUiPhase()
 {
@@ -1874,25 +2031,30 @@ void VkOverlayRenderer::RecordScreenPass(
 {
 	if (!initialized || colorView == VK_NULL_HANDLE || extent.width == 0 || extent.height == 0)
 		return;
-	if (!forceClearColor && !pendingClear && queuedCmds.empty()) {
+	const uint32_t firstCmdIdx = numRecordedCmds;
+	uint32_t endCmdIdx = static_cast<uint32_t>(queuedCmds.size());
+	if (recordingGround) {
+		const auto isSplit = [](const QueuedCmd& qc) { return qc.isPostUnitSplit || qc.isScreenUiSplit; };
+		endCmdIdx = static_cast<uint32_t>(std::find_if(queuedCmds.begin(), queuedCmds.end(), isSplit) - queuedCmds.begin());
+	} else if (!forceClearColor && !pendingClear && firstCmdIdx == endCmdIdx) {
 		if (!queuedOffscreenPasses.empty())
 			RecordOffscreenPasses(ctx, texCache, cmd, gl4);
 		return;
 	}
 
 	// Execute all offscreen FBO passes queued before the first screen command.
-	size_t nextOffIdx = 0u;
-	while (nextOffIdx < queuedOffscreenPasses.size() && queuedOffscreenPasses[nextOffIdx].afterScreenCmdIdx == 0u)
+	size_t nextOffIdx = numRecordedOffscreen;
+	while (nextOffIdx < queuedOffscreenPasses.size() && queuedOffscreenPasses[nextOffIdx].afterScreenCmdIdx <= firstCmdIdx)
 		++nextOffIdx;
-	if (nextOffIdx > 0u)
-		RecordOffscreenPassRange(ctx, texCache, cmd, gl4, 0u, nextOffIdx);
+	if (nextOffIdx > numRecordedOffscreen)
+		RecordOffscreenPassRange(ctx, texCache, cmd, gl4, numRecordedOffscreen, nextOffIdx);
 
 	const bool useHdrTarget = (colorFormat == VK_FORMAT_R16G16B16A16_SFLOAT);
 	bool didPostUnitSplit = (inOutDidPostUnit != nullptr) ? *inOutDidPostUnit : false;
 	bool didScreenUiSplit = (inOutDidScreenUi != nullptr) ? *inOutDidScreenUi : false;
 	const bool startOnUiLayer = didScreenUiSplit && useHdrTarget && (uiColorView != VK_NULL_HANDLE);
 
-	const bool doClear = !startOnUiLayer && (forceClearColor || pendingClear);
+	const bool doClear = !startOnUiLayer && !recordingGround && (forceClearColor || pendingClear);
 	const float* clearRgb = pendingClear ? pendingClearColor : fallbackClearRgba;
 
 	VkRenderingAttachmentInfo colorAtt{};
@@ -1921,7 +2083,7 @@ void VkOverlayRenderer::RecordScreenPass(
 		stencilAtt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 		stencilAtt.loadOp = preserveStencil ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
 		stencilAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-		stencilAtt.clearValue.depthStencil = { 1.0f, pendingClear ? pendingClearStencil : 0u };
+		stencilAtt.clearValue.depthStencil = { 1.0f, (pendingClear && !recordingGround) ? pendingClearStencil : 0u };
 	}
 
 	VkRenderingInfo ri{};
@@ -1935,7 +2097,7 @@ void VkOverlayRenderer::RecordScreenPass(
 
 	ctx.fn.vkCmdBeginRendering(cmd, &ri);
 
-	if (!queuedCmds.empty()) {
+	if (firstCmdIdx < endCmdIdx) {
 		const VkViewport fullVp{ 0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f };
 		const VkRect2D fullSc{ {0, 0}, extent };
 
@@ -1965,7 +2127,7 @@ void VkOverlayRenderer::RecordScreenPass(
 		bool overlayBindingsDirty = false;
 		VkUiPushConstants lastPc{};
 
-		for (uint32_t cmdIdx = 0u; cmdIdx < static_cast<uint32_t>(queuedCmds.size()); ++cmdIdx) {
+		for (uint32_t cmdIdx = firstCmdIdx; cmdIdx < endCmdIdx; ++cmdIdx) {
 			if (nextOffIdx < queuedOffscreenPasses.size() && queuedOffscreenPasses[nextOffIdx].afterScreenCmdIdx <= cmdIdx) {
 				size_t batchEnd = nextOffIdx;
 				while (batchEnd < queuedOffscreenPasses.size() && queuedOffscreenPasses[batchEnd].afterScreenCmdIdx <= cmdIdx)
@@ -2069,7 +2231,7 @@ void VkOverlayRenderer::RecordScreenPass(
 			}
 			if (qc.isScreenCopy) {
 				// Copy live screen contents into destination texture in exact painter's order (glCopyTexSubImage2D).
-				// Prefer colorImage so HDR in-game screen-copies (e.g. guishader blur) capture the 3D scene instead of transparent UI.
+				// In HDR the copy starts from the world; once the UI has its own layer, that is blended on top.
 				VkImage srcImg = (colorImage != VK_NULL_HANDLE) ? colorImage : activeColorImg;
 				if (srcImg != VK_NULL_HANDLE && qc.copyDstImage != VK_NULL_HANDLE && qc.copyWidth > 0 && qc.copyHeight > 0) {
 					const int32_t sx0 = std::clamp(qc.copySrcX, 0, static_cast<int32_t>(extent.width));
@@ -2145,6 +2307,9 @@ void VkOverlayRenderer::RecordScreenPass(
 						dep.pImageMemoryBarriers = postBars;
 						ctx.fn.vkCmdPipelineBarrier2(cmd, &dep);
 
+						if (uiColorImage != VK_NULL_HANDLE && activeColorImg == uiColorImage && srcImg != uiColorImage)
+							BlendUiLayerIntoScreenCopy(ctx, texCache, cmd, qc, uiColorImage, extent);
+
 						colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
 						if (hasDepth)
 							depthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -2216,7 +2381,7 @@ void VkOverlayRenderer::RecordScreenPass(
 				gl4->RecordDraw(ctx, cmd, qc.gl4DrawIdx,
 					activeColorFmt,
 					hasDepth ? screenDepthFormat : VK_FORMAT_UNDEFINED,
-					extent, false);
+					extent, false, recordingGround);
 				curBoundPipe = VK_NULL_HANDLE;
 				viewportUnknown = true;
 				scissorUnknown = true;
@@ -2239,6 +2404,7 @@ void VkOverlayRenderer::RecordScreenPass(
 				ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, targetPipe);
 				curBoundPipe = targetPipe;
 			}
+			SetLineWidth(ctx, cmd, qc.lineWidth);
 			if (qc.hasCustomState && qc.customState.stencilEnable != 0u && hasStencil) {
 				ctx.fn.vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_BIT, qc.customState.stencilCompareMaskFront);
 				ctx.fn.vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_BIT, qc.customState.stencilWriteMaskFront);
@@ -2308,15 +2474,43 @@ void VkOverlayRenderer::RecordScreenPass(
 
 	ctx.fn.vkCmdEndRendering(cmd);
 
+	if (recordingGround) {
+		size_t endOffIdx = nextOffIdx;
+		while (endOffIdx < queuedOffscreenPasses.size() && queuedOffscreenPasses[endOffIdx].afterScreenCmdIdx <= endCmdIdx)
+			++endOffIdx;
+		RecordOffscreenPassRange(ctx, texCache, cmd, gl4, nextOffIdx, endOffIdx);
+		numRecordedCmds = endCmdIdx;
+		numRecordedOffscreen = endOffIdx;
+		return;
+	}
 	if (nextOffIdx < queuedOffscreenPasses.size()) {
 		RecordOffscreenPassRange(ctx, texCache, cmd, gl4, nextOffIdx, queuedOffscreenPasses.size());
 	}
 	FinishOffscreenPasses(ctx);
+	numRecordedCmds = 0u;
 
 	if (inOutDidPostUnit != nullptr)
 		*inOutDidPostUnit = didPostUnitSplit;
 	if (inOutDidScreenUi != nullptr)
 		*inOutDidScreenUi = didScreenUiSplit;
+}
+
+void VkOverlayRenderer::RecordGroundPass(
+	const VkContext& ctx,
+	const VkTextureCache& texCache,
+	VkCommandBuffer cmd,
+	VkImage colorImage,
+	VkImageView colorView,
+	VkFormat colorFormat,
+	VkImageView depthView,
+	VkExtent2D extent,
+	VkGL4Runtime* gl4
+)
+{
+	constexpr float unusedClear[4]{};
+	recordingGround = true;
+	RecordScreenPass(ctx, texCache, cmd, colorView, depthView, extent, false, unusedClear, gl4, false, {}, colorFormat, VK_NULL_HANDLE, colorImage);
+	recordingGround = false;
 }
 
 bool VkOverlayRenderer::RenderOffscreenImmediate(
@@ -2408,6 +2602,7 @@ bool VkOverlayRenderer::RenderOffscreenImmediate(
 		ctx.fn.vkCmdSetViewport(cmd, 0, 1, &vp);
 		ctx.fn.vkCmdSetScissor(cmd, 0, 1, &sc);
 		ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+		SetLineWidth(ctx, cmd, LineWidth(desc));
 		ctx.fn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeLayout, 0, 1, &texCache.bindlessSet, 0, nullptr);
 
 		const VkDeviceSize zeroOff = 0;

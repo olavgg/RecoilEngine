@@ -49,6 +49,9 @@ static constexpr uint32_t VK_FLAG_SPLAT_NORMAL_DIFFUSE_ALPHA = 1u << 14;
 static constexpr uint32_t VK_FLAG_HAS_SKY_REFLECT_MOD        = 1u << 15;
 static constexpr uint32_t VK_FLAG_HAS_LIGHT_EMISSION         = 1u << 16;
 static constexpr uint32_t VK_FLAG_HDR_OUTPUT                 = 1u << 17;
+static constexpr uint32_t VK_FLAG_WIDGET_SHARPEN             = 1u << 18;
+static constexpr uint32_t VK_FLAG_WIDGET_GBUFFER             = 1u << 19;
+static constexpr uint32_t VK_FLAG_CLAMP_OUTPUT               = 1u << 20;
 static constexpr uint32_t VK_FLAG_NEURAL_SUPERDET            = 1u << 22;
 static constexpr uint32_t VK_FLAG_RTX_PATHTRACING_QUALITY    = 1u << 23;
 static constexpr uint32_t VK_FLAG_ZERO_GL                    = 1u << 24;
@@ -57,7 +60,6 @@ static constexpr uint32_t VK_FLAG_NGX_DLSS                   = 1u << 26;
 static constexpr uint32_t VK_FLAG_RECOILLIGHTS                 = 1u << 27;
 static constexpr uint32_t VK_FLAG_RECOILLIGHTS_HIGH            = 1u << 28;
 static constexpr uint32_t VK_FLAG_DLSS_RR_ACTIVE               = 1u << 29;
-static constexpr uint32_t VK_FLAG_HAS_LOS_TEX                  = 1u << 30;
 
 static constexpr uint32_t MAX_RECOILLIGHTS = 2048u;
 
@@ -131,6 +133,14 @@ struct alignas(16) VkFrameUBO {
 	uint32_t waterTexSlots[4];  // [0]=normalmap, [1]=foam, [2]=waverand, [3]=coastmap
 	uint32_t waterTexSlots2[4]; // [0]=caustic, [1]=waterFlags (bit0=shore, bit1=refr, bit2=refl, bit3=blurRefl, bit4=endless), [2]=0, [3]=0
 	float hdrParams[4];         // [0]=peakNits, [1]=uiNits, [2]=maxGammaPeak, [3]=hdrMode (0=SDR, 1=HDR10_ST2084, 2=EXTENDED_SRGB_LINEAR)
+
+	// Sky (CSkyBox / CModernSky)
+	float skyBoxRot[3][4];      // [i].xyz = world -> skybox rotation row; .w: [0] = bindless slot, [1] = kind (0 = procedural, 1 = cube, 2 = equirect), [2] = sun intensity
+	float skyPlaneColor[4];     // [0..2]=water plane colour, [3]=has water plane
+	float skyCloudColor[4];     // [0..2]=cloud colour, [3]=animation time
+
+	float voidParams[4];        // [0]=voidGround, [1]=voidWater, [2]=voidAlphaMin, [3]=3D noise slot for unit damage
+	uint32_t smokeShadow[4];    // [0]=bindless slot of the light left by particles that cast shadows (0 = all of it), [1]=in grey, [2..3]=address of the particle vertices
 };
 
 // Matches std430 Transform in RecoilEngine (32 bytes)
@@ -139,7 +149,24 @@ struct alignas(16) VkTransformData {
 	float trSc[4]; // tx, ty, tz, scale
 };
 
-// Per-visible unit/feature instance data (48 bytes, std430)
+// Which of BAR's cus_gl4 feature materials an instance uses
+enum VkFeatureKind : uint8_t {
+	VK_FEATURE_PLAIN   = 0, // fixed metalness/roughness, never cut out by alpha
+	VK_FEATURE_TREE    = 1, // plain, plus alpha cutout, wind sway and per-tree colour and size
+	VK_FEATURE_PBR     = 2, // wrecks: metalness/roughness from tex2
+	VK_FEATURE_CRYSTAL = 3, // like VK_FEATURE_PBR, plus the light above it in VkModelInstance::wreck
+};
+
+// Which of BAR's cus_gl4 unit materials an instance uses
+enum VkUnitKind : uint8_t {
+	VK_UNIT_OTHER  = 0,
+	VK_UNIT_ARM    = 1, // factions: blinking lights, vertex ambient occlusion, moving treads, wreck textures as damage
+	VK_UNIT_CORE   = 2,
+	VK_UNIT_LEG    = 3,
+	VK_UNIT_RAPTOR = 4, // blinking lights, vertex ambient occlusion, bloody wounds
+};
+
+// Per-visible unit/feature instance data (80 bytes, std430)
 struct alignas(16) VkModelInstance {
 	uint32_t matOffset;
 	uint32_t bposeOffset;
@@ -148,13 +175,26 @@ struct alignas(16) VkModelInstance {
 
 	float teamColor[4];
 
-	uint32_t flags;         // bit0=isFeature, bit1=staticTransform, bit2=isCloaked, bits8..15=healthByte, bits16..23=featureDrawAlphaByte
-	float buildProgress;
+	uint32_t flags;         // bit0=isFeature, bit1=staticTransform (pieces in bind pose), bit2=moves (world transform still interpolated), bit3=isGhost, bits4..5=VkFeatureKind, bit6=swaysInWind, bits8..15=healthByte, bits16..23=featureDrawAlphaByte
+	float buildProgress;    // features: -1 - featureID, which seeds their per-tree variation
 	uint32_t normalTexSlot; // bindless slot for unit tangent-space normal map (FALLBACK_NORMAL if none)
 	uint32_t ntcMatId;      // 0 = standard bindless tex1, >0 = 1-based index into uNtcMaterials[]
+
+	float effects[4];       // x = selectedness, y = highlight (0..1 jammed, 2..3 self-destruct pulse), z = cloakedness, w = units: speed, features: model scale (0 = unscaled)
+	// crystals: x = light colour * 2 | size << 24, y and z = light position x and z, w = (light position y + 8192) * 4
+	uint32_t wreck[4];      // units: x = tex1, y = tex2, z = normal map to blend in with damage (0 = none), w = unitID | VkUnitKind << 16 | isScavenger << 20
 };
+static_assert(sizeof(VkModelInstance) == 80, "must match ModelInstance in vk_common.glsl");
 
 // Per-visible nano-spray particle instance (64 bytes, std430)
+// Terrain detail and bounds of 8x8 heightmap quads (vk_terrain.task)
+struct alignas(16) VkTerrainPatch {
+	float fullDetailDist; // within this camera distance every vertex is needed
+	float halfDetailDist; // and within this one every second
+	float minHeight;
+	float maxHeight;
+};
+
 struct alignas(16) VkNanoParticleInstance {
 	float startPos[4]; // xyz, w = 0
 	float velocity[4]; // xyz, w = 0

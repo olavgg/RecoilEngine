@@ -10,10 +10,13 @@
  *	  - binding 0 (uHdrScreenIn): the tonemapped 3D world in extended gamma
  *	    2.2 space, converted to nits via pure power-law pow(c, 2.2) so deep
  *	    shadows match SDR displays without toe lift.
- *	  - binding 1 (uHdrUi): the 2D HUD rendered to RGBA8_UNORM, converted
- *	    via exact piecewise IEC sRGB after unpremultiplying alpha (while
- *	    preserving additive glow where ui.rgb > ui.a) so dark panels,
- *	    anti-aliased text, and glowing highlights look clean in HDR.
+ *	  - binding 1 (uHdrUi): the 2D UI rendered to RGBA8_UNORM with
+ *	    premultiplied colour and its coverage of the world in alpha.
+ *
+ * The UI is blended over the world in that gamma space, as OpenGL and the SDR
+ * path do. Blending in linear light would make translucent dark panels several
+ * times too bright. Without a 3D world (main menu, load screen) binding 0 is
+ * black and the UI layer is the finished frame.
  *
  * Encodes the combined BT.709 nit signal as HDR10 ST.2084 PQ (BT.2020,
  * hdrMode == 1) or extended linear scRGB (hdrMode == 2), with a simple
@@ -42,22 +45,13 @@ const mat3 BT709_TO_BT2020 = mat3(
 	0.0433136, 0.0113612, 0.8955950
 );
 
-// Pure power-law gamma 2.2 EOTF for 3D world (matches real SDR displays & maxGammaPeak without toe lift)
+// Pure power-law gamma 2.2 EOTF (matches real SDR displays & maxGammaPeak without toe lift)
 vec3 HdrExtendedGammaToLinear3(vec3 c) {
 	return vec3(
 		(c.r > 0.0) ? pow(c.r, 2.2) : 0.0,
 		(c.g > 0.0) ? pow(c.g, 2.2) : 0.0,
 		(c.b > 0.0) ? pow(c.b, 2.2) : 0.0
 	);
-}
-
-// Exact piecewise IEC sRGB EOTF for 2D UI authored in sRGB (preserves dark charcoal panels & AA edges)
-float IecSrgbToLinear(float c) {
-	return (c <= 0.04045) ? (max(c, 0.0) / 12.92) : pow((c + 0.055) / 1.055, 2.4);
-}
-
-vec3 IecSrgbToLinear3(vec3 c) {
-	return vec3(IecSrgbToLinear(c.r), IecSrgbToLinear(c.g), IecSrgbToLinear(c.b));
 }
 
 // SMPTE ST.2084 PQ OETF (input Y normalized to [0..1] = [0..10000 nits])
@@ -93,14 +87,9 @@ void main() {
 	float uiCov = clamp(ui.a, 0.0, 1.0);
 
 	if (pc.hdrMode == 1u || pc.hdrMode == 2u) {
-		vec3 worldNits = min(HdrExtendedGammaToLinear3(s) * pc.uiNits, vec3(pc.peakNits));
-		// Unpremultiply covered sRGB UI before IEC EOTF, keeping AdditiveOne excess (ui.rgb > ui.a)
-		vec3 covLin = (uiCov > 1e-4)
-			? (IecSrgbToLinear3(clamp(min(ui.rgb, vec3(uiCov)) / uiCov, vec3(0.0), vec3(1.0))) * uiCov)
-			: vec3(0.0);
-		vec3 addLin = IecSrgbToLinear3(max(ui.rgb - vec3(uiCov), vec3(0.0)));
-		vec3 bgNits = mix(worldNits, min(worldNits, vec3(pc.uiNits)), smoothstep(0.10, 0.60, uiCov));
-		vec3 nits709 = clamp(bgNits * (1.0 - uiCov) + (covLin + addLin) * pc.uiNits, vec3(0.0), vec3(pc.peakNits));
+		// Highlights brighter than UI white would shine through panels and drown the text on them
+		vec3 world = mix(s, min(s, vec3(1.0)), smoothstep(0.10, 0.60, uiCov));
+		vec3 nits709 = min(HdrExtendedGammaToLinear3(world * (1.0 - uiCov) + ui.rgb) * pc.uiNits, vec3(pc.peakNits));
 
 		if (pc.hdrMode == 1u) {
 			vec3 nits2020 = max(BT709_TO_BT2020 * nits709, vec3(0.0));

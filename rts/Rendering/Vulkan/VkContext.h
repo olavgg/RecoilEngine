@@ -24,8 +24,13 @@ static constexpr uint32_t MAX_FRAMES_IN_FLIGHT = 3;
 static constexpr uint32_t MAX_BINDLESS_TEXTURES = 8192;
 
 struct VkFrameSlot {
+	static constexpr uint32_t MAX_CMD_BUFS = 3;
+
 	VkCommandPool cmdPool = VK_NULL_HANDLE;
-	VkCommandBuffer cmdBuf = VK_NULL_HANDLE;
+	VkCommandBuffer cmdBufs[MAX_CMD_BUFS]{};
+	VkCommandBuffer cmdBuf = VK_NULL_HANDLE;                 // the one of cmdBufs that is being recorded
+	VkCommandBuffer finishedCmdBufs[MAX_CMD_BUFS - 1]{}; // submitted along with it, to run before it
+	uint32_t numFinishedCmdBufs = 0;
 	VkFence inFlight = VK_NULL_HANDLE;
 };
 
@@ -66,6 +71,8 @@ struct VkContext {
 	bool hasRayQuery = false;
 	bool hasAccelStruct = false;
 	bool hasMeshShader = false;
+	bool hasUnusedAttachments = false; // pipelines may write to attachments that a pass leaves out
+	bool hasSeparateDepthStencilLayouts = false;
 	bool hasTessellation = false;
 	bool hasBindless = false;
 	bool hasMultiDrawIndirect = false;
@@ -79,6 +86,7 @@ struct VkContext {
 	bool hasAnisotropy = false;
 	float maxAnisotropy = 1.0f;
 	uint64_t deviceLocalVramKB = 0;
+	bool hasHostVisibleVram = false; // the CPU can map all video memory
 
 	std::string deviceName;
 
