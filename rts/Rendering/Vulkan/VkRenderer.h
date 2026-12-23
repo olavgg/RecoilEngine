@@ -106,17 +106,17 @@ public:
 	// True only in Pure Zero-OpenGL Vulkan mode (switching OpenGL <-> Vulkan always requires restart)
 	bool IsEnabled() const { return zeroGlMode && enabledConfig && !initFailed; }
 	// A widget sharpens the finished image, so vk_post.comp must not do it as well
-	void NotifyWidgetSharpening() { widgetSharpenFrame = frameCounter; }
+	void NotifyWidgetSharpening();
 	// A shader reads the scene depth, or the one without models. They are only made on demand.
-	void NotifySceneDepthUse() { sceneDepthUseFrame = frameCounter; }
-	void NotifyMapDepthUse() { mapDepthUseFrame = frameCounter; }
+	void NotifySceneDepthUse();
+	void NotifyMapDepthUse();
 	enum WidgetGbufferOutput : uint32_t { WIDGET_GBUFFER_NORM, WIDGET_GBUFFER_DIFF, WIDGET_GBUFFER_EMIT, WIDGET_GBUFFER_MISC, WIDGET_GBUFFER_COUNT };
 	// Same for the G-buffer colours. Path tracing has its own lights and bloom, and doesn't provide them.
 	bool HasWidgetGbuffer() const;
 	/// Same, but for the settings as they are now: ConfigNotify hears of a change only on the next update
 	bool WillHaveWidgetGbuffer() const;
-	void NotifyWidgetGbufferUse(uint32_t output) { widgetGbufferUseFrame[output] = frameCounter; }
-	bool IsPresentTargetHdr() const { return presentHdrAllocated; }
+	void NotifyWidgetGbufferUse(uint32_t output);
+	bool IsPresentTargetHdr() const;
 
 	bool IsActive() const { return zeroGlMode && enabledConfig && initialized && !initFailed; }
 	bool HasInitFailed() const { return initFailed; }
