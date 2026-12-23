@@ -82,6 +82,13 @@ void CVkRenderer::NotifyMapSquareTextureChanged(int, int, unsigned int) {}
 void CVkRenderer::NotifySunOrShadingChanged() {}
 bool CVkRenderer::RenderWorld() { return false; }
 bool CVkRenderer::HandlesShadows() const { return false; }
+void CVkRenderer::NotifyWidgetSharpening() {}
+void CVkRenderer::NotifySceneDepthUse() {}
+void CVkRenderer::NotifyMapDepthUse() {}
+bool CVkRenderer::HasWidgetGbuffer() const { return false; }
+bool CVkRenderer::WillHaveWidgetGbuffer() const { return false; }
+void CVkRenderer::NotifyWidgetGbufferUse(uint32_t) {}
+bool CVkRenderer::IsPresentTargetHdr() const { return false; }
 
 #else
 
@@ -883,6 +890,12 @@ void CVkRenderer::RunGL4DepthResolve(VkCommandBuffer cb, uint32_t fi)
 	if (frameCounter - mapDepthUseFrame <= 2u)
 		ResolveWidgetDepth(cb, fi, gl4MapDepthImg, gl4MapDepthResolvePipe, DEPTH_RESOLVE_REUSE);
 }
+
+void CVkRenderer::NotifyWidgetSharpening() { widgetSharpenFrame = frameCounter; }
+void CVkRenderer::NotifySceneDepthUse() { sceneDepthUseFrame = frameCounter; }
+void CVkRenderer::NotifyMapDepthUse() { mapDepthUseFrame = frameCounter; }
+void CVkRenderer::NotifyWidgetGbufferUse(uint32_t output) { widgetGbufferUseFrame[output] = frameCounter; }
+bool CVkRenderer::IsPresentTargetHdr() const { return presentHdrAllocated; }
 
 bool CVkRenderer::HasWidgetGbuffer() const
 {
