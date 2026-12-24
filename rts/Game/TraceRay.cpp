@@ -169,7 +169,7 @@ inline static bool TestTrajectoryConeHelper(
 
 	const CollisionVolume* boundVol = isPieceTree ? obj->localModel.GetBoundingVolume() : cv;
 	const float3 boundCenter = GetBoundVolWorldCenter(obj, boundVol, isPieceTree);
-	const float boundRadSafe = boundVol->GetBoundingRadius() + 0.05f;
+	const float boundRadSafe = boundVol->GetRayTestRadius() + 0.05f;
 	const float boundRadSqSafe = boundRadSafe * boundRadSafe;
 
 	// Fast 2D lateral reject: both chords lie in the vertical plane (tstPos, tstDir),
@@ -326,7 +326,7 @@ float TraceRay(
 						const CollisionVolume* boundVol = isPieceTree ? f->localModel.GetBoundingVolume() : cv;
 						const float3 toCenter = GetBoundVolWorldCenter(f, boundVol, isPieceTree) - pos;
 						const float t = std::clamp(toCenter.dot(dir) * invDirSqLen, 0.0f, traceLength);
-						const float r = boundVol->GetBoundingRadius() + 0.05f;
+						const float r = boundVol->GetRayTestRadius() + 0.05f;
 						if ((toCenter - dir * t).SqLength() > r * r)
 							continue;
 					}
@@ -377,7 +377,7 @@ float TraceRay(
 						const CollisionVolume* boundVol = isPieceTree ? u->localModel.GetBoundingVolume() : cv;
 						const float3 toCenter = GetBoundVolWorldCenter(u, boundVol, isPieceTree) - pos;
 						const float t = std::clamp(toCenter.dot(dir) * invDirSqLen, 0.0f, traceLength);
-						const float r = boundVol->GetBoundingRadius() + 0.05f;
+						const float r = boundVol->GetRayTestRadius() + 0.05f;
 						if ((toCenter - dir * t).SqLength() > r * r)
 							continue;
 					}
