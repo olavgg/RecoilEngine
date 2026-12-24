@@ -126,6 +126,7 @@ set(sources_engine_Rendering
 		"${CMAKE_CURRENT_SOURCE_DIR}/Textures/ColorMap.cpp"
 		"${CMAKE_CURRENT_SOURCE_DIR}/Textures/LegacyAtlasAlloc.cpp"
 		"${CMAKE_CURRENT_SOURCE_DIR}/Textures/NamedTextures.cpp"
+		"${CMAKE_CURRENT_SOURCE_DIR}/Textures/PngEncode.cpp"
 		"${CMAKE_CURRENT_SOURCE_DIR}/Textures/S3OTextureHandler.cpp"
 		"${CMAKE_CURRENT_SOURCE_DIR}/Textures/TAPalette.cpp"
 		"${CMAKE_CURRENT_SOURCE_DIR}/Textures/Texture.cpp"

@@ -498,6 +498,10 @@ void CSMFReadMap::UpdateHeightMapUnsyncedPost()
 			unsyncedHeightInfo[pz * numBigTexX + px].z /= Square(bigSquareSize + 1);
 		}
 	}
+
+	minHeightUnsynced = std::numeric_limits<float>::max();
+	for (const float3& info: unsyncedHeightInfo)
+		minHeightUnsynced = std::min(minHeightUnsynced, info.x);
 }
 
 void CSMFReadMap::UpdateCornerHeightMapUnsynced(const SRectangle& update)

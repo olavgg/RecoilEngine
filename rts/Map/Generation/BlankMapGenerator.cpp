@@ -189,8 +189,8 @@ void CBlankMapGenerator::GenerateSMF(CVirtualFile* fileSMF)
 	smfHeader.heightmapPtr = vegmapOffset + vegmapSize;
 	smfHeader.typeMapPtr = smfHeader.heightmapPtr + heightmapSize;
 	smfHeader.tilesPtr = smfHeader.typeMapPtr + typemapSize;
-	smfHeader.minimapPtr = 0; //smfHeader.tilesPtr + sizeof(MapTileHeader);
-	smfHeader.metalmapPtr = smfHeader.tilesPtr + tilemapTotalSize;  //smfHeader.minimapPtr + minimapSize;
+	smfHeader.minimapPtr = smfHeader.tilesPtr + tilemapTotalSize;
+	smfHeader.metalmapPtr = smfHeader.minimapPtr + MINIMAP_SIZE;
 	smfHeader.featurePtr = smfHeader.metalmapPtr + metalmapSize;
 
 	//--- Make MapTileHeader ---
@@ -227,6 +227,9 @@ void CBlankMapGenerator::GenerateSMF(CVirtualFile* fileSMF)
 	AppendToBuffer(fileSMF, numSmallTiles);
 	AppendToBuffer(fileSMF, smtFileName, sizeof(smtFileName));
 	AppendToBuffer(fileSMF, tilemapPtr.data(), tilemapSize);
+
+	const std::vector<uint8_t> minimap = GetColorDXT1(MINIMAP_SIZE);
+	AppendToBuffer(fileSMF, minimap.data(), minimap.size());
 
 	AppendToBuffer(fileSMF, metalmapPtr.data(), metalmapSize);
 	AppendToBuffer(fileSMF, smfFeature);
@@ -301,6 +304,23 @@ void CBlankMapGenerator::GenerateMapInfo(CVirtualFile* fileMapInfo)
 	fileMapInfo->buffer.assign(luaInfo.begin(), luaInfo.end());
 }
 
+std::vector<uint8_t> CBlankMapGenerator::GetColorDXT1(size_t size) const
+{
+	std::array<MapColor, 4 * 4> rgbaBlock;
+	std::fill(rgbaBlock.begin(), rgbaBlock.end(), mapColor);
+
+	// DXT1 block size is 8 bytes
+	std::array<uint8_t, 8> dxt1Block;
+
+	squish::Compress(reinterpret_cast<const squish::u8*>(rgbaBlock.data()), dxt1Block.data(), squish::kDxt1);
+	std::vector<uint8_t> data(size);
+
+	for (auto it = data.begin(); it != data.end(); it += dxt1Block.size()) {
+		std::copy(dxt1Block.begin(), dxt1Block.end(), it);
+	}
+	return data;
+}
+
 void CBlankMapGenerator::GenerateSMT(CVirtualFile* fileSMT)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
@@ -315,18 +335,7 @@ void CBlankMapGenerator::GenerateSMT(CVirtualFile* fileSMT)
 	smtHeader.tileSize = TILE_SIZE;
 	smtHeader.compressionType = 1;
 
-	std::array<MapColor, 4 * 4> rgbaBlock;
-	std::fill(rgbaBlock.begin(), rgbaBlock.end(), mapColor);
-
-	// DXT1 block size is 8 bytes
-	std::array<uint8_t, 8> dxt1Block;
-
-	squish::Compress(reinterpret_cast<const squish::u8*>(rgbaBlock.data()), dxt1Block.data(), squish::kDxt1);
-	std::vector<uint8_t> tileDataDXT(smtHeader.numTiles * SMALL_TILE_SIZE);
-
-	for (auto it = tileDataDXT.begin(); it != tileDataDXT.end(); it += dxt1Block.size()) {
-		std::copy(dxt1Block.begin(), dxt1Block.end(), it);
-	}
+	const std::vector<uint8_t> tileDataDXT = GetColorDXT1(smtHeader.numTiles * SMALL_TILE_SIZE);
 
 	int32_t writePosition = 0;
 	fileSMT->buffer.resize(sizeof(smtHeader) + smtHeader.numTiles * SMALL_TILE_SIZE);
