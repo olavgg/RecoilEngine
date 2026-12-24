@@ -9543,7 +9543,7 @@ bool CVkRenderer::RenderWorld()
 		}
 	}
 	uint32_t rtSeedFrame = frameCounter;
-	if (gs != nullptr && gs->paused && camUnchanged && !(wantDlssRr && wantPathTraceQuality)) {
+	if (gs != nullptr && gs->paused && camUnchanged && !wantDlssRr) {
 		if (!pausedSeedValid) {
 			pausedSeedFrame = frameCounter;
 			pausedSeedValid = true;
