@@ -112,17 +112,17 @@ void ApplyPresetKTransformer(NVSDK_NGX_Parameter* params)
 	NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, kPreset);
 }
 
-void ApplyPresetERRTransformer(NVSDK_NGX_Parameter* params)
+void ApplyRrPreset(NVSDK_NGX_Parameter* params, bool quality)
 {
 	if (params == nullptr)
 		return;
-	const unsigned int ePreset = static_cast<unsigned int>(NVSDK_NGX_RayReconstruction_Hint_Render_Preset_E);
-	NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_DLAA, ePreset);
-	NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Quality, ePreset);
-	NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Balanced, ePreset);
-	NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Performance, ePreset);
-	NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraPerformance, ePreset);
-	NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraQuality, ePreset);
+	const unsigned int preset = static_cast<unsigned int>(quality ? NVSDK_NGX_RayReconstruction_Hint_Render_Preset_F : NVSDK_NGX_RayReconstruction_Hint_Render_Preset_E);
+	NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_DLAA, preset);
+	NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Quality, preset);
+	NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Balanced, preset);
+	NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Performance, preset);
+	NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraPerformance, preset);
+	NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraQuality, preset);
 }
 #endif
 
@@ -224,8 +224,8 @@ void VkDlss::Init(const VkContext& ctx, const std::string& appDataPath)
 					if (ngxDlssSupported)
 						ApplyPresetKTransformer(ngxParams);
 					if (ngxDlssRrSupported)
-						ApplyPresetERRTransformer(ngxParams);
-					LOG("[VkDlss] Official NVIDIA DLSS 4 NGX initialized (SR=%d Preset K, RR=%d Preset E, VK_NVX_binary_import=%d)",
+						ApplyRrPreset(ngxParams, false);
+					LOG("[VkDlss] Official NVIDIA DLSS 4 NGX initialized (SR=%d Preset K, RR=%d, VK_NVX_binary_import=%d)",
 						static_cast<int>(ngxDlssSupported), static_cast<int>(ngxDlssRrSupported), static_cast<int>(ctx.hasNvxDlssExts));
 					return;
 				}
@@ -388,7 +388,7 @@ bool VkDlss::EnsureFeatureRR(
 	}
 
 	if (dlssRrHandle != nullptr
-	 && rrFeatureMode == m
+	 && rrFeatureMode == m && rrFeatureQuality == rrQuality
 	 && rrFeatureRenderExtent.width == renderExt.width && rrFeatureRenderExtent.height == renderExt.height
 	 && rrFeatureDisplayExtent.width == displayExt.width && rrFeatureDisplayExtent.height == displayExt.height)
 	{
@@ -402,7 +402,7 @@ bool VkDlss::EnsureFeatureRR(
 		dlssRrHandle = nullptr;
 	}
 
-	ApplyPresetERRTransformer(ngxParams);
+	ApplyRrPreset(ngxParams, rrQuality);
 
 	NVSDK_NGX_DLSSD_Create_Params createParams{};
 	createParams.InDenoiseMode = NVSDK_NGX_DLSS_Denoise_Mode_DLUnified;
@@ -430,11 +430,12 @@ bool VkDlss::EnsureFeatureRR(
 	}
 
 	rrFeatureMode = m;
+	rrFeatureQuality = rrQuality;
 	rrFeatureRenderExtent = renderExt;
 	rrFeatureDisplayExtent = displayExt;
 	pendingReset = true;
-	LOG("[VkDlss] Created NGX DLSS Ray Reconstruction (Preset E Transformer) feature: %ux%u -> %ux%u (%s)",
-		renderExt.width, renderExt.height, displayExt.width, displayExt.height, ModeName(m));
+	LOG("[VkDlss] Created NGX DLSS Ray Reconstruction (Preset %c Transformer) feature: %ux%u -> %ux%u (%s)",
+		rrQuality ? 'F' : 'E', renderExt.width, renderExt.height, displayExt.width, displayExt.height, ModeName(m));
 	return true;
 #else
 	(void)ctx; (void)cmd; (void)renderExt; (void)displayExt; (void)m;
@@ -627,13 +628,14 @@ const char* VkDlss::ModeName(DlssMode m)
 	}
 }
 
-void VkDlss::Configure(VkExtent2D display, DlssMode m, bool enableRr)
+void VkDlss::Configure(VkExtent2D display, DlssMode m, bool enableRr, bool quality)
 {
-	if (display.width != displayExtent.width || display.height != displayExtent.height || m != mode || enableRr != rrActive)
+	if (display.width != displayExtent.width || display.height != displayExtent.height || m != mode || enableRr != rrActive || quality != rrQuality)
 		pendingReset = true;
 	displayExtent = display;
 	mode = m;
 	rrActive = enableRr;
+	rrQuality = quality;
 	renderExtent = CalcRenderExtent(display, m);
 }
 
@@ -647,11 +649,11 @@ void VkDlss::AdvanceJitter(float& outJitterX, float& outJitterY)
 		return;
 	}
 
-	// NVIDIA recommended Halton phase count: ceil(8 * scaleFactor^2), >=32 phases for DLSS-RR Guide §3.6
+	// NVIDIA recommends 8 * scaleFactor^2 Halton phases, but many more for Ray Reconstruction
 	const float scaleRatio = static_cast<float>(displayExtent.width) / static_cast<float>(std::max(1u, renderExtent.width));
 	const uint32_t rawPhases = static_cast<uint32_t>(std::ceil(8.0f * scaleRatio * scaleRatio));
 	const uint32_t phaseCount = rrActive
-		? std::clamp(rawPhases, 32u, 64u)
+		? (rrQuality ? 128u : std::clamp(rawPhases, 32u, 64u))
 		: std::clamp(rawPhases, 8u, 32u);
 	const uint32_t phase = (jitterIndex % phaseCount) + 1u;
 	++jitterIndex;

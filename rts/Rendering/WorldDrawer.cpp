@@ -379,6 +379,9 @@ void CWorldDrawer::Draw() const
 		UniformConstants::GetInstance().Bind();
 		camera->LoadMatrices();
 		eventHandler.DrawPreDecals();
+#ifndef HEADLESS
+		vkRenderer.GetOverlayRenderer().MarkGroundDecalsPhase();
+#endif
 		// Match OpenGL pre-unit overlay blend/depth state for BuildSquare, selection rings & range circles
 		glEnable(GL_BLEND);
 		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -408,6 +411,9 @@ void CWorldDrawer::Draw() const
 			SCOPED_GL_DEBUGGROUP("Draw::World::DrawWorld");
 			eventHandler.DrawWorld();
 		}
+#ifndef HEADLESS
+		vkRenderer.GetOverlayRenderer().MarkWorldDrawn();
+#endif
 		DrawMiscObjects();
 		DrawBelowWaterOverlay();
 		glDisable(GL_FOG);

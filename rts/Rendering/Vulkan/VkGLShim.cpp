@@ -199,6 +199,7 @@ enum class ShimShaderKind : uint8_t {
 	NoopEnginePass = 11,
 	PipLos = 12,
 	IconsAtlas = 13,
+	WidgetLights = 14, // BAR's gfx_deferred_rendering_GL4.lua, see CVkRenderer::QueueWidgetLights
 };
 
 struct ShimShaderObj {
@@ -220,7 +221,12 @@ struct ShimProgramObj {
 	float pipLosScale = 0.6f;
 	float pipShowRadar = 1.0f;
 	int texUnit = 0;
+	std::array<float, 4> widgetLightUniforms{ 0.0f, 0.0f, 1.0f, 1.0f }; // see WIDGET_LIGHT_UNIFORMS
 	bool isSharpenFilter = false; // BAR's gfx_cas.lua, replaces the sharpening of vk_post.comp
+	bool isGrass = false; // BAR's map_grass_gl4.lua
+	bool isMapExtension = false; // BAR's map_edge_extension2.lua
+	float fireType = -1.0f; // what gfx_fire_gl4.lua and gfx_fire_smoke_gl4.lua call the particles that burn
+	uint32_t fireDrawFrame = 0u;
 	std::unordered_map<std::string, GLint> attribLocs;
 	std::unordered_map<std::string, GLint> uniformLocs;
 };
@@ -5158,6 +5164,47 @@ static VkGL4BufferRef MakeGL4BufRef(GLuint glBufId, GLintptr rangeOff = 0, GLsiz
 	return ref;
 }
 
+static constexpr GLint WIDGET_LIGHT_UNIFORM_LOC = 40;
+static constexpr std::array<std::string_view, 4> WIDGET_LIGHT_UNIFORMS = { "pointbeamcone", "attachedtounitID", "radiusMultiplier", "intensityMultiplier" };
+
+static void QueueWidgetLights(const ShimProgramObj& prog, uint32_t count, uint32_t first)
+{
+	const AttribDesc& ad = gS.ActiveVao().attribs[3]; // worldposrad, the first of the instance buffer
+	const auto it = gS.buffers.find(ad.vboId);
+	if (!ad.enabled || it == gS.buffers.end() || ad.stride != sizeof(CVkRenderer::WidgetLight))
+		return;
+	const std::vector<uint8_t>& data = it->second.data;
+	const size_t begin = ad.offset + first * sizeof(CVkRenderer::WidgetLight);
+	if (begin >= data.size())
+		return;
+
+	CVkRenderer::WidgetLightGroup group;
+	group.shape = static_cast<CVkRenderer::WidgetLightShape>(std::clamp(static_cast<int>(prog.widgetLightUniforms[0] + 0.5f), 0, 2));
+	group.onUnits = prog.widgetLightUniforms[1] > 0.5f;
+	group.radiusScale = prog.widgetLightUniforms[2];
+	group.intensityScale = prog.widgetLightUniforms[3];
+	group.count = std::min(count, static_cast<uint32_t>((data.size() - begin) / sizeof(CVkRenderer::WidgetLight)));
+	if (group.count > 0u)
+		gS.renderer->QueueWidgetLights(group, reinterpret_cast<const CVkRenderer::WidgetLight*>(data.data() + begin));
+}
+
+static void QueueFire(ShimProgramObj& prog, uint32_t count, uint32_t first)
+{
+	if (prog.fireDrawFrame == globalRendering->drawFrame || !gS.renderer->WillPathTraceQuality())
+		return;
+	const AttribDesc& ad = gS.ActiveVao().attribs[1]; // worldPos, the first of the instance buffer
+	const auto it = gS.buffers.find(ad.vboId);
+	if (!ad.enabled || it == gS.buffers.end() || ad.stride != sizeof(CVkRenderer::FireParticle))
+		return;
+	const std::vector<uint8_t>& data = it->second.data;
+	const size_t begin = ad.offset + first * sizeof(CVkRenderer::FireParticle);
+	if (begin >= data.size())
+		return;
+	prog.fireDrawFrame = globalRendering->drawFrame; // one of them draws its particles twice
+	const uint32_t numParticles = std::min(count, static_cast<uint32_t>((data.size() - begin) / sizeof(CVkRenderer::FireParticle)));
+	gS.renderer->QueueFire(prog.fireType, reinterpret_cast<const CVkRenderer::FireParticle*>(data.data() + begin), numParticles);
+}
+
 static bool TryEmitGL4Draw(
 	GLenum mode,
 	bool indexed,
@@ -5172,8 +5219,14 @@ static bool TryEmitGL4Draw(
 	if (!gS.renderer || gS.boundProgram == 0 || count == 0 || instanceCount == 0)
 		return false;
 	auto pit = gS.programs.find(gS.boundProgram);
+	if (pit != gS.programs.end() && pit->second.kind == ShimShaderKind::WidgetLights) {
+		QueueWidgetLights(pit->second, instanceCount, baseInstance);
+		return true;
+	}
 	if (pit == gS.programs.end() || pit->second.kind != ShimShaderKind::NativeVkGL4 || !pit->second.linked)
 		return false;
+	if (pit->second.fireType >= 0.0f)
+		QueueFire(pit->second, instanceCount, baseInstance);
 
 	VkGL4DrawInput in{};
 	in.progId = gS.boundProgram;
@@ -5271,6 +5324,13 @@ static GLuint GetMapGBufferDepthTexId()
 	return (geomBuffer != nullptr) ? geomBuffer->GetBufferTexture(GL::GeometryBuffer::ATTACHMENT_ZVALTEX) : 0u;
 }
 
+// Same for $model_gbuffer_zvaltex
+static GLuint GetModelGBufferDepthTexId()
+{
+	const GL::GeometryBuffer* geomBuffer = CModelDrawerConcept::GetGeometryBuffer();
+	return (geomBuffer != nullptr) ? geomBuffer->GetBufferTexture(GL::GeometryBuffer::ATTACHMENT_ZVALTEX) : 0u;
+}
+
 // Points the textures behind $map_gbuffer_* and $model_gbuffer_* at the images the renderer fills instead
 static void AliasGBufferTextures()
 {
@@ -5318,11 +5378,9 @@ static bool DispatchGL4Draw(VkGL4DrawInput& in)
 	gS.renderer->GetGL4Runtime().SetCompatState(in.progId,
 		gS.matStack[0].back().m, gS.matStack[1].back().m, gS.matStack[2].back().m,
 		in.glMode == GL_POINTS && gS.pointSpriteEnabled && gS.pointCoordReplace);
-	if (gS.boundDrawFbo == 0) {
-		const auto pit = gS.programs.find(in.progId);
-		if (pit != gS.programs.end() && pit->second.isSharpenFilter)
-			gS.renderer->NotifyWidgetSharpening();
-	}
+	const auto pit = gS.programs.find(in.progId);
+	if (gS.boundDrawFbo == 0 && pit != gS.programs.end() && pit->second.isSharpenFilter)
+		gS.renderer->NotifyWidgetSharpening();
 
 	for (uint32_t i = 0; i < 16u; ++i) {
 		if (gS.uboBindings[i].bufId != 0)
@@ -5333,8 +5391,10 @@ static bool DispatchGL4Draw(VkGL4DrawInput& in)
 
 	in.depthCopyView = gS.renderer->GetGL4DepthCopyView();
 	in.mapDepthView = gS.renderer->GetGL4MapDepthView();
+	in.modelDepthView = gS.renderer->GetGL4ModelDepthView();
 	in.shadowMapView = gS.renderer->GetShadowMapView();
 	const GLuint mapDepthTexId = GetMapGBufferDepthTexId();
+	const GLuint modelDepthTexId = GetModelGBufferDepthTexId();
 	const GLuint shadowTexId = shadowHandler.GetShadowTextureID();
 	const uint32_t sampledUnits = gS.renderer->GetGL4Runtime().GetSampledUnits(in.progId);
 	bool readsGBufferColors = false;
@@ -5354,7 +5414,7 @@ static bool DispatchGL4Draw(VkGL4DrawInput& in)
 				auto tit = gS.textures.find(tid);
 				if (tit != gS.textures.end()) {
 					if (tit->second.isDepthBufferTex) {
-						uint16_t& unitMask = (tid == mapDepthTexId) ? in.mapDepthUnitMask : in.depthUnitMask;
+						uint16_t& unitMask = (tid == mapDepthTexId) ? in.mapDepthUnitMask : (tid == modelDepthTexId) ? in.modelDepthUnitMask : in.depthUnitMask;
 						unitMask |= static_cast<uint16_t>(1u << u);
 					} else {
 						slot = tit->second.bindlessSlot;
@@ -5376,6 +5436,8 @@ static bool DispatchGL4Draw(VkGL4DrawInput& in)
 		return true;
 	if (in.mapDepthUnitMask != 0u)
 		gS.renderer->NotifyMapDepthUse();
+	if (in.modelDepthUnitMask != 0u)
+		gS.renderer->NotifyModelDepthUse();
 	if (in.depthUnitMask != 0u)
 		gS.renderer->NotifySceneDepthUse();
 
@@ -5471,7 +5533,8 @@ static bool DispatchGL4Draw(VkGL4DrawInput& in)
 		return true;
 	}
 
-	gS.renderer->GetOverlayRenderer().SubmitGL4Draw(drawIdx);
+	const bool knownProgram = (pit != gS.programs.end());
+	gS.renderer->GetOverlayRenderer().SubmitGL4Draw(drawIdx, knownProgram && pit->second.isGrass, knownProgram && pit->second.isMapExtension);
 	return true;
 }
 
@@ -5959,11 +6022,20 @@ static bool NeedsGBufferColors(const std::string& fragSrc)
 	return std::regex_search(fragSrc, samplerRe);
 }
 
-// Engine shaders whose draws CVkRenderer does itself
+// BAR's gui_ground_ao_plates_gl4.lua and its counterpart for features. Path tracing makes real shadows around buildings.
+static bool IsOcclusionPlate(const std::string& fragSrc)
+{
+	return (fragSrc.find("texcolor.rgb* (1.0 + g_uv.w)") != std::string::npos || fragSrc.find("pow(texcolor.a,0.85) * g_uv.z") != std::string::npos)
+		&& fragSrc.find("#define BILLBOARD 0\n") != std::string::npos // unlike gui_rank_icons_gl4.lua
+		&& gS.renderer->WillPathTraceQuality();
+}
+
+// Shaders whose draws CVkRenderer does itself
 static bool IsReplacedByRenderer(const std::string& vertSrc, const std::string& fragSrc)
 {
 	return vertSrc.find("particleStartPos") != std::string::npos // nano spray
 		|| vertSrc.find("SHADOWGEN_PROGRAM") != std::string::npos
+		|| IsOcclusionPlate(fragSrc)
 		|| NeedsGBufferColors(fragSrc);
 }
 
@@ -6027,12 +6099,24 @@ static GLuint APIENTRY shim_glCreateProgram()
 	return id;
 }
 
+static void UpdateWidgetLightsActive()
+{
+	bool active = false;
+	for (const auto& kv : gS.programs)
+		active |= (kv.second.kind == ShimShaderKind::WidgetLights);
+	gS.renderer->SetWidgetLightsActive(active);
+}
+
 static void APIENTRY shim_glDeleteProgram(GLuint program)
 {
+	const auto it = gS.programs.find(program);
+	const bool hadLights = it != gS.programs.end() && it->second.kind == ShimShaderKind::WidgetLights;
 	if (gS.renderer) {
 		gS.renderer->GetGL4Runtime().DeleteProgram(gS.renderer->GetContext(), program);
 	}
 	gS.programs.erase(program);
+	if (hadLights && gS.renderer)
+		UpdateWidgetLightsActive();
 	if (gS.boundProgram == program) gS.boundProgram = 0;
 }
 
@@ -6145,6 +6229,12 @@ static void APIENTRY shim_glLinkProgram(GLuint program)
 		p.linked = true;
 		p.valid = true;
 		return;
+	} else if (allVs.find("modelfactor_specular_scattering_lensflare") != std::string::npos && gS.renderer->WillPathTraceQuality()) {
+		p.kind = ShimShaderKind::WidgetLights;
+		p.linked = true;
+		p.valid = true;
+		UpdateWidgetLightsActive();
+		return;
 	} else {
 		// Everything else is compiled as written.  Shaders the renderer replaces, or that need inputs
 		// it doesn't have, are the exception.
@@ -6160,6 +6250,12 @@ static void APIENTRY shim_glLinkProgram(GLuint program)
 			if (gS.renderer->GetGL4Runtime().LinkProgram(gS.renderer->GetContext(), program, allVs, allGs, allFs, p.attribLocs, p.errorLog)) {
 				p.kind = ShimShaderKind::NativeVkGL4;
 				p.isSharpenFilter = (allFs.find("screenCopyTex") != std::string::npos && allFs.find("lobe") != std::string::npos);
+				p.isGrass = (allFs.find("uniform vec4 grassuniforms;") != std::string::npos);
+				p.isMapExtension = (allVs.find("aMirrorParams") != std::string::npos);
+				if (allVs.find("FIRE_BUOY") != std::string::npos)
+					p.fireType = 0.0f;
+				else if (allVs.find("isFireParticle") != std::string::npos)
+					p.fireType = 1.0f;
 				p.linked = true;
 				p.valid = true;
 				return;
@@ -6302,6 +6398,11 @@ static GLint APIENTRY shim_glGetUniformLocation(GLuint program, const GLchar* na
 	if (it->second.kind == ShimShaderKind::NativeVkGL4 && gS.renderer) {
 		return gS.renderer->GetGL4Runtime().GetUniformLocation(program, name);
 	}
+	if (it->second.kind == ShimShaderKind::WidgetLights) {
+		// Past the end for those that only matter to the drawing
+		const auto uniform = std::find(WIDGET_LIGHT_UNIFORMS.begin(), WIDGET_LIGHT_UNIFORMS.end(), name);
+		return WIDGET_LIGHT_UNIFORM_LOC + static_cast<GLint>(uniform - WIDGET_LIGHT_UNIFORMS.begin());
+	}
 	auto uit = it->second.uniformLocs.find(name);
 	if (uit != it->second.uniformLocs.end()) return uit->second;
 	return -1;
@@ -6380,6 +6481,11 @@ static void ApplyUniformFloat(GLint loc, uint32_t comps, GLsizei count, const GL
 	if (it == gS.programs.end()) return;
 	if (it->second.kind == ShimShaderKind::NativeVkGL4 && gS.renderer) {
 		gS.renderer->GetGL4Runtime().SetUniformFloat(gS.boundProgram, loc, static_cast<int>(comps), count, v);
+		return;
+	}
+	if (it->second.kind == ShimShaderKind::WidgetLights) {
+		if (comps == 1u && loc >= WIDGET_LIGHT_UNIFORM_LOC && loc < WIDGET_LIGHT_UNIFORM_LOC + static_cast<GLint>(WIDGET_LIGHT_UNIFORMS.size()))
+			it->second.widgetLightUniforms[loc - WIDGET_LIGHT_UNIFORM_LOC] = v[0];
 		return;
 	}
 	if (comps == 1u) {

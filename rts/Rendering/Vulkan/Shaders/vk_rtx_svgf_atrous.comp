@@ -61,6 +61,10 @@ void main() {
 	float zGrad = max(max(abs(zR - zC), abs(zC - zL)), max(abs(zD - zC), abs(zC - zU)));
 	float sigmaZ = max(zGrad * float(pc.stepSize) * 2.2, 0.00018);
 
+	// The thresholds for differences in brightness follow the brightness, as this is linear light
+	float lumaDiffC = dot(diffC.rgb, LUMA);
+	float lumaSpecC = dot(specC.rgb, LUMA);
+
 	// Compute 3x3 Gaussian-smoothed variance from SVGF temporal moments (boosted on fresh disoccluded pixels)
 	float varSum = 0.0;
 	float varW = 0.0;
@@ -70,16 +74,14 @@ void main() {
 			ivec2 sp = clamp(px + ivec2(dx, dy), ivec2(0), res - 1);
 			vec4 m = texelFetch(uMomentsIn, sp, 0);
 			float v = max(m.y - m.x * m.x, 0.0);
-			if (m.w < 4.0) v = max(v, 0.12 / max(m.w, 1.0));
+			if (m.w < 4.0) v = max(v, 0.5 * lumaDiffC * lumaDiffC / max(m.w, 1.0));
 			float w = gK[abs(dx)] * gK[abs(dy)];
 			varSum += v * w;
 			varW += w;
 		}
 	}
 	float varDiff = varSum / max(varW, 1e-4);
-	float stdDiff = sqrt(max(varDiff, 1e-5));
-	float lumaDiffC = dot(diffC.rgb, LUMA);
-	float lumaSpecC = dot(specC.rgb, LUMA);
+	float stdDiff = sqrt(max(varDiff, 0.0));
 
 	// Tighter specular filter on smooth/mirror surfaces and close contact reflections so reflections stay razor-sharp!
 	float specFilterScale = clamp(roughC * roughC * 1.4 + specC.a * 0.45, 0.04, 1.0);
@@ -120,7 +122,7 @@ void main() {
 
 			// Variance-guided luminance edge-stopping for diffuse GI + area sunVis
 			float lumaDiffS = dot(diffS.rgb, LUMA);
-			float wL = exp(-abs(lumaDiffC - lumaDiffS) / (3.2 * stdDiff + 0.04));
+			float wL = exp(-abs(lumaDiffC - lumaDiffS) / (3.2 * stdDiff + 0.05 * lumaDiffC + 0.001));
 			float wVis = exp(-abs(diffC.a - diffS.a) * (isModel ? 6.0 : 4.5));
 			float wD = wK * wGeom * wL;
 			float wV = wK * wGeom * wVis;
@@ -143,7 +145,7 @@ void main() {
 					float roughS = clamp(texelFetch(uGAlbedo, sp, 0).a, 0.06, 0.96);
 					float wRough = exp(-abs(roughC - roughS) * 14.0);
 					float lumaSpecS = dot(specS.rgb, LUMA);
-					float wSpecL = exp(-abs(lumaSpecC - lumaSpecS) / (0.28 + 1.8 * specFilterScale));
+					float wSpecL = exp(-abs(lumaSpecC - lumaSpecS) / ((0.3 + 2.0 * specFilterScale) * max(lumaSpecC, 0.01)));
 					float wS = wK * wGeom * wRough * wSpecL * specFilterScale;
 					sumSpec += specS.rgb * wS;
 					sumWSpec += wS;

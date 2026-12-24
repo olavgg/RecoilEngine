@@ -6,13 +6,16 @@
 #ifndef SKY_CUBE_LOOKUP
 #define SKY_CUBE_LOOKUP(tex, uvw) texture(tex, uvw)
 #endif
+#ifndef SKY_FLAT_LOD
+#define SKY_FLAT_LOD 0.0
+#endif
 
 vec3 SkyBoxColor(vec3 dir, bool flat2D) {
 	vec3 uvw = vec3(dot(ubo.skyBoxRot[0].xyz, dir), -dot(ubo.skyBoxRot[1].xyz, dir), dot(ubo.skyBoxRot[2].xyz, dir));
 	uint slot = uint(ubo.skyBoxRot[0].w + 0.5);
 
 	vec3 color = flat2D
-		? textureLod(uBindlessTex[slot], vec2(atan(uvw.z, uvw.x) / 6.28318530718 + 0.5, acos(clamp(-uvw.y, -1.0, 1.0)) / 3.14159265359), 0.0).rgb
+		? textureLod(uBindlessTex[slot], vec2(atan(uvw.z, uvw.x) / 6.28318530718 + 0.5, acos(clamp(-uvw.y, -1.0, 1.0)) / 3.14159265359), SKY_FLAT_LOD).rgb
 		: SKY_CUBE_LOOKUP(uBindlessCube[slot], uvw).rgb;
 
 	// GL draws a cube, so its uvw is the point where the ray leaves it

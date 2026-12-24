@@ -1,0 +1,103 @@
+#version 460
+/* This file is part of the Spring engine (GPL v2 or later), see LICENSE.html */
+#extension GL_GOOGLE_include_directive : require
+
+/*-------------------------------------------------------------------------
+ *
+ * vk_light_glow.comp
+ *	  The light of explosions, fires, shots and lasers on what the game's
+ *	  widgets draw over the finished image, and their glow in the air.
+ *
+ * vk_rtx_pathtrace_quality.comp lights the scene, but scorch marks and smoke
+ * cover it afterwards. In OpenGL gfx_deferred_rendering_GL4.lua comes last and
+ * adds its light to all of them.
+ *
+ *-------------------------------------------------------------------------
+ */
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0) uniform FrameUBOBinding { FrameUBOData ubo; };
+layout(set = 1, binding = 1) uniform sampler2D uSceneBefore; // without what the widgets draw
+layout(set = 1, binding = 2) uniform sampler2D uParticleLayer;
+layout(set = 1, binding = 3) uniform sampler2D uGroundFlashes; // render resolution
+layout(set = 1, binding = 4) uniform sampler2D uDepth;
+layout(set = 1, binding = 5) uniform usampler2D uLight;      // render resolution, see uLightGlowOut in the path tracer
+layout(set = 1, binding = 6, rgba16f) uniform image2D uScreenHdr;
+layout(set = 1, binding = 7, rgba8) uniform image2D uScreen;
+
+// Mirrors LightGlowPC in VkRenderer.cpp
+layout(push_constant) uniform LightGlowPC {
+	ivec2 viewOffset; // of the world in the window
+	uint isGenerated; // the camera has moved since the light was rendered
+	uint hasParticles;
+	uint hasFlashes;
+} pc;
+
+#include "vk_linear_light.glsl"
+
+uvec2 GetLight(ivec2 texel) {
+	return texelFetch(uLight, clamp(texel, ivec2(0), textureSize(uLight, 0) - 1), 0).rg;
+}
+
+void main() {
+	ivec2 viewPx = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 size = ivec2(ubo.renderParams.zw);
+	if (viewPx.x >= size.x || viewPx.y >= size.y)
+		return;
+	ivec2 px = viewPx + pc.viewOffset;
+
+	vec2 uv = (vec2(viewPx) + 0.5) / vec2(size);
+	vec2 jitterUV = 0.5 * ubo.jitterParams.xy;
+	if (pc.isGenerated != 0u) {
+		float depth;
+		vec2 renderedUV;
+		ReprojectRenderedDepth(uDepth, uv, jitterUV, ubo.invViewProj, renderedUV, depth);
+		uv = renderedUV;
+	}
+	uv += jitterUV;
+
+	vec2 pos = uv * vec2(textureSize(uLight, 0)) - 0.5;
+	ivec2 base = ivec2(floor(pos));
+	vec2 next = pos - vec2(base);
+	vec3 inAir = vec3(0.0);
+	vec3 onSurface = vec3(0.0);
+	for (int i = 0; i < 4; ++i) {
+		ivec2 corner = ivec2(i & 1, i >> 1);
+		vec2 shares = mix(1.0 - next, next, vec2(corner));
+		float share = shares.x * shares.y;
+		uvec2 light = GetLight(base + corner);
+		inAir += UnpackRGB9E5(light.x) * share;
+		onSurface += UnpackRGB9E5(light.y) * share;
+	}
+	if (MaxChannel(inAir + onSurface) < 1.0 / 512.0)
+		return;
+
+	bool hdrOut = (ubo.featureFlags.x & VK_FLAG_HDR_OUTPUT) != 0u;
+	vec3 color = hdrOut ? imageLoad(uScreenHdr, px).rgb : imageLoad(uScreen, px).rgb;
+	vec3 before = texelFetch(uSceneBefore, px, 0).rgb;
+	float smoke = (pc.hasParticles != 0u) ? textureLod(uParticleLayer, uv, 0.0).a : 0.0;
+	vec3 flashes = (pc.hasFlashes != 0u) ? textureLod(uGroundFlashes, uv, 0.0).rgb * (1.0 - smoke) : vec3(0.0); // in both images
+	float covered = clamp(MaxChannel((before - color) / max(before - flashes, vec3(0.1))), 0.0, 1.0); // glowing scorch marks darken only some channels
+	float inSmoke = smoke * (1.0 - covered);
+	if (covered + inSmoke > 0.02) {
+		// Wide enough to hide the noise of its shadows
+		onSurface = vec3(0.0);
+		for (int i = 0; i < 16; ++i) {
+			ivec2 corner = ivec2(i & 3, i >> 2) - 1;
+			vec2 share = 2.0 - abs(vec2(corner) - next);
+			onSurface += UnpackRGB9E5(GetLight(base + corner).y) * (share.x * share.y / 16.0);
+		}
+	}
+	float peak = hdrOut ? clamp(ubo.hdrParams.z, 1.0, WHITE_HOT) : 1.0;
+	vec3 added = inAir + min(onSurface, before) * covered + onSurface * inSmoke;
+	color = min(color + added, max(color, vec3(peak)));
+	if (hdrOut) {
+		imageStore(uScreenHdr, px, vec4(color, 1.0));
+	} else {
+		color += (fract(52.9829189 * fract(dot(vec2(px), vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0; // against bands
+		imageStore(uScreen, px, vec4(clamp(color, vec3(0.0), vec3(1.0)), 1.0));
+	}
+}

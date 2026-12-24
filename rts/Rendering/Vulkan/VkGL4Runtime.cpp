@@ -1584,6 +1584,7 @@ bool VkGL4Runtime::LoadShaderc()
 	}
 	candidates.push_back("libshaderc_shared.so.1");
 	candidates.push_back("libshaderc_shared.so");
+	candidates.push_back("libshaderc.so.1"); // Debian and Ubuntu
 	candidates.push_back("/usr/lib/x86_64-linux-gnu/libshaderc_shared.so.1");
 	candidates.push_back("/usr/lib/libshaderc_shared.so.1");
 
@@ -3120,6 +3121,9 @@ int32_t VkGL4Runtime::QueueDraw(
 				} else if ((in.mapDepthUnitMask & (1u << unit)) != 0u && in.mapDepthView != VK_NULL_HANDLE) {
 					VkSampler depthSamp = texCache.nearestClampSampler ? texCache.nearestClampSampler : fallbackSamp;
 					imgInfos[i] = { depthSamp, in.mapDepthView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL };
+				} else if ((in.modelDepthUnitMask & (1u << unit)) != 0u && in.modelDepthView != VK_NULL_HANDLE) {
+					VkSampler depthSamp = texCache.nearestClampSampler ? texCache.nearestClampSampler : fallbackSamp;
+					imgInfos[i] = { depthSamp, in.modelDepthView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL };
 				} else {
 					const bool volume = (prog.samplers[i].dim == 3u);
 					const uint32_t slot = volume ? in.texUnitVolumeSlots[unit] : in.texUnitSlots[unit];
@@ -3366,6 +3370,18 @@ VkPipeline VkGL4Runtime::GetOrCreatePipeline(const VkContext& ctx, Program& prog
 	return pipe;
 }
 
+bool VkGL4Runtime::CanGlow(int32_t drawIdx) const
+{
+	if (drawIdx < 0 || static_cast<size_t>(drawIdx) >= queuedDraws.size())
+		return false;
+	const VkGL4PipelineKey& key = queuedDraws[static_cast<size_t>(drawIdx)].pipeKey;
+	return key.blendEnable != 0u && key.blendOpColor == static_cast<uint8_t>(VK_BLEND_OP_ADD)
+		&& key.srcColorBlend == static_cast<uint8_t>(VK_BLEND_FACTOR_ONE)
+		&& (key.dstColorBlend == static_cast<uint8_t>(VK_BLEND_FACTOR_ONE)
+			|| key.dstColorBlend == static_cast<uint8_t>(VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA))
+		&& key.depthTestEnable != 0u && key.depthWriteEnable == 0u && key.stencilTestEnable == 0u;
+}
+
 /*
  * RecordDraw
  *    Emits the Vulkan commands for a previously queued draw inside an
@@ -3381,7 +3397,9 @@ void VkGL4Runtime::RecordDraw(
 	VkFormat depthFormat,
 	VkExtent2D targetExtent,
 	bool isOffscreenFbo,
-	bool clampOutput
+	bool clampOutput,
+	bool forGlow,
+	const VkViewport* sceneViewport
 )
 {
 	if (!initialized || drawIdx < 0 || static_cast<size_t>(drawIdx) >= queuedDraws.size())
@@ -3395,6 +3413,15 @@ void VkGL4Runtime::RecordDraw(
 	key.colorFormat = static_cast<uint32_t>(colorFormat);
 	key.depthFormat = static_cast<uint32_t>(depthFormat);
 	key.clampOutput = clampOutput ? 1u : 0u;
+	if (forGlow && key.dstColorBlend == static_cast<uint8_t>(VK_BLEND_FACTOR_ONE))
+		key.colorWriteMask &= static_cast<uint8_t>(~VK_COLOR_COMPONENT_A_BIT);
+	if (sceneViewport != nullptr) {
+		key.stencilTestEnable = 1u;
+		key.stencilCompareOpFront = key.stencilCompareOpBack = static_cast<uint8_t>(VK_COMPARE_OP_ALWAYS);
+		key.stencilFailOpFront = key.stencilFailOpBack = static_cast<uint8_t>(VK_STENCIL_OP_KEEP);
+		key.stencilDepthFailOpFront = key.stencilDepthFailOpBack = static_cast<uint8_t>(VK_STENCIL_OP_KEEP);
+		key.stencilPassOpFront = key.stencilPassOpBack = static_cast<uint8_t>(VK_STENCIL_OP_REPLACE);
+	}
 	if (isOffscreenFbo) {
 		// Positive-height Vulkan offscreen FBO viewport inverts winding vs OpenGL
 		if (key.cullMode != static_cast<uint8_t>(VK_CULL_MODE_NONE)) {
@@ -3445,10 +3472,10 @@ void VkGL4Runtime::RecordDraw(
 	}
 	vp.minDepth = 0.0f;
 	vp.maxDepth = 1.0f;
-	ctx.fn.vkCmdSetViewport(cmd, 0, 1, &vp);
+	ctx.fn.vkCmdSetViewport(cmd, 0, 1, (sceneViewport != nullptr) ? sceneViewport : &vp);
 
 	VkRect2D sc{ { 0, 0 }, targetExtent };
-	if (qd.scissorEnable) {
+	if (qd.scissorEnable && sceneViewport == nullptr) {
 		int32_t sx = qd.scissor[0];
 		int32_t sy = isOffscreenFbo ? qd.scissor[1] : (static_cast<int32_t>(targetExtent.height) - (qd.scissor[1] + qd.scissor[3]));
 		int32_t sw = std::max(0, qd.scissor[2]);
@@ -3471,7 +3498,11 @@ void VkGL4Runtime::RecordDraw(
 	}
 	const bool hasStencil = (key.depthFormat == VK_FORMAT_D32_SFLOAT_S8_UINT
 		|| key.depthFormat == VK_FORMAT_D24_UNORM_S8_UINT);
-	if (hasStencil && key.stencilTestEnable) {
+	if (hasStencil && sceneViewport != nullptr) {
+		cmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFFu);
+		cmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFFu);
+		cmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 1u);
+	} else if (hasStencil && key.stencilTestEnable) {
 		if (cmdSetStencilCompareMask) {
 			cmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_BIT, qd.stencilReadMaskFront);
 			cmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_BACK_BIT, qd.stencilReadMaskBack);

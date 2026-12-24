@@ -24,8 +24,6 @@ layout(location = 6) in vec3 inShadowPos;
 layout(location = 0) out vec4 outHdr;
 
 uint ResolveAtlasSlot(uint layerIdx) {
-	if (layerIdx >= 4u)
-		return ubo.particleAtlas1[min(layerIdx - 4u, 3u)];
 	uint maxPages = clamp(uint(ubo.cameraUp.w + 0.5), 1u, 4u);
 	return ubo.particleAtlas0[min(layerIdx, maxPages - 1u)];
 }
@@ -59,9 +57,9 @@ void main() {
 
 	fragCol.rgb = mix(fragCol.rgb, ubo.fogColor.rgb * fragCol.a, 1.0 - inFogFactor);
 
-	// Soft-particle depth fade matching ProjFXFragProg.glsl (skip on ground-flash atlas layers >= 4)
+	// Soft-particle depth fade matching ProjFXFragProg.glsl
 	float softenThresh = ubo.heightBounds.z;
-	if (softenThresh > 0.001 && inLayer < 3.5) {
+	if (softenThresh > 0.001) {
 		float sceneD = texelFetch(uSceneDepth, ivec2(gl_FragCoord.xy), 0).r;
 		float sceneLin = LinearizeDepth(sceneD);
 		float partLin  = LinearizeDepth(gl_FragCoord.z);
@@ -71,13 +69,12 @@ void main() {
 		fragCol *= pow(max(edgeSmooth, 1e-5), clamp(ubo.heightBounds.w, 0.1, 8.0));
 	}
 
-	// The alpha tests of ProjectileDrawer: textures like rain.tga have a color where they are empty
-	if (fragCol.a <= (inLayer < 3.5 ? 0.0 : 0.01))
+	// The alpha test of ProjectileDrawer: textures like rain.tga have a color where they are empty
+	if (fragCol.a <= 0.0)
 		discard;
 	if (any(isnan(fragCol)) || any(isinf(fragCol)))
 		discard;
 
-	if (inLayer < 3.5)
-		fragCol.rgb /= ParticleLayerPeak(ubo.hdrParams);
+	fragCol.rgb /= ParticleLayerPeak(ubo.hdrParams);
 	outHdr = clamp(fragCol, vec4(0.0), vec4(64.0));
 }

@@ -8,6 +8,8 @@ layout(set = 0, binding = 0) uniform sampler2D uBindlessTex[];
 layout(set = 1, binding = 0) uniform FrameUBOBinding { FrameUBOData ubo; };
 layout(set = 1, binding = 4) uniform sampler2D uShadowMap;
 
+layout(constant_id = 0) const bool ALBEDO_ONLY = false; // for path tracing, which lights them with the ground
+
 layout(location = 0) in vec3 vWorldPos;
 layout(location = 1) in vec2 vUV;
 layout(location = 2) in vec4 vTintAlpha;
@@ -19,8 +21,14 @@ layout(location = 0) out vec4 outHdr;
 void main() {
 	vec4 tex = texture(uBindlessTex[nonuniformEXT(vAtlasSlot)], vUV);
 	float alpha = tex.a * vTintAlpha.a;
-	if (alpha < 0.01)
+	bool isOnMap = all(equal(vWorldPos.xz, clamp(vWorldPos.xz, vec2(0.0), ubo.mapSize.xy)));
+	if (alpha < 0.01 || !isOnMap)
 		discard;
+	if (ALBEDO_ONLY) {
+		vec3 color = min(tex.rgb * vTintAlpha.rgb + vGlowParams.rgb * vGlowParams.a, vec3(1.0));
+		outHdr = vec4(color * min(alpha, 1.0), min(alpha, 1.0));
+		return;
+	}
 
 	vec3 sunDir = normalize(ubo.sunDir.xyz);
 	vec3 N = vec3(0.0, 1.0, 0.0);

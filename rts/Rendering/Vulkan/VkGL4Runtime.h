@@ -210,6 +210,10 @@ struct VkGL4DrawInput {
 	VkImageView mapDepthView = VK_NULL_HANDLE;
 	uint16_t mapDepthUnitMask = 0;
 
+	// Same for units binding $model_gbuffer_zvaltex, which must not contain the ground
+	VkImageView modelDepthView = VK_NULL_HANDLE;
+	uint16_t modelDepthUnitMask = 0;
+
 	// Shadow map view & bitmask of GL texture units binding $shadow
 	VkImageView shadowMapView = VK_NULL_HANDLE;
 	uint16_t shadowUnitMask = 0;
@@ -469,8 +473,13 @@ struct VkGL4Runtime {
 		VkFormat depthFormat,
 		VkExtent2D targetExtent,
 		bool isOffscreenFbo,
-		bool clampOutput = false
+		bool clampOutput = false,
+		bool forGlow = false, // into an image whose alpha is only the cover of what is not purely additive
+		const VkViewport* sceneViewport = nullptr // replaces the draw's, and what is drawn gets 1 in the stencil
 	);
+
+	// Whether a queued draw can add light to the world, like beams, plasma and fire do
+	bool CanGlow(int32_t drawIdx) const;
 
 private:
 	bool LoadShaderc();

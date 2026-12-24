@@ -258,12 +258,14 @@ void main() {
 
 	// 8. Planar reflection with exact Schlick Fresnel
 	float fresnel = 0.0;
-	vec3 reflColor = GetReflection(screencoord, invRender, angle, normal, hasRefl, blurRefl, fresnel);
+	bool pathTraced = (ubo.featureFlags.x & VK_FLAG_LINEAR_LIGHT) != 0u; // adds its own reflections, highlights and fog
+	vec3 reflColor = GetReflection(screencoord, invRender, angle, normal, hasRefl && !pathTraced, blurRefl, fresnel);
 	col = mix(col, reflColor, fresnel * shallowScale);
 	seafloorTransmittance *= 1.0 - clamp(fresnel * shallowScale, 0.0, 1.0);
 
 	// 9. Sun specular
-	col += shadowOcc * specular * ubo.waterSpecParams.rgb;
+	if (!pathTraced)
+		col += shadowOcc * specular * ubo.waterSpecParams.rgb;
 
 	// 10. Standard Vulkan Commander volumetric spotlight beam cone over water (spotlights are partitioned first)
 	if ((ubo.featureFlags.x & VK_FLAG_RTX_PATHTRACING) == 0u) {
@@ -285,7 +287,8 @@ void main() {
 	if (ubo.fogColor.a > 0.5) {
 		float dist = length(ubo.cameraPos.xyz - inWorldPos);
 		float fogFactor = clamp((ubo.fogParams.y - dist) * ubo.fogParams.z, 0.0, 1.0);
-		col = mix(ubo.fogColor.rgb, col, fogFactor);
+		if (!pathTraced)
+			col = mix(ubo.fogColor.rgb, col, fogFactor);
 		seafloorTransmittance *= fogFactor;
 	}
 
@@ -293,7 +296,7 @@ void main() {
 	if (COLOR_ONLY)
 		return;
 
-	// Compute real water depth in elmos for Quality Path Tracing Snell refraction
+	// Water depth in elmos, with which vk_rtx_pathtrace_quality.comp fades the water at the shore
 	float terrainH = (outside < 0.5) ? texture(uBindlessTex[nonuniformEXT(ubo.featureFlags.z)], inTex0.st).r : -60.0;
 	float depthElmos = max(0.0, -terrainH);
 
@@ -303,7 +306,7 @@ void main() {
 	if (floorPos.y - floorH > 5.0 + 0.002 * distance(ubo.cameraPos.xyz, floorPos)) // tolerance for the terrain's level of detail
 		seafloorTransmittance = 0.0;
 
-	// Encode shoreFoam in outAlbedoRough.rgb and normalized depth in .a; tag outNormalMetal.w as water for Quality PT:
+	// rgb = the foam, which vk_rtx_shadows.comp puts in the shade, a = normalized depth; outNormalMetal.w tags water:
 	// -3.0 minus the seafloor transmittance, which vk_covered_overlay.frag reads back
 	outAlbedoRough = vec4(shoreFoam, clamp(depthElmos / 120.0, 0.0, 1.0));
 	outNormalMetal = vec4(normal, -3.0 - seafloorTransmittance);

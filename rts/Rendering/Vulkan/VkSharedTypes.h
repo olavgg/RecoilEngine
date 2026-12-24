@@ -52,6 +52,7 @@ static constexpr uint32_t VK_FLAG_HDR_OUTPUT                 = 1u << 17;
 static constexpr uint32_t VK_FLAG_WIDGET_SHARPEN             = 1u << 18;
 static constexpr uint32_t VK_FLAG_WIDGET_GBUFFER             = 1u << 19;
 static constexpr uint32_t VK_FLAG_CLAMP_OUTPUT               = 1u << 20;
+static constexpr uint32_t VK_FLAG_LINEAR_LIGHT                = 1u << 21;
 static constexpr uint32_t VK_FLAG_NEURAL_SUPERDET            = 1u << 22;
 static constexpr uint32_t VK_FLAG_RTX_PATHTRACING_QUALITY    = 1u << 23;
 static constexpr uint32_t VK_FLAG_ZERO_GL                    = 1u << 24;
@@ -141,6 +142,12 @@ struct alignas(16) VkFrameUBO {
 
 	float voidParams[4];        // [0]=voidGround, [1]=voidWater, [2]=voidAlphaMin, [3]=3D noise slot for unit damage
 	uint32_t smokeShadow[4];    // [0]=bindless slot of the light left by particles that cast shadows (0 = all of it), [1]=in grey, [2..3]=address of the particle vertices
+
+	// For VK_FLAG_LINEAR_LIGHT: irradiance / pi in linear colours, see SetLinearLight()
+	float linearSunMap[4];       // [3] = how dark the day is, from 0.25 to 1, for light that shows less on a bright day
+	float linearAmbientMap[4];
+	float linearSunModel[4];
+	float linearAmbientModel[4]; // [3] = brightness of features at night, with every renderer
 };
 
 // Matches std430 Transform in RecoilEngine (32 bytes)
@@ -149,12 +156,19 @@ struct alignas(16) VkTransformData {
 	float trSc[4]; // tx, ty, tz, scale
 };
 
+// Which rays can hit an instance of the TLAS
+enum VkRTMask : uint8_t {
+	VK_RT_MASK_PROJECTILE     = 0x01,
+	VK_RT_MASK_NO_PROJECTILES = 0xFE,
+};
+
 // Which of BAR's cus_gl4 feature materials an instance uses
 enum VkFeatureKind : uint8_t {
 	VK_FEATURE_PLAIN   = 0, // fixed metalness/roughness, never cut out by alpha
 	VK_FEATURE_TREE    = 1, // plain, plus alpha cutout, wind sway and per-tree colour and size
-	VK_FEATURE_PBR     = 2, // wrecks: metalness/roughness from tex2
+	VK_FEATURE_PBR     = 2, // metalness/roughness from tex2
 	VK_FEATURE_CRYSTAL = 3, // like VK_FEATURE_PBR, plus the light above it in VkModelInstance::wreck
+	VK_FEATURE_WRECK   = 6, // VK_FEATURE_PBR that stays as bright at night
 };
 
 // Which of BAR's cus_gl4 unit materials an instance uses
@@ -205,7 +219,7 @@ struct alignas(16) VkNanoParticleInstance {
 // Metadata for RT TLAS instances indexed by instanceCustomIndex (48 bytes, std430)
 struct alignas(16) VkRTInstanceMeta {
 	float albedo[4];     // rgb = teamColor (or terrain avg), a = fallback emissive
-	float matParams[4];  // x = roughness, y = metallic, z = isTerrain, w = buildProgress
+	float matParams[4];  // x = roughness, y = metallic, z = isTerrain, w = unit id + 1
 	uint32_t texInfo[4]; // x = tex1Slot, y = tex2Slot, z = vertAttrBase, w = normalTexSlot
 };
 
@@ -215,22 +229,24 @@ struct alignas(16) VkRTVertAttr {
 	float posV[4]; // xyz = local pos,    w = texCoord0.y (v)
 };
 
-// RecoilLights dynamic emitter (point, directional spotlight, or capsule/beam light; 64 bytes, std430)
+// RecoilLights dynamic emitter (point, directional spotlight, or capsule/beam light; 80 bytes, std430)
 struct alignas(16) VkDynamicLight {
 	float posRadius[4];      // xyz = world position (or capsule start A), w = falloff radius (elmos)
 	float colorIntensity[4]; // rgb = vivid linear color, w = radiance intensity
-	float dirSpot[4];        // point: (0,0,0,0); spot: xyz=dir, w=cosOuter (>0); capsule: xyz=end B, w=-capsuleR (<0)
-	float params[4];         // x = areaEmitterRadius, y = cosInner (spot), z = volStrength, w = bounceBoost
+	float dirSpot[4];        // point: 0, but x = the game's range of lamps on units in linear light; spot: xyz=dir, w=cosOuter (>0); capsule: xyz=end B, w=-capsuleR (<0)
+	float params[4];         // x = areaEmitterRadius, y = cosInner (spot), z = volStrength, w = bounceBoost; in linear light
+	                         // y = how much more models get (not spot), w = owner: unit id + 1, 0 = none, -1 = LIGHT_WITHOUT_SOURCE
+	float encoded[4];        // rgb = what it adds to the gamma encoded image at its center, w = the share of it in the air; 0 for linear lights
 };
 
-// Per-16x16 screen-tile RecoilLights culling entry (320 bytes, std430)
+// Per-16x16 screen-tile RecoilLights culling entry (400 bytes, std430)
 struct alignas(16) VkRecoilLightTile {
 	uint32_t count;
 	uint32_t volCount;
-	uint32_t pad0;
+	uint32_t skyIrradiance;
 	uint32_t pad1;
 	uint32_t indices[64];
-	uint32_t volIndices[12];
+	uint32_t volIndices[32];
 };
 
 } // namespace RecoilVk

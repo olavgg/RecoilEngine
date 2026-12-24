@@ -250,6 +250,24 @@ void CSimpleParticleSystem::Init(const CUnit* owner, const float3& offset)
 	validTextures[0] = validTextures[1];
 }
 
+float CSimpleParticleSystem::GetBrightness(float3& center) const
+{
+	float sum = 0.0f;
+	center = ZeroVector;
+	for (const Particle& p : particles) {
+		if (p.life >= 1.0f)
+			continue;
+		unsigned char color[4];
+		colorMap->GetColor(color, p.life);
+		const float brightness = p.size * p.size * std::max({ color[0], color[1], color[2] }) * (1.0f / 255.0f);
+		center += (p.pos + p.speed * globalRendering->timeOffset) * brightness;
+		sum += brightness;
+	}
+	if (sum > 0.0f)
+		center /= sum;
+	return sum;
+}
+
 int CSimpleParticleSystem::GetProjectilesCount() const
 {
 	return numParticles;

@@ -215,6 +215,8 @@ void main() {
 		detailMod = clamp((det * 2.0 - 1.0) * 1.35, vec3(-1.0), vec3(1.0));
 	}
 
+	vec3 plainColor = max(diffuseCol + detailMod * borderDetailFade, vec3(0.0));
+
 	// 5. Optional SSMF Sky Reflections modulation (using real mirrored map $reflection cubemap when available!)
 	if ((flags & VK_FLAG_HAS_SKY_REFLECT_MOD) != 0u) {
 		vec3 reflDir = reflect(camDir, N);
@@ -272,6 +274,8 @@ void main() {
 	if ((flags & VK_FLAG_HAS_LIGHT_EMISSION) != 0u) {
 		vec4 em = texture(uBindlessTex[nonuniformEXT(ubo.mapTexSlots3.z)], mapUV);
 		litColor = litColor * (1.0 - em.a) + em.rgb;
+		if ((flags & VK_FLAG_LINEAR_LIGHT) != 0u)
+			albedo *= 1.0 - em.a; // the path tracer adds em.rgb
 	}
 
 	// Exact SMFFragProg.glsl specular lighting (both SSMF specularTex and fallback groundSpecularColor!)
@@ -309,7 +313,8 @@ void main() {
 	}
 
 	outHdr = vec4(litColor, 1.0);
-	outAlbedoRough = vec4(albedo, roughness);
+	// $map_gbuffer_difftex has neither the reflections nor the info overlay
+	outAlbedoRough = vec4(((flags & VK_FLAG_WIDGET_GBUFFER) != 0u) ? plainColor : albedo, roughness);
 	// Negative w (< -0.5) marks terrain AND carries exact ShadowMap sun visibility for ground/explosion decals!
 	outNormalMetal = vec4(N, -1.0 - clamp(shadow, 0.0, 1.0));
 #ifdef MOTION_VECTORS

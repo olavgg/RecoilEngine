@@ -39,8 +39,9 @@ const uint VK_FLAG_HAS_SKY_REFLECT_MOD        = 1u << 15;
 const uint VK_FLAG_HAS_LIGHT_EMISSION         = 1u << 16;
 const uint VK_FLAG_HDR_OUTPUT                 = 1u << 17;
 const uint VK_FLAG_WIDGET_SHARPEN             = 1u << 18; // gfx_cas.lua sharpens the finished image itself
-const uint VK_FLAG_WIDGET_GBUFFER             = 1u << 19; // models write what $model_gbuffer_emittex and _misctex need, see vk_model.frag
+const uint VK_FLAG_WIDGET_GBUFFER             = 1u << 19; // for $map_gbuffer_* and $model_gbuffer_*, normal.w: units up to 1.0, features 1.2, projectiles 1.4
 const uint VK_FLAG_CLAMP_OUTPUT               = 1u << 20; // no highlight roll-off, as in OpenGL
+const uint VK_FLAG_LINEAR_LIGHT               = 1u << 21; // the scene is in linear colours, see vk_linear_light.glsl
 const uint VK_FLAG_NEURAL_SUPERDET            = 1u << 22;
 const uint VK_FLAG_RTX_PATHTRACING_QUALITY    = 1u << 23;
 const uint VK_FLAG_ZERO_GL                    = 1u << 24;
@@ -49,6 +50,25 @@ const uint VK_FLAG_NGX_DLSS                   = 1u << 26;
 const uint VK_FLAG_RECOILLIGHTS                 = 1u << 27;
 const uint VK_FLAG_RECOILLIGHTS_HIGH            = 1u << 28;
 const uint VK_FLAG_DLSS_RR_ACTIVE               = 1u << 29;
+
+const uint VK_RT_MASK_NO_PROJECTILES = 0xFEu;
+
+// Values of the metalness with which vk_model.frag marks trees and rocks for path tracing
+const float NIGHT_LEAF_METALNESS = 0.025;
+const float NIGHT_FEATURE_METALNESS = 0.03;
+const float LEAF_METALNESS = 0.04;
+
+bool IsMarked(float metalness, float mark) {
+	return abs(metalness - mark) < 0.002;
+}
+
+bool IsDarkAtNight(float metalness) {
+	return IsMarked(metalness, NIGHT_FEATURE_METALNESS) || IsMarked(metalness, NIGHT_LEAF_METALNESS);
+}
+
+float ModelMetalness(float metalness) {
+	return (metalness < 0.045) ? 0.1 : clamp(metalness, 0.05, 1.0); // cus_gl4 gives trees and rocks 0.1
+}
 
 // The model and terrain shaders have a variant without ray tracing, neural textures and motion vectors
 #ifdef PLAIN_SURFACE
@@ -132,6 +152,12 @@ struct FrameUBOData {
 
 	vec4 voidParams;        // voidGround (0/1), voidWater (0/1), voidAlphaMin, 3D noise slot for unit damage
 	uvec4 smokeShadow;      // x = bindless slot of the light left by particles that cast shadows (0 = all of it), y = in grey, zw = address of the particle vertices
+
+	// For VK_FLAG_LINEAR_LIGHT: rgb = irradiance / pi in linear colours
+	vec4 linearSunMap;       // a = how dark the day is, from 0.25 to 1, for light that shows less on a bright day
+	vec4 linearAmbientMap;
+	vec4 linearSunModel;
+	vec4 linearAmbientModel; // a = brightness of features at night, with every renderer
 };
 
 struct NanoParticleInstance {
@@ -284,7 +310,7 @@ struct NtcMaterial {
 
 struct RTInstanceMeta {
 	vec4 albedo;    // rgb = teamColor (or terrain avg), a = fallback emissive
-	vec4 matParams; // x = roughness, y = metallic, z = isTerrain, w = buildProgress
+	vec4 matParams; // x = roughness, y = metallic, z = isTerrain, w = unit id + 1
 	uvec4 texInfo;  // x = tex1Slot, y = tex2Slot, z = vertAttrBase, w = normalTexSlot
 };
 
@@ -296,17 +322,19 @@ struct RTVertAttr {
 struct DynamicLight {
 	vec4 posRadius;      // xyz = world pos (or capsule start A), w = falloff radius
 	vec4 colorIntensity; // rgb = vivid linear color, w = radiance intensity
-	vec4 dirSpot;        // point: (0,0,0,0); spot: xyz=dir, w=cosOuter (>0); capsule: xyz=endPos B, w=-capsuleRadius (<0)
-	vec4 params;         // x = areaEmitterRadius, y = cosInner (spot), z = volStrength, w = bounceBoost
+	vec4 dirSpot;        // point: 0, but x = the game's range of lamps on units in linear light; spot: xyz=dir, w=cosOuter (>0); capsule: xyz=endPos B, w=-capsuleRadius (<0)
+	vec4 params;         // x = areaEmitterRadius, y = cosInner (spot), z = volStrength, w = bounceBoost; in linear light
+	                     // y = how much more models get (not spot), w = owner: unit id + 1, 0 = none, -1 = LIGHT_WITHOUT_SOURCE
+	vec4 encoded;        // rgb = what it adds to the gamma encoded image at its center, w = the share of it in the air; 0 for linear lights
 };
 
 struct RecoilLightTile {
 	uint count;          // overlapping surface lights (0..64)
-	uint volCount;       // overlapping volumetric lights (0..12)
-	uint pad0;
+	uint volCount;       // overlapping volumetric lights (0..32)
+	uint skyIrradiance;  // on level ground, in linear colours / pi, see PackRGB9E5
 	uint pad1;
 	uint indices[64];
-	uint volIndices[12];
+	uint volIndices[32];
 };
 
 // Physically-based RecoilLights emitter evaluation supporting Spherical Area, Spotlight Cone, and Capsule/Beam lights.
@@ -490,8 +518,9 @@ vec4 SLerpQuat(vec4 qa, vec4 qb, float t) {
 	return normalize(qa * ratioA + qb * ratioB);
 }
 
+// Negative `a` for poses before t0, which motion vectors need
 Transform LerpTransform(Transform t0, Transform t1, float a) {
-	a = clamp(a, 0.0, 1.0);
+	a = clamp(a, -3.0, 1.0);
 	return Transform(SLerpQuat(t0.quat, t1.quat, a), mix(t0.trSc, t1.trSc, a));
 }
 

@@ -1224,12 +1224,14 @@ void VkOverlayRenderer::QueueOffscreenIndexed(
 	pass->cmds.push_back(cmd);
 }
 
-void VkOverlayRenderer::SubmitGL4Draw(int32_t gl4DrawIdx)
+void VkOverlayRenderer::SubmitGL4Draw(int32_t gl4DrawIdx, bool isGrass, bool isMapExtension)
 {
 	if (!initialized || gl4DrawIdx < 0)
 		return;
 	QueuedCmd cmd{};
 	cmd.gl4DrawIdx = gl4DrawIdx;
+	cmd.isGrass = isGrass;
+	cmd.isMapExtension = isMapExtension;
 	cmd.pipeIdx = 0xFFu;
 	queuedCmds.push_back(cmd);
 }
@@ -1351,10 +1353,24 @@ bool VkOverlayRenderer::HasPreUnitDraws() const
 	for (const QueuedCmd& qc : queuedCmds) {
 		if (qc.isPostUnitSplit || qc.isScreenUiSplit)
 			return false;
-		if (!qc.isClear && !qc.isScreenCopy)
+		if (!qc.isClear && !qc.isScreenCopy && !qc.isInScene && !qc.isGroundDecalsSplit)
 			return true;
 	}
 	return false;
+}
+
+std::vector<int32_t> VkOverlayRenderer::TakeMapExtensionDraws()
+{
+	std::vector<int32_t> draws;
+	for (QueuedCmd& qc : queuedCmds) {
+		if (qc.isPostUnitSplit || qc.isScreenUiSplit)
+			break;
+		if (!qc.isMapExtension || qc.isInScene)
+			continue;
+		qc.isInScene = true;
+		draws.push_back(qc.gl4DrawIdx);
+	}
+	return draws;
 }
 
 /*
@@ -1982,6 +1998,26 @@ void VkOverlayRenderer::MarkPostUnitPhase()
 	queuedCmds.push_back(qc);
 }
 
+void VkOverlayRenderer::MarkGroundDecalsPhase()
+{
+	if (!initialized)
+		return;
+	QueuedCmd qc{};
+	qc.pipeIdx = 0xFFu;
+	qc.isGroundDecalsSplit = true;
+	queuedCmds.push_back(qc);
+}
+
+void VkOverlayRenderer::MarkWorldDrawn()
+{
+	if (!initialized)
+		return;
+	QueuedCmd qc{};
+	qc.pipeIdx = 0xFFu;
+	qc.isWorldDrawn = true;
+	queuedCmds.push_back(qc);
+}
+
 /*
  * MarkScreenUiPhase
  *	  Records a marker after the full-screen effects of Draw::Screen, at the
@@ -2026,7 +2062,11 @@ void VkOverlayRenderer::RecordScreenPass(
 	VkImage uiColorImage,
 	bool preserveStencil,
 	bool* inOutDidPostUnit,
-	bool* inOutDidScreenUi
+	bool* inOutDidScreenUi,
+	const GlowCallback& onWorldDone,
+	const std::function<void(VkCommandBuffer)>& onGrass,
+	const std::function<void(VkCommandBuffer)>& onWorldDrawn,
+	const std::function<void(VkCommandBuffer)>& onGroundDecals
 )
 {
 	if (!initialized || colorView == VK_NULL_HANDLE || extent.width == 0 || extent.height == 0)
@@ -2053,6 +2093,9 @@ void VkOverlayRenderer::RecordScreenPass(
 	bool didPostUnitSplit = (inOutDidPostUnit != nullptr) ? *inOutDidPostUnit : false;
 	bool didScreenUiSplit = (inOutDidScreenUi != nullptr) ? *inOutDidScreenUi : false;
 	const bool startOnUiLayer = didScreenUiSplit && useHdrTarget && (uiColorView != VK_NULL_HANDLE);
+	bool inWorldPhase = didPostUnitSplit && !didScreenUiSplit;
+	std::vector<int32_t> glowingDraws;
+	bool didGrass = false;
 
 	const bool doClear = !startOnUiLayer && !recordingGround && (forceClearColor || pendingClear);
 	const float* clearRgb = pendingClear ? pendingClearColor : fallbackClearRgba;
@@ -2127,6 +2170,25 @@ void VkOverlayRenderer::RecordScreenPass(
 		bool overlayBindingsDirty = false;
 		VkUiPushConstants lastPc{};
 
+		const auto resumeRendering = [&]() {
+			colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+			depthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+			stencilAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+			ctx.fn.vkCmdBeginRendering(cmd, &ri);
+			ctx.fn.vkCmdSetViewport(cmd, 0, 1, &fullVp);
+			ctx.fn.vkCmdSetScissor(cmd, 0, 1, &fullSc);
+			ctx.fn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeLayout, 0, 1, &texCache.bindlessSet, 0, nullptr);
+			ctx.fn.vkCmdBindVertexBuffers(cmd, 0, 1, &vertBufs[activeFrame].buffer, &zeroOff);
+			ctx.fn.vkCmdBindIndexBuffer(cmd, indxBufs[activeFrame].buffer, 0, VK_INDEX_TYPE_UINT32);
+			curBoundPipe = VK_NULL_HANDLE;
+			curCustomViewport = false;
+			curCustomScissor = false;
+			viewportUnknown = false;
+			scissorUnknown = false;
+			hasLastPc = false;
+			overlayBindingsDirty = false;
+		};
+
 		for (uint32_t cmdIdx = firstCmdIdx; cmdIdx < endCmdIdx; ++cmdIdx) {
 			if (nextOffIdx < queuedOffscreenPasses.size() && queuedOffscreenPasses[nextOffIdx].afterScreenCmdIdx <= cmdIdx) {
 				size_t batchEnd = nextOffIdx;
@@ -2135,79 +2197,62 @@ void VkOverlayRenderer::RecordScreenPass(
 				ctx.fn.vkCmdEndRendering(cmd);
 				RecordOffscreenPassRange(ctx, texCache, cmd, gl4, nextOffIdx, batchEnd);
 				nextOffIdx = batchEnd;
-
-				colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-				if (hasDepth)
-					depthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-				if (hasStencil)
-					stencilAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-				ctx.fn.vkCmdBeginRendering(cmd, &ri);
-				ctx.fn.vkCmdSetViewport(cmd, 0, 1, &fullVp);
-				ctx.fn.vkCmdSetScissor(cmd, 0, 1, &fullSc);
-				ctx.fn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeLayout, 0, 1, &texCache.bindlessSet, 0, nullptr);
-				ctx.fn.vkCmdBindVertexBuffers(cmd, 0, 1, &vertBufs[activeFrame].buffer, &zeroOff);
-				ctx.fn.vkCmdBindIndexBuffer(cmd, indxBufs[activeFrame].buffer, 0, VK_INDEX_TYPE_UINT32);
-				curBoundPipe = VK_NULL_HANDLE;
-				curCustomViewport = false;
-				curCustomScissor = false;
-				viewportUnknown = false;
-				scissorUnknown = false;
-				hasLastPc = false;
-				overlayBindingsDirty = false;
+				resumeRendering();
 			}
 			const QueuedCmd& qc = queuedCmds[cmdIdx];
+			if (qc.isInScene)
+				continue;
 			if (qc.isPostUnitSplit) {
+				inWorldPhase = !didScreenUiSplit;
 				if (!didPostUnitSplit && !didScreenUiSplit && hasDepth && onPostUnitPhase) {
 					didPostUnitSplit = true;
 					ctx.fn.vkCmdEndRendering(cmd);
 					onPostUnitPhase(cmd);
-
-					colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-					depthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-					if (hasStencil) {
-						stencilAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-						stencilAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-					}
-					ctx.fn.vkCmdBeginRendering(cmd, &ri);
-
-					ctx.fn.vkCmdSetViewport(cmd, 0, 1, &fullVp);
-					ctx.fn.vkCmdSetScissor(cmd, 0, 1, &fullSc);
-					ctx.fn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeLayout, 0, 1, &texCache.bindlessSet, 0, nullptr);
-					ctx.fn.vkCmdBindVertexBuffers(cmd, 0, 1, &vertBufs[activeFrame].buffer, &zeroOff);
-					ctx.fn.vkCmdBindIndexBuffer(cmd, indxBufs[activeFrame].buffer, 0, VK_INDEX_TYPE_UINT32);
-					curBoundPipe = VK_NULL_HANDLE;
-					curCustomViewport = false;
-					curCustomScissor = false;
-					viewportUnknown = false;
-					scissorUnknown = false;
-					hasLastPc = false;
-					overlayBindingsDirty = false;
+					resumeRendering();
+				}
+				continue;
+			}
+			if (qc.isWorldDrawn || qc.isGroundDecalsSplit) {
+				const auto& callback = qc.isWorldDrawn ? onWorldDrawn : onGroundDecals;
+				if (callback) {
+					ctx.fn.vkCmdEndRendering(cmd);
+					callback(cmd);
+					resumeRendering();
 				}
 				continue;
 			}
 			if (qc.isScreenUiSplit) {
-				if (!didScreenUiSplit && uiColorView != VK_NULL_HANDLE) {
+				inWorldPhase = false;
+				const bool toUiLayer = !didScreenUiSplit && uiColorView != VK_NULL_HANDLE;
+				if (toUiLayer || !glowingDraws.empty()) {
 					ctx.fn.vkCmdEndRendering(cmd);
-					if (!didPostUnitSplit && hasDepth && onPostUnitPhase) {
+					if (toUiLayer && !didPostUnitSplit && hasDepth && onPostUnitPhase) {
 						didPostUnitSplit = true;
 						onPostUnitPhase(cmd);
 					}
-					didScreenUiSplit = true;
-					activeColorFmt = VK_FORMAT_R8G8B8A8_UNORM;
-					if (uiColorImage != VK_NULL_HANDLE)
-						activeColorImg = uiColorImage;
-					pipeTable = hasDepth ? screenPipes : screenNoDepthPipes;
+					if (!glowingDraws.empty()) {
+						onWorldDone(cmd, glowingDraws);
+						glowingDraws.clear();
+					}
 
-					colorAtt.imageView = uiColorView;
 					colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-					colorAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-					if (hasDepth) {
+					depthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+					stencilAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+					if (toUiLayer) {
+						didScreenUiSplit = true;
+						activeColorFmt = VK_FORMAT_R8G8B8A8_UNORM;
+						if (uiColorImage != VK_NULL_HANDLE)
+							activeColorImg = uiColorImage;
+						pipeTable = hasDepth ? screenPipes : screenNoDepthPipes;
+						colorAtt.imageView = uiColorView;
+					}
+					if (toUiLayer && hasDepth) {
 						// Clear world depth/stencil so 3D depth never occludes 2D UI while preserving depth across mid-pass splits
 						depthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
 						depthAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 						depthAtt.clearValue.depthStencil = { 1.0f, 0u };
 					}
-					if (hasStencil) {
+					if (toUiLayer && hasStencil) {
 						stencilAtt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
 						stencilAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 						stencilAtt.clearValue.depthStencil = { 1.0f, 0u };
@@ -2378,6 +2423,14 @@ void VkOverlayRenderer::RecordScreenPass(
 				continue;
 			}
 			if (qc.gl4DrawIdx >= 0 && gl4 != nullptr) {
+				if (qc.isGrass && onGrass && hasDepth && !didGrass && !didPostUnitSplit && !didScreenUiSplit) {
+					didGrass = true;
+					ctx.fn.vkCmdEndRendering(cmd);
+					onGrass(cmd);
+					resumeRendering();
+				}
+				if (inWorldPhase && onWorldDone && gl4->CanGlow(qc.gl4DrawIdx))
+					glowingDraws.push_back(qc.gl4DrawIdx);
 				gl4->RecordDraw(ctx, cmd, qc.gl4DrawIdx,
 					activeColorFmt,
 					hasDepth ? screenDepthFormat : VK_FORMAT_UNDEFINED,
@@ -2473,6 +2526,8 @@ void VkOverlayRenderer::RecordScreenPass(
 	}
 
 	ctx.fn.vkCmdEndRendering(cmd);
+	if (!glowingDraws.empty())
+		onWorldDone(cmd, glowingDraws);
 
 	if (recordingGround) {
 		size_t endOffIdx = nextOffIdx;
@@ -2504,12 +2559,14 @@ void VkOverlayRenderer::RecordGroundPass(
 	VkFormat colorFormat,
 	VkImageView depthView,
 	VkExtent2D extent,
-	VkGL4Runtime* gl4
+	VkGL4Runtime* gl4,
+	const std::function<void(VkCommandBuffer)>& onGroundDecals
 )
 {
 	constexpr float unusedClear[4]{};
 	recordingGround = true;
-	RecordScreenPass(ctx, texCache, cmd, colorView, depthView, extent, false, unusedClear, gl4, false, {}, colorFormat, VK_NULL_HANDLE, colorImage);
+	RecordScreenPass(ctx, texCache, cmd, colorView, depthView, extent, false, unusedClear, gl4, false, {}, colorFormat, VK_NULL_HANDLE, colorImage,
+		VK_NULL_HANDLE, false, nullptr, nullptr, {}, {}, {}, onGroundDecals);
 	recordingGround = false;
 }
 

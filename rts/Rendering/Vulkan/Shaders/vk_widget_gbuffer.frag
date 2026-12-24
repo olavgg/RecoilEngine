@@ -13,8 +13,9 @@ layout(set = 1, binding = 9) uniform sampler2D uSceneColor;
 layout(set = 1, binding = 10) uniform sampler2D uAlbedoIn;
 layout(set = 1, binding = 11) uniform sampler2D uMapDepth; // flipped, from before the widgets drew their ground overlays
 
-// Also write the scene depth: like OpenGL's G-buffer without what widgets draw between the ground and the units
-layout(constant_id = 0) const bool WRITE_DEPTH = false;
+const uint DEPTH_OF_SCENE  = 1u; // like OpenGL's G-buffer without what widgets draw between the ground and the units
+const uint DEPTH_OF_MODELS = 2u; // everything else is at the far plane, as in $model_gbuffer_zvaltex
+layout(constant_id = 0) const uint DEPTH_OUTPUT = 0u;
 
 layout(location = 0) in vec2 inUV;
 // CVkRenderer::WidgetGbufferOutput. Only the ones that are in use have an attachment.
@@ -30,18 +31,31 @@ void main() {
 		uv = clamp(uv + 0.5 * ubo.jitterParams.xy, vec2(0.0), vec2(1.0));
 	vec4 normal = textureLod(uNormalIn, uv, 0.0);
 	vec4 albedo = textureLod(uAlbedoIn, uv, 0.0);
-	bool isModel = normal.w > 0.02;
+	bool direct = (ubo.featureFlags.x & VK_FLAG_WIDGET_GBUFFER) != 0u;
+	bool isProjectile = direct && normal.w > 1.3; // OpenGL draws rockets and flying wreckage after its G-buffer
+	bool isModel = normal.w > 0.02 && !isProjectile;
 	bool isMap = normal.w < -0.5;
 	bool isUnit = isModel && normal.w < 1.1; // see VK_FLAG_WIDGET_GBUFFER
-	gl_FragDepth = !WRITE_DEPTH ? 1.0 : isModel ? textureLod(uDepthIn, uv, 0.0).r : textureLod(uMapDepth, inUV, 0.0).r;
+	gl_FragDepth = 1.0;
+	if ((DEPTH_OUTPUT != 0u && isModel) || (DEPTH_OUTPUT == DEPTH_OF_SCENE && isProjectile))
+		gl_FragDepth = textureLod(uDepthIn, uv, 0.0).r;
+	else if (DEPTH_OUTPUT == DEPTH_OF_SCENE)
+		gl_FragDepth = textureLod(uMapDepth, inUV, 0.0).r;
 
 	outNorm = outDiff = outEmit = outMisc = vec4(0.0);
 	if (isModel || isMap) {
 		outNorm = vec4(normalize(normal.xyz) * 0.5 + 0.5, 1.0);
 		outDiff = vec4(isMap ? albedo.rgb : clamp(textureLod(uSceneColor, uv, 0.0).rgb, 0.0, 1.0), 1.0);
 	}
+	if (isProjectile) { // stands in for the ground behind it
+		outNorm = vec4(0.5, 1.0, 0.5, 1.0);
+		outDiff = vec4(vec3(0.3), 1.0);
+	}
+	if (dot(normal.xyz, normal.xyz) < 0.01 && textureLod(uDepthIn, uv, 0.0).r < 0.9999) { // vk_map_extension.frag
+		outNorm = vec4(0.5, 1.0, 0.5, 1.0);
+		outDiff = vec4(clamp(albedo.rgb, 0.0, 1.0), 1.0);
+	}
 	if (isModel) {
-		bool direct = (ubo.featureFlags.x & VK_FLAG_WIDGET_GBUFFER) != 0u;
 		float emissiveness = clamp((length(normal.xyz) - 1.0) * 0.25, 0.0, 1.0);
 		outEmit = vec4(direct ? albedo.rgb : min(albedo.rgb * emissiveness * 2.0, vec3(1.0)), 1.0);
 		if (direct && isUnit)

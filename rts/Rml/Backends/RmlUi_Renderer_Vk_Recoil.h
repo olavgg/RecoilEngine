@@ -19,11 +19,15 @@
  *    (color channels already multiplied by alpha), so we submit draws
  *    with VkUiBlend::PremulAlpha and VkUiMode::TexPremulRGBA.
  *
+ *  - Clip masks use the stencil buffer of the screen.  There is none where
+ *    no world is drawn, so nothing is clipped there.
+ *  - Layers are drawn in software when RmlUi saves them as a texture, see
+ *    RmlUi_SoftwareLayer.h.  That is how it makes box shadows.
+ *  - Gradients are drawn into a texture of the element's size.
+ *
  * Limitations:
- *    Optional advanced RmlUi features (stencil clip masks, offscreen render
- *    layers, CSS filters, and custom RmlUi shaders) are not yet implemented
- *    in this Vulkan backend. Their overrides log a once-per-feature warning
- *    if a document requests them and return safely.
+ *    Elements with a filter, a mask image or a backdrop filter are drawn
+ *    without it.  Missing features log a warning once.
  *
  * This file is part of the Spring engine (GPL v2 or later), see LICENSE.html
  *
@@ -35,12 +39,15 @@
 
 #ifndef HEADLESS
 
+#include "RmlUi_SoftwareLayer.h"
+
 #include "Rendering/Vulkan/VkOverlayRenderer.h"
 
 #include <RmlUi/Core/RenderInterface.h>
 #include <RmlUi/Core/Types.h>
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 // Pure Native Vulkan 1.4 Rml::RenderInterface for RecoilEngine (ZERO OpenGL).
@@ -73,7 +80,6 @@ public:
 
 	void SetTransform(const Rml::Matrix4f* transform) override;
 
-	// -- Optional advanced Rml::RenderInterface features (not yet implemented; warn once) --
 	void EnableClipMask(bool enable) override;
 	void RenderToClipMask(Rml::ClipMaskOperation operation, Rml::CompiledGeometryHandle geometry, Rml::Vector2f translation) override;
 	Rml::LayerHandle PushLayer() override;
@@ -94,7 +100,34 @@ private:
 		bool alive = false;
 	};
 
+	struct ScreenClip {
+		std::shared_ptr<const RmlSoftware::ClipMask> mask; // that the stencil buffer holds
+		bool inverse = false;
+		uint8_t value = 0u; // in the stencil buffer
+	};
+
+	struct SavedLayer {
+		RmlSoftware::Layer contents;
+		Rml::Rectanglei region;
+		Rml::TextureHandle texture = 0;
+		int num_users = 0;
+	};
+
 	void UpdateProjection();
+	const CompiledGeom* GetGeometry(Rml::CompiledGeometryHandle handle) const;
+	std::shared_ptr<const RmlSoftware::Shape> MakeShape(const CompiledGeom& geometry, Rml::Vector2f translation) const;
+	static CompiledGeom MakeGeometry(const RmlSoftware::Shape& shape);
+	void DrawGeometry(const CompiledGeom& geometry, Rml::Vector2f translation, Rml::TextureHandle texture);
+	void SubmitToScreen(
+		const CompiledGeom& geometry,
+		const Rml::Matrix4f& mvp,
+		Rml::TextureHandle texture,
+		Rml::Rectanglei scissor,
+		const RecoilVk::VkOverlayCustomState* state
+	);
+	void ApplyScreenClip(const std::shared_ptr<const RmlSoftware::ClipMask>& mask);
+	void ClearStencil();
+	void FreeUnusedLayers();
 
 	bool valid = false;
 	int viewport_width = 1;
@@ -103,7 +136,8 @@ private:
 	int viewport_offset_y = 0;
 
 	Rml::Matrix4f projection = Rml::Matrix4f::Identity();
-	Rml::Matrix4f transform = Rml::Matrix4f::Identity();
+	Rml::Matrix4f transform = Rml::Matrix4f::Identity(); // with the projection
+	Rml::Matrix4f element_transform = Rml::Matrix4f::Identity();
 	bool has_custom_transform = false;
 
 	bool scissor_enabled = false;
@@ -111,6 +145,13 @@ private:
 
 	std::vector<CompiledGeom> geometries;
 	std::vector<uintptr_t> freeGeomIds;
+
+	std::shared_ptr<const RmlSoftware::ClipMask> clip_mask; // for the screen and all layers
+	ScreenClip screen_clip;
+	bool stencil_used = false; // in this frame
+
+	std::vector<RmlSoftware::Layer> layers;
+	std::vector<SavedLayer> saved_layers;
 };
 
 #endif // HEADLESS
