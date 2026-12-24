@@ -102,6 +102,10 @@ public:
 	float GetBoundingRadius() const { return volumeBoundingRadius; }
 	float GetBoundingRadiusSq() const { return volumeBoundingRadiusSq; }
 
+	// Radius of a sphere that every ray accepted by CCollisionHandler::Intersect touches. A ray that
+	// starts next to a cylinder but inside its box can count as a hit, so the sphere must hold the box.
+	float GetRayTestRadius() const { return ((volumeType == COLVOL_TYPE_CYLINDER) ? halfAxisScales.Length() : volumeBoundingRadius); }
+
 	float GetOffset(int axis) const { return axisOffsets[axis]; }
 	const float3& GetOffsets() const { return axisOffsets; }
 

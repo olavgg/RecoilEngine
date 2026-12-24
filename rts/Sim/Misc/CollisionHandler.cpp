@@ -322,8 +322,9 @@ bool CCollisionHandler::IntersectPiecesHelper(
 		volMat = m * lmp->GetModelSpaceMatrix();
 		volMat.Translate(lmpVol->GetOffsets());
 
-		const float pieceScale = math::fabs(lmp->GetModelSpaceTransformRaw().s);
-		const float pieceRad = lmpVol->GetBoundingRadius() * pieceScale + 0.05f;
+		// Intersect inverts by transposing, so a scaled-down piece acts as a larger volume
+		const float pieceScale = std::max(math::fabs(lmp->GetModelSpaceTransformRaw().s), 1e-6f);
+		const float pieceRad = lmpVol->GetRayTestRadius() / pieceScale + 0.05f;
 		if (SegmentMissesSphere(p0, segDir, segLenSq, invSegLenSq, volMat.GetPos(), pieceRad * pieceRad))
 			continue;
 
@@ -370,7 +371,7 @@ bool CCollisionHandler::IntersectPieceTree(
 	const float3 segDir = p1 - p0;
 	const float segLenSq = segDir.SqLength();
 	const float invSegLenSq = (segLenSq > 1e-12f) ? (1.0f / segLenSq) : 0.0f;
-	const float bvRad = bv->GetBoundingRadius() + 0.05f;
+	const float bvRad = bv->GetRayTestRadius() + 0.05f;
 	if (SegmentMissesSphere(p0, segDir, segLenSq, invSegLenSq, m.Mul(bv->GetOffsets()), bvRad * bvRad))
 		return false;
 
@@ -396,7 +397,7 @@ inline bool CCollisionHandler::Intersect(
 	RECOIL_DETAILED_TRACY_ZONE;
 	// Fast conservative bounding-sphere reject before copying and inverting the 4x4 transform matrix.
 	// Uses +0.05f safety margin so hits are bit-exact with the full InvertAffine() test below.
-	const float boundRad = v->GetBoundingRadius() + 0.05f;
+	const float boundRad = v->GetRayTestRadius() + 0.05f;
 	const float3 center = m.Mul(o->relMidPos * s + v->GetOffsets());
 	if (SegmentMissesSphereNoDiv(p0, p1, center, boundRad * boundRad)) {
 		numContTests[ThreadPool::GetThreadNum()].value += 1;
