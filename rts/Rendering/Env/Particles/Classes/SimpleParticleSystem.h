@@ -27,6 +27,10 @@ public:
 
 	int GetProjectilesCount() const override;
 
+	const AtlasedTexture* GetParticleTexture() const { return texture; }
+	/// The sum of the particles' area times brightness, and their position weighted by it
+	float GetBrightness(float3& center) const;
+
 	static bool GetMemberInfo(SExpGenSpawnableMemberInfo& memberInfo);
 
 protected:

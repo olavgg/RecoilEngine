@@ -1,0 +1,210 @@
+#version 460
+/* This file is part of the Spring engine (GPL v2 or later), see LICENSE.html */
+#extension GL_GOOGLE_include_directive : require
+
+/*-------------------------------------------------------------------------
+ *
+ * vk_rtx_quality_composite.comp
+ *	  Puts the light found by vk_rtx_pathtrace_quality.comp onto the surfaces
+ *	  of the G-buffer, in linear colours (vk_linear_light.glsl).
+ *
+ * passIdx 3 gets light that SVGF has denoised and keeps the normals and the
+ * depth for the next frame. passIdx 4 feeds DLSS Ray Reconstruction, which
+ * wants the noisy image and what it is made of: diffuse albedo, specular
+ * albedo, normal + roughness and the length of the reflection rays.
+ *
+ *-------------------------------------------------------------------------
+ */
+
+#extension GL_EXT_nonuniform_qualifier : require
+#include "vk_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform SvgfPC {
+	int stepSize;
+	int passIdx;
+	int pad0;
+	int pad1;
+} pc;
+
+layout(set = 0, binding = 0) uniform sampler2D uBindlessTex[];
+layout(set = 1, binding = 0) uniform FrameUBOBinding { FrameUBOData ubo; };
+layout(set = 1, binding = 1) uniform sampler2D uDiffIn;    // diffuse light + visible share of the sun; on water what is below the surface
+layout(set = 1, binding = 2) uniform sampler2D uSpecIn;    // reflections + ray length
+layout(set = 1, binding = 4) uniform sampler2D uGNormal;
+layout(set = 1, binding = 5) uniform sampler2D uGAlbedo;
+layout(set = 1, binding = 6) uniform sampler2D uGDepth;
+layout(set = 1, binding = 7) uniform sampler2D uDirectIn;  // light added on top + how much of the rest gets through the haze
+layout(set = 1, binding = 8,  rgba16f) writeonly uniform image2D uFinalHdrOut;
+layout(set = 1, binding = 9,  rgba16f) writeonly uniform image2D uPrevNormalDepthOut; // passIdx 4: diffuse albedo
+layout(set = 1, binding = 10, rgba16f) writeonly uniform image2D uSpecAlbedoOut;
+layout(set = 1, binding = 11, rgba16f) writeonly uniform image2D uNormalRoughOut;
+layout(set = 1, binding = 12, r16f)    writeonly uniform image2D uSpecHitDistOut;
+
+#include "vk_linear_light.glsl"
+
+const float PI = 3.14159265359;
+const float NO_HIT = 65504.0;
+
+float MicrofacetDistribution(float NdotH, float alpha2) {
+	float f = (NdotH * alpha2 - NdotH) * NdotH + 1.0;
+	return alpha2 / max(PI * f * f, 1e-9);
+}
+
+float VisibilityOcclusion(float NdotL, float NdotV, float alpha2) {
+	float GGXV = NdotL * sqrt(NdotV * NdotV * (1.0 - alpha2) + alpha2);
+	float GGXL = NdotV * sqrt(NdotL * NdotL * (1.0 - alpha2) + alpha2);
+	return 0.5 / max(GGXV + GGXL, 1e-5);
+}
+
+vec3 FresnelSchlick(vec3 F0, vec3 F90, float cosTheta) {
+	return F0 + (F90 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+vec2 EnvBRDFApprox(float NdotV, float roughness) {
+	const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+	const vec4 c1 = vec4( 1.0,  0.0425,  1.04, -0.04);
+	vec4 r = roughness * c0 + c1;
+	float a004 = min(r.x * r.x, exp2(-9.28 * NdotV)) * r.x + r.y;
+	return clamp(vec2(-1.04, 1.04) * a004 + r.zw, vec2(0.0), vec2(1.0));
+}
+
+// EnvBRDFApprox2 from the appendix of the DLSS-RR guide
+vec3 SpecularAlbedo(vec3 F0, float alpha, float NdotV) {
+	vec4 X = vec4(1.0, NdotV, NdotV * NdotV, NdotV * NdotV * NdotV);
+	vec4 Y = vec4(1.0, alpha, alpha * alpha, alpha * alpha * alpha);
+	vec2 m1x = vec2(dot(vec2(0.99044, -1.28514), X.xy), dot(vec2(1.29678, -0.755907), X.xy));
+	vec3 m2x = vec3(dot(vec3(1.0, 2.92338, 59.4188), X.xyw), dot(vec3(20.3225, -27.0302, 222.592), X.xyw), dot(vec3(121.563, 626.13, 316.627), X.xyw));
+	vec2 m3x = vec2(dot(vec2(0.0365463, 3.32707), X.xy), dot(vec2(9.0632, -9.04756), X.xy));
+	vec3 m4x = vec3(dot(vec3(1.0, 3.59685, -1.36772), X.xzw), dot(vec3(9.04401, -16.3174, 9.22949), X.xzw), dot(vec3(5.56589, 19.7886, -20.2123), X.xzw));
+	float bias = dot(m1x, Y.xy) / max(dot(m2x, Y.xyw), 1e-5);
+	float scale = dot(m3x, Y.xy) / max(dot(m4x, Y.xyw), 1e-5);
+	bias *= clamp(F0.g * 50.0, 0.0, 1.0);
+	return F0 * max(scale, 0.0) + max(bias, 0.0);
+}
+
+// What SMFFragProg.glsl adds to the gamma encoded ground in the sun
+vec3 GroundHighlight(vec3 wp, float NdotH, float camDist) {
+	if ((ubo.featureFlags.x & VK_FLAG_HAS_SPECULAR_MAP) == 0u)
+		return ubo.sunSpecularMap.rgb * pow(NdotH, max(ubo.sunSpecularMap.a, 1.0));
+	uint slot = ubo.mapTexSlots0.w;
+	float texelsPerPixel = camDist / ubo.renderParams.y * float(textureSize(uBindlessTex[nonuniformEXT(slot)], 0).x) / ubo.mapSize.x;
+	vec4 specular = textureLod(uBindlessTex[nonuniformEXT(slot)], wp.xz / ubo.mapSize.xy, log2(max(texelsPerPixel, 1.0)));
+	return specular.rgb * pow(NdotH, max(specular.a * 16.0, 1.0));
+}
+
+vec3 AddFog(vec3 color, float dist) {
+	if (ubo.fogColor.a < 0.5)
+		return color;
+	return mix(ToLinear(ubo.fogColor.rgb), color, clamp((ubo.fogParams.y - dist) * ubo.fogParams.z, 0.0, 1.0));
+}
+
+void WriteGuides(ivec2 px, vec3 diffuseAlbedo, vec3 specularAlbedo, vec4 normalRough, float hitDist) {
+	if (pc.passIdx != 4)
+		return;
+	imageStore(uPrevNormalDepthOut, px, vec4(diffuseAlbedo, 1.0));
+	imageStore(uSpecAlbedoOut, px, vec4(specularAlbedo, 1.0));
+	imageStore(uNormalRoughOut, px, normalRough);
+	imageStore(uSpecHitDistOut, px, vec4(clamp(hitDist, 0.0, NO_HIT), 0.0, 0.0, 0.0));
+}
+
+void WriteColor(ivec2 px, vec3 color) {
+	if (any(isnan(color)) || any(isinf(color)))
+		color = vec3(0.0);
+	imageStore(uFinalHdrOut, px, vec4(clamp(color, vec3(0.0), vec3(256.0)), 1.0));
+}
+
+void main() {
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 res = ivec2(ubo.renderParams.xy);
+	if (px.x >= res.x || px.y >= res.y)
+		return;
+
+	vec4 normalMeta = texelFetch(uGNormal, px, 0);
+	vec4 albedoRough = texelFetch(uGAlbedo, px, 0);
+	float depth = texelFetch(uGDepth, px, 0).r;
+	vec4 direct = texelFetch(uDirectIn, px, 0);
+	vec4 diffuseSun = texelFetch(uDiffIn, px, 0);
+	vec4 reflection = texelFetch(uSpecIn, px, 0);
+
+	bool isSky = depth >= 0.99999 || dot(normalMeta.xyz, normalMeta.xyz) < 0.01;
+	vec3 N = isSky ? vec3(0.0) : normalize(normalMeta.xyz);
+	if (pc.passIdx == 3)
+		imageStore(uPrevNormalDepthOut, px, vec4(N, depth));
+	if (isSky) {
+		WriteColor(px, direct.rgb);
+		WriteGuides(px, vec3(0.5), vec3(0.0), vec4(0.0), NO_HIT);
+		return;
+	}
+
+	vec3 wp = ReconstructWorldPos((vec2(px) + 0.5) / vec2(res), depth, ubo.invViewProj);
+	vec3 toCam = ubo.cameraPos.xyz - wp;
+	float camDist = length(toCam);
+	vec3 V = toCam / camDist;
+	float NdotV = clamp(dot(N, V), 1e-4, 1.0);
+
+	if (normalMeta.w > 1.5) { // under construction or cloaked
+		WriteColor(px, direct.rgb);
+		WriteGuides(px, clamp(direct.rgb, vec3(0.05), vec3(1.0)), vec3(0.0), vec4(N, clamp(albedoRough.a, 0.06, 0.96)), NO_HIT);
+		return;
+	}
+	if (normalMeta.w < -2.5) { // water
+		WriteColor(px, AddFog(direct.rgb, camDist));
+		float waveRoughness = mix(0.10, 0.24, smoothstep(600.0, 7000.0, camDist)); // of ShadeWater() in vk_rtx_pathtrace_quality.comp
+		WriteGuides(px, clamp(diffuseSun.rgb, vec3(0.02), vec3(1.0)), SpecularAlbedo(vec3(0.02), waveRoughness * waveRoughness, NdotV), vec4(N, waveRoughness), reflection.a);
+		return;
+	}
+
+	bool isModel = (normalMeta.w > 0.02);
+	float metalness = isModel ? ModelMetalness(normalMeta.w) : 0.0;
+	bool isLeaf = IsLeaf(normalMeta.w);
+	float roughness = clamp(albedoRough.a, isModel ? 0.10 : 0.15, 0.96);
+	float alpha = roughness * roughness;
+	vec3 albedo = LinearAlbedo(albedoRough.rgb, isModel);
+	vec3 F0 = BaseReflectance(albedo, metalness, isModel);
+	vec3 F90 = GrazingReflectance(F0, metalness, isModel);
+
+	vec3 L = normalize(ubo.sunDir.xyz);
+	vec3 H = normalize(L + V);
+	float NdotL = min(FacingLight(dot(N, L), isLeaf), 1.0);
+	float dayShare = DayShare(normalMeta.w);
+	vec3 daySun = (isModel ? ubo.linearSunModel.rgb : ubo.linearSunMap.rgb) * (NdotL * clamp(diffuseSun.a, 0.0, 1.0));
+	vec3 sun = daySun * dayShare;
+
+	vec3 F = FresnelSchlick(F0, F90, dot(V, H));
+	vec2 envBRDF = EnvBRDFApprox(NdotV, roughness);
+	vec3 energyComp = clamp(1.0 + F0 * (1.0 / max(envBRDF.x, 1e-4) - 1.0), vec3(1.0), vec3(2.0));
+	vec3 highlight = F * energyComp * (PI * MicrofacetDistribution(clamp(dot(N, H), 0.0, 1.0), alpha * alpha) * VisibilityOcclusion(NdotL, NdotV, alpha * alpha));
+	highlight = LimitPeak(highlight * sun, 64.0);
+
+	vec3 diffuseAlbedo = albedo * (1.0 - metalness);
+	if (!isModel) {
+		vec3 lit = albedo * (ubo.linearSunMap.rgb * NdotL + ubo.linearAmbientMap.rgb);
+		highlight = AddEncoded(lit, GroundHighlight(wp, clamp(dot(N, H), 0.001, 1.0), camDist)) * clamp(diffuseSun.a, 0.0, 1.0);
+	}
+	if (isModel && !isLeaf && NdotL > 0.0) {
+		vec3 encodedF0 = mix(vec3(0.04), albedoRough.rgb, metalness);
+		vec3 encodedF90 = vec3(clamp(MaxChannel(encodedF0) * 50.0, 0.0, 1.0));
+		vec3 encodedSun = (dot(ubo.sunSpecularModel.rgb, LUMA) > dot(ubo.sunDiffuseModel.rgb, LUMA)) ? ubo.sunSpecularModel.rgb : ubo.sunDiffuseModel.rgb;
+		vec3 encoded = FresnelSchlick(encodedF0, encodedF90, dot(V, H)) * clamp(1.0 + encodedF0 * (1.0 / max(envBRDF.x, 1e-4) - 1.0), vec3(1.0), vec3(2.0))
+			* encodedSun * (PI * MicrofacetDistribution(clamp(dot(N, H), 0.0, 1.0), alpha * alpha) * VisibilityOcclusion(NdotL, NdotV, alpha * alpha) * NdotL);
+		vec3 lit = diffuseAlbedo * (ubo.linearSunModel.rgb * NdotL + ubo.linearAmbientModel.rgb);
+		highlight = max(highlight, AddModelHighlight(lit, encoded) * (clamp(diffuseSun.a, 0.0, 1.0) * dayShare));
+	}
+	if (isModel) // cus_gl4's tone mapping darkens faint reflections
+		reflection.rgb *= MaxChannel(reflection.rgb) / (MaxChannel(reflection.rgb) + 0.03);
+	vec3 specularAlbedo = SpecularAlbedo(F0, alpha, NdotV) * ReflectionShare(roughness, isModel);
+	if (isModel && !isLeaf) {
+		// That tone mapping also darkens what is dark, here without the noise of the traced light
+		float level = dot(diffuseAlbedo * (daySun + ubo.linearAmbientModel.rgb) + specularAlbedo * ubo.linearAmbientModel.rgb, LUMA);
+		float share = (level + 0.001) / (level + 0.030);
+		diffuseAlbedo *= share;
+		specularAlbedo *= share;
+		reflection.rgb *= share;
+	}
+	vec3 color = diffuseAlbedo * ((1.0 - F) * sun + (1.0 - FresnelSchlick(F0, max(vec3(1.0 - roughness), F0), NdotV)) * diffuseSun.rgb)
+		+ highlight + reflection.rgb;
+	WriteColor(px, AddFog(color * direct.a + direct.rgb, camDist));
+	WriteGuides(px, min(diffuseAlbedo, vec3(1.0)), specularAlbedo, vec4(N, roughness), reflection.a);
+}

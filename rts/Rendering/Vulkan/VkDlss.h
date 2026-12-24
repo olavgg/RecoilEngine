@@ -4,7 +4,7 @@
  *	  Optional NVIDIA DLSS 4 Super Resolution and Ray Reconstruction wrapper.
  *
  * Supports four quality presets (DLAA, Quality, Balanced, Performance) plus
- * AI denoising (Ray Reconstruction, Preset E) when RTX Path Tracing is active.
+ * AI denoising (Ray Reconstruction, Preset E, or F for quality) when RTX Path Tracing is active.
  * If the NGX SDK or NVIDIA driver libraries are not installed, all calls
  * become safe no-ops and CVkRenderer automatically falls back to its built-in
  * Halton temporal anti-aliasing / upscaler (vk_taau.comp).
@@ -41,6 +41,7 @@ struct VkDlss {
 	bool ngxDlssRrSupported = false;
 	bool ngxFrameGenCapable = false;
 	bool rrActive = false;
+	bool rrQuality = false; // for path tracing in quality mode
 
 	NVSDK_NGX_Parameter* ngxParams = nullptr;
 	NVSDK_NGX_Handle* dlssHandle = nullptr;
@@ -49,6 +50,7 @@ struct VkDlss {
 	DlssMode mode = DlssMode::Off;
 	DlssMode featureMode = DlssMode::Off;
 	DlssMode rrFeatureMode = DlssMode::Off;
+	bool rrFeatureQuality = false;
 	VkExtent2D displayExtent{0, 0};
 	VkExtent2D renderExtent{0, 0};
 	VkExtent2D featureRenderExtent{0, 0};
@@ -117,7 +119,7 @@ struct VkDlss {
 	static VkExtent2D CalcRenderExtent(VkExtent2D display, DlssMode m);
 	static const char* ModeName(DlssMode m);
 
-	void Configure(VkExtent2D display, DlssMode m, bool enableRr = false);
+	void Configure(VkExtent2D display, DlssMode m, bool enableRr = false, bool quality = false);
 	void AdvanceJitter(float& outJitterX, float& outJitterY);
 };
 

@@ -724,9 +724,14 @@ void VkContext::SavePipelineCache() const
 	 || fn.vkGetPipelineCacheData == nullptr || pipelineCachePath.empty())
 		return;
 	size_t dataSize = 0;
-	if (fn.vkGetPipelineCacheData(device, pipelineCache, &dataSize, nullptr) != VK_SUCCESS
-	 || dataSize == 0 || dataSize > VK_PIPE_CACHE_MAX_BYTES)
+	if (fn.vkGetPipelineCacheData(device, pipelineCache, &dataSize, nullptr) != VK_SUCCESS || dataSize == 0)
 		return;
+	std::error_code ec;
+	if (dataSize > VK_PIPE_CACHE_MAX_BYTES) {
+		// Full of pipelines from earlier engine versions; without the file the next launch starts a new cache
+		std::filesystem::remove(pipelineCachePath, ec);
+		return;
+	}
 	std::vector<uint8_t> blob(dataSize);
 	if (fn.vkGetPipelineCacheData(device, pipelineCache, &dataSize, blob.data()) != VK_SUCCESS || dataSize == 0)
 		return;
@@ -753,7 +758,6 @@ void VkContext::SavePipelineCache() const
 			wroteOk = ofs.good();
 		}
 	}
-	std::error_code ec;
 	if (wroteOk) {
 #ifdef _WIN32
 		std::filesystem::remove(pipelineCachePath, ec);

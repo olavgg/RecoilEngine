@@ -1,8 +1,10 @@
 #version 460
 /* This file is part of the Spring engine (GPL v2 or later), see LICENSE.html */
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_nonuniform_qualifier : require
 #include "vk_common.glsl"
 
+layout(set = 0, binding = 0) uniform sampler2D uBindlessTex[];
 layout(set = 1, binding = 0) uniform FrameUBOBinding { FrameUBOData ubo; };
 layout(set = 1, binding = 3) uniform sampler2D uPreWaterDepthIn;
 layout(set = 1, binding = 4) uniform sampler2D uDepthIn;
@@ -14,6 +16,8 @@ const uint RESOLVE_MODELS_FAR  = 2u; // models write 1.0, matching the map-only 
 const uint RESOLVE_REPROJECT   = 4u; // generated frame: the G-buffer still holds the last rendered camera
 const uint RESOLVE_FLIP_Y      = 8u; // GL texture origin, for sampling by LuaUI shaders
 const uint RESOLVE_REUSE       = 16u; // take the depth from uResolvedDepth
+const uint RESOLVE_GRASS       = 128u; // with RESOLVE_MODELS_NEAR, but grass can cover the feet of models
+const uint RESOLVE_ONLY_MODELS = 256u; // the rest writes 1.0, matching the model G-buffer depth
 
 // Fixed per pipeline, so that the common passes don't carry the code of the others
 layout(constant_id = 0) const uint RESOLVE_FLAGS = 0u;
@@ -24,6 +28,16 @@ layout(push_constant) uniform DepthResolvePC {
 } pc;
 
 layout(location = 0) in vec2 inUV;
+
+const float GRASS_HEIGHT = 16.0;
+
+bool IsInGrass(vec2 uv, float depth) {
+	uint heightSlot = ubo.featureFlags.z;
+	if (heightSlot < 4u)
+		return false;
+	vec3 wp = ReconstructWorldPos(uv, depth, ubo.invViewProj);
+	return wp.y < textureLod(uBindlessTex[heightSlot], wp.xz / ubo.mapSize.xy, 0.0).r + GRASS_HEIGHT;
+}
 
 float ResolveDepth(sampler2D depthTex, vec2 srcUV, vec2 jitterUV) {
 	float depth = SampleSceneDepth(depthTex, srcUV + jitterUV);
@@ -38,7 +52,7 @@ float ResolveDepth(sampler2D depthTex, vec2 srcUV, vec2 jitterUV) {
 void main() {
 	const uint RESOLVE_MODELS = RESOLVE_MODELS_NEAR | RESOLVE_MODELS_FAR;
 	bool reuse = (RESOLVE_FLAGS & RESOLVE_REUSE) != 0u;
-	if (reuse && (RESOLVE_FLAGS & RESOLVE_MODELS) == 0u) {
+	if (reuse && (RESOLVE_FLAGS & (RESOLVE_MODELS | RESOLVE_ONLY_MODELS)) == 0u) {
 		gl_FragDepth = textureLod(uResolvedDepth, vec2(inUV.x, 1.0 - inUV.y), 0.0).r;
 		return;
 	}
@@ -70,8 +84,9 @@ void main() {
 			depth = ResolveDepth(uDepthIn, srcUV, jitterUV);
 		}
 	}
-	if ((RESOLVE_FLAGS & RESOLVE_MODELS) != 0u) {
+	if ((RESOLVE_FLAGS & (RESOLVE_MODELS | RESOLVE_ONLY_MODELS)) != 0u) {
 		bool hitModel = (centerNw > 0.02);
+		vec2 modelUV = uv;
 		bool needCrossDilate = dlssOn || any(notEqual(ubo.renderParams.xy, ubo.renderParams.zw));
 		if (!hitModel && needCrossDilate) {
 			// Cross dilation needed when DLSS jitter or sub-native render scale (Low/Medium) upscales gNormal
@@ -84,11 +99,20 @@ void main() {
 				float nw = textureLod(uNormalIn, sUV, 0.0).w;
 				if (nw > 0.02) {
 					hitModel = true;
+					modelUV += offs[i] * dispTexel;
 					break;
 				}
 			}
 		}
-		if (hitModel)
+		bool inGrass = false;
+		if ((RESOLVE_FLAGS & RESOLVE_GRASS) != 0u && hitModel) {
+			float modelDepth = textureLod(uResolvedDepth, vec2(modelUV.x, 1.0 - modelUV.y), 0.0).r;
+			inGrass = modelDepth > 0.0 && IsInGrass(modelUV, modelDepth);
+		}
+		bool isProjectile = (ubo.featureFlags.x & VK_FLAG_WIDGET_GBUFFER) != 0u && centerNw > 1.3;
+		if ((RESOLVE_FLAGS & RESOLVE_ONLY_MODELS) != 0u)
+			depth = (hitModel && !isProjectile) ? depth : 1.0;
+		else if (hitModel && !inGrass && !(isProjectile && (RESOLVE_FLAGS & RESOLVE_MODELS_FAR) != 0u)) // see vk_widget_gbuffer.frag
 			depth = ((RESOLVE_FLAGS & RESOLVE_MODELS_NEAR) != 0u) ? 0.0 : 1.0;
 	}
 	gl_FragDepth = depth;

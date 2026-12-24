@@ -1025,6 +1025,7 @@ bool CSMFReadMap::SetLuaTexture(const MapTextureData& td) {
 	}
 
 	groundDrawer->UpdateRenderState();
+	vkRenderer.NotifyMapShadingTextureChanged();
 	return true;
 }
 

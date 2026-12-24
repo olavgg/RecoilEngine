@@ -262,13 +262,18 @@ struct VkOverlayRenderer {
 		uint32_t firstIndex = 0;
 		uint32_t indexCount = 0;
 		int32_t gl4DrawIdx = -1;
+		bool isGrass = false;
+		bool isMapExtension = false;
+		bool isInScene = false; // see TakeMapExtensionDraws()
 		uint8_t pipeIdx = 0;
 		float lineWidth = 0.0f; // 0: not lines
 		bool hasScissor = false;
 		VkRect2D scissor{};
 		bool hasViewport = false;
 		VkViewport viewport{};
+		bool isGroundDecalsSplit = false;
 		bool isPostUnitSplit = false;
+		bool isWorldDrawn = false;
 		bool isScreenUiSplit = false;
 		bool isClear = false;
 		uint8_t clearAspectFlags = 0; // bit 0: color, bit 1: depth, bit 2: stencil
@@ -388,9 +393,13 @@ struct VkOverlayRenderer {
 	);
 
 	// Interleaves a native Vulkan GL4 LuaShader draw in exact submission order
-	void SubmitGL4Draw(int32_t gl4DrawIdx);
+	void SubmitGL4Draw(int32_t gl4DrawIdx, bool isGrass, bool isMapExtension);
+	// Marks the end of DrawPreDecals, where OpenGL draws the engine's decals and the ground flashes
+	void MarkGroundDecalsPhase();
 	// Marks the transition from DrawWorldPreUnit to DrawWorld so RecordScreenPass can switch depth resolve mode
 	void MarkPostUnitPhase();
+	// Marks the end of DrawWorld, before the icons, health bars and command lines
+	void MarkWorldDrawn();
 	// Marks the transition from 3D DrawWorld overlays to 2D DrawScreen UI (routes HDR UI into RGBA8_UNORM layer)
 	void MarkScreenUiPhase();
 	void QueueOffscreenGL4Draw(
@@ -482,7 +491,11 @@ struct VkOverlayRenderer {
 	// Draws queued before MarkPostUnitPhase(), which the water has to cover
 	bool HasPreUnitDraws() const;
 
-	// Records those draws into the scene, so that the next RecordScreenPass() continues behind them
+	// Hands over the terrain that a widget draws around the map, which RecordScreenPass() then leaves out
+	std::vector<int32_t> TakeMapExtensionDraws();
+
+	// Records those draws into the scene, so that the next RecordScreenPass() continues behind them.
+	// onGroundDecals is called at MarkGroundDecalsPhase().
 	void RecordGroundPass(
 		const VkContext& ctx,
 		const VkTextureCache& texCache,
@@ -492,7 +505,8 @@ struct VkOverlayRenderer {
 		VkFormat colorFormat,
 		VkImageView depthView,
 		VkExtent2D extent,
-		VkGL4Runtime* gl4
+		VkGL4Runtime* gl4,
+		const std::function<void(VkCommandBuffer)>& onGroundDecals
 	);
 
 	bool HasOffscreenWork() const { return !queuedOffscreenPasses.empty(); }
@@ -546,6 +560,9 @@ struct VkOverlayRenderer {
 		VkGL4Runtime* gl4 = nullptr
 	);
 
+	// Gets the GL4 draws of the world that can glow, before the UI covers it
+	using GlowCallback = std::function<void(VkCommandBuffer, const std::vector<int32_t>&)>;
+
 	void RecordScreenPass(
 		const VkContext& ctx,
 		const VkTextureCache& texCache,
@@ -564,7 +581,11 @@ struct VkOverlayRenderer {
 		VkImage uiColorImage = VK_NULL_HANDLE,
 		bool preserveStencil = false,
 		bool* inOutDidPostUnit = nullptr,
-		bool* inOutDidScreenUi = nullptr
+		bool* inOutDidScreenUi = nullptr,
+		const GlowCallback& onWorldDone = {},
+		const std::function<void(VkCommandBuffer)>& onGrass = {}, // called once, before grass that is drawn over the units
+		const std::function<void(VkCommandBuffer)>& onWorldDrawn = {}, // called at MarkWorldDrawn()
+		const std::function<void(VkCommandBuffer)>& onGroundDecals = {}
 	);
 
 	// One-shot offscreen render into a VkImageView (used by TextureRenderAtlas & offscreen FBOs)

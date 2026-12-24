@@ -28,13 +28,34 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 1, binding = 0) uniform FrameUBOBinding { FrameUBOData ubo; };
 layout(set = 1, binding = 1) uniform sampler2D uHdrIn;     // display-res HDR (after TSR when DLSS active, else native HDR)
 layout(set = 1, binding = 2) uniform sampler2D uRtxVis;    // render-res RTX history (.a = exact RT sunVis when RTX active)
-layout(set = 1, binding = 3) uniform sampler2D uUnused2;
+layout(set = 1, binding = 3) uniform sampler2D uBloom;     // half of the display's resolution, only with VK_FLAG_LINEAR_LIGHT
 layout(set = 1, binding = 4) uniform sampler2D uDepthIn;   // render-res depth (jittered when DLSS active)
 layout(set = 1, binding = 5) uniform sampler2D uNormalIn;  // render-res world normal + model flag
 layout(set = 1, binding = 6, rgba16f) writeonly uniform image2D uOutHdrDisplay;
 layout(set = 1, binding = 7, rgba8)   writeonly uniform image2D uOutDisplay;
 layout(set = 1, binding = 8, r32f)    writeonly uniform image2D uOutDepth;
 layout(set = 1, binding = 9, rgba8)   writeonly uniform image2D uOutNormal;
+
+#include "vk_linear_light.glsl"
+
+const float BLOOM_SHARE = 0.055;
+const float SHOULDER_START = 0.55; // leaves everything below as bright as in OpenGL
+
+// Rolls off what is brighter than the display. Then encodes it for vk_hdr_present.frag or an SDR screen.
+vec3 ToneMapLinear(vec3 color, vec3 bloom, float maxGammaPeak) {
+	color = max(color, vec3(0.0)) + bloom * BLOOM_SHARE;
+	float peak = MaxChannel(color);
+	if (peak > SHOULDER_START) {
+		float headroom = pow(maxGammaPeak, 2.2) - SHOULDER_START;
+		vec3 over = max(color - SHOULDER_START, vec3(0.0)) / headroom;
+		// Each channel on its own, like the clipping of OpenGL that turns blue paint azure and fire yellow
+		vec3 separate = min(color, vec3(SHOULDER_START)) + headroom * (1.0 - 1.0 / (1.0 + over + 0.5 * over * over));
+		float mapped = MaxChannel(separate);
+		color = mix(color * (mapped / peak), separate, 0.4);
+		color = mix(vec3(mapped), color, 1.0 / (0.13 * max(peak - mapped - 3.5, 0.0) + 1.0));
+	}
+	return ToGamma(color);
+}
 
 // Hue-preserving highlight roll-off (avoids per-channel Reinhard boosting G/R on bright blue team armor into teal!)
 vec3 ToneMapBAR(vec3 hdr) {
@@ -95,8 +116,12 @@ float Luma(vec3 c) {
 	return dot(c, vec3(0.299, 0.587, 0.114));
 }
 
+vec3 pixelBloom = vec3(0.0); // smooth enough to use it for the neighbours too
+
 vec3 SampleDisplayColor(vec2 uv, bool hdrOut, float maxGammaPeak) {
 	vec3 hdr = textureLod(uHdrIn, uv, 0.0).rgb;
+	if ((ubo.featureFlags.x & VK_FLAG_LINEAR_LIGHT) != 0u)
+		return ToneMapLinear(hdr, pixelBloom, maxGammaPeak);
 	return hdrOut ? ToneMapBAR_HDR(hdr, maxGammaPeak) : ToneMapBAR(hdr);
 }
 
@@ -219,8 +244,12 @@ void main() {
 	float maxGammaPeak = hdrOut ? max(ubo.hdrParams.z, 1.0) : 1.0;
 	bool isDlaa = (ubo.jitterParams.z > 0.5 && ubo.jitterParams.z < 1.5);
 
+	bool linearLight = (flags & VK_FLAG_LINEAR_LIGHT) != 0u;
+	bool dlssRr = (flags & VK_FLAG_DLSS_RR_ACTIVE) != 0u;
+	if (linearLight)
+		pixelBloom = textureLod(uBloom, uv, 0.0).rgb;
 	vec3 hdrC = textureLod(uHdrIn, uv, 0.0).rgb;
-	vec3 c = hdrOut ? ToneMapBAR_HDR(hdrC, maxGammaPeak) : ToneMapBAR(hdrC);
+	vec3 c = SampleDisplayColor(uv, hdrOut, maxGammaPeak);
 	bool fxaa = !dlssOn && (flags & VK_FLAG_SKIP_FXAA) == 0u;
 	bool sharpen = !widgetSharpens && (dlssOn || fxaa); // BAR's gfx_cas.lua does it otherwise
 
@@ -233,7 +262,7 @@ void main() {
 		if (fxaa)
 			finalRgb = clamp(ApplyFXAA(uv, invRes, c, nU, nD, nL, nR, hdrOut, maxGammaPeak), vec3(0.0), vec3(maxGammaPeak));
 		if (sharpen) {
-			float strength = !dlssOn ? 0.72 : (isDlaa ? 0.58 : (ngxDlss ? 0.78 : 0.80));
+			float strength = (linearLight && dlssRr) ? 0.35 : !dlssOn ? 0.72 : (isDlaa ? 0.58 : (ngxDlss ? 0.78 : 0.80));
 			finalRgb = ApplyRCAS(finalRgb, nU, nD, nL, nR, strength, maxGammaPeak);
 		}
 	}
@@ -241,6 +270,8 @@ void main() {
 	if (hdrOut) {
 		imageStore(uOutHdrDisplay, px, vec4(clamp(finalRgb, vec3(0.0), vec3(maxGammaPeak)), 1.0));
 	} else {
+		if (linearLight) // against bands in dark gradients
+			finalRgb += (fract(52.9829189 * fract(dot(vec2(px), vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
 		imageStore(uOutDisplay, px, vec4(clamp(finalRgb, vec3(0.0), vec3(1.0)), 1.0));
 	}
 	if (zeroGl)

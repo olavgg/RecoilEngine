@@ -5,16 +5,15 @@
 /*-------------------------------------------------------------------------
  *
  * vk_rtx_svgf_composite.comp
- *	  Final lighting composite for SVGF-denoised quality path tracing and
- *	  DLSS Ray Reconstruction (DLSS-RR).
+ *	  Final lighting composite of the fast path tracing mode for DLSS Ray
+ *	  Reconstruction (DLSS-RR). See vk_rtx_quality_composite.comp for the
+ *	  quality mode.
  *
- * Combines denoised indirect diffuse GI, denoised GGX specular reflections,
- * soft sun visibility, direct sun PBR shading, unblurred dynamic lights and
- * emissive surfaces, and distance fog into uFinalHdrOut.
- *
- * When DLSS-RR is active (passIdx 4 or 5), this shader also writes the
- * auxiliary guide buffers DLSS-RR expects: diffuse albedo, specular albedo
- * (EnvBRDFApprox2), world normal + roughness, and specular hit distance.
+ * Combines indirect diffuse GI, sun visibility, direct sun PBR shading,
+ * reflections, dynamic lights, emissive surfaces and distance fog into
+ * uFinalHdrOut, and writes the guide buffers DLSS-RR expects: diffuse albedo,
+ * specular albedo (EnvBRDFApprox2), world normal + roughness, and specular
+ * hit distance.
  *
  *-------------------------------------------------------------------------
  */
@@ -23,24 +22,15 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(push_constant) uniform SvgfPC {
-	int stepSize;
-	int passIdx;
-	int pad0;
-	int pad1;
-} pc;
-
 layout(set = 1, binding = 0) uniform FrameUBOBinding { FrameUBOData ubo; };
-layout(set = 1, binding = 1) uniform sampler2D uDiffIn;    // SVGF denoised diffuse GI (.rgb) + soft sunVis (.a)
-layout(set = 1, binding = 2) uniform sampler2D uSpecIn;    // SVGF denoised GGX specular reflections (.rgb)
-layout(set = 1, binding = 3) uniform sampler2D uMomentsIn;
+layout(set = 1, binding = 1) uniform sampler2D uDiffIn;    // diffuse GI (.rgb) + sunVis (.a)
 layout(set = 1, binding = 4) uniform sampler2D uGNormal;
 layout(set = 1, binding = 5) uniform sampler2D uGAlbedo;
 layout(set = 1, binding = 6) uniform sampler2D uGDepth;
-layout(set = 1, binding = 7) uniform sampler2D uDirectIn;  // unblurred RIS dynamic lights + exact emissive (or water RT)
+layout(set = 1, binding = 7) uniform sampler2D uDirectIn;  // dynamic lights + reflections + emissive or water (.rgb), specular hit distance (.a)
 layout(set = 1, binding = 8,  rgba16f) writeonly uniform image2D uFinalHdrOut;
-layout(set = 1, binding = 9,  rgba16f) writeonly uniform image2D uPrevNormalDepthOut;
-layout(set = 1, binding = 10, rgba16f) writeonly uniform image2D uUnusedOut;
+layout(set = 1, binding = 9,  rgba16f) writeonly uniform image2D uRrDiffuseAlbedoOut;
+layout(set = 1, binding = 10, rgba16f) writeonly uniform image2D uRrSpecularAlbedoOut;
 layout(set = 1, binding = 11, rgba16f) writeonly uniform image2D uRrNormalRoughOut;
 layout(set = 1, binding = 12, r16f)    writeonly uniform image2D uRrSpecHitDistOut;
 
@@ -94,11 +84,11 @@ vec3 CustomTM(vec3 x) {
 	return (x * (4.75 * x + 0.75)) / (x * (3.5 * x + 0.85) + 1.0);
 }
 
-// Final Quality Path Tracing Physical Compositor:
-//  - Re-modulates SVGF-denoised demodulated diffuse GI by full-resolution unblurred albedo
-//  - Adds SVGF-denoised multi-bounce VNDF GGX specular reflections
-//  - Adds razor-sharp unblurred direct sun, RIS dynamic explosion/laser lights, and exact emissive
-//  - Saves current world normal + depth for next frame's exact geometric disocclusion rejection!
+vec3 ToneMapModel(vec3 color) {
+	vec3 hdrExtra = ((ubo.featureFlags.x & VK_FLAG_HDR_OUTPUT) != 0u) ? max(color - vec3(0.85), vec3(0.0)) * 0.55 : vec3(0.0);
+	return (CustomTM(max(color, vec3(0.0))) + hdrExtra) * 1.48;
+}
+
 void main() {
 	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 res = ivec2(ubo.renderParams.xy);
@@ -109,13 +99,7 @@ void main() {
 	float depthCenter = texelFetch(uGDepth, px, 0).r;
 	vec4 directIn = texelFetch(uDirectIn, px, 0);
 
-	// Save current world normal + depth for next frame's geometric disocclusion rejection (passIdx == 3 only)
-	bool rrMode = (pc.passIdx == 4 || pc.passIdx == 5);
-	bool isFastRr = (pc.passIdx == 5);
 	vec3 savedN = (dot(nrmCenter.xyz, nrmCenter.xyz) > 0.01) ? normalize(nrmCenter.xyz) : vec3(0.0);
-	if (!rrMode) {
-		imageStore(uPrevNormalDepthOut, px, vec4(savedN, depthCenter));
-	}
 
 	// Sky, under-construction wireframe holograms, and ray-traced water pass straight through!
 	if (depthCenter >= 0.99999 || dot(nrmCenter.xyz, nrmCenter.xyz) < 0.01 || nrmCenter.w > 1.5 || nrmCenter.w < -2.5) {
@@ -130,32 +114,26 @@ void main() {
 		if (any(isnan(outCol)) || any(isinf(outCol)))
 			outCol = vec3(0.0);
 		imageStore(uFinalHdrOut, px, vec4(clamp(outCol, vec3(0.0), vec3(64.0)), 1.0));
-		if (rrMode) {
-			bool isSky = (depthCenter >= 0.99999 || dot(nrmCenter.xyz, nrmCenter.xyz) < 0.01);
-			if (isSky) {
-				imageStore(uPrevNormalDepthOut, px, vec4(0.5, 0.5, 0.5, 1.0));
-				imageStore(uUnusedOut, px, vec4(0.0));
-				imageStore(uRrNormalRoughOut, px, vec4(0.0));
-				imageStore(uRrSpecHitDistOut, px, vec4(65504.0, 0.0, 0.0, 0.0));
-			} else if (nrmCenter.w < -2.5) {
-				vec3 wpW = ReconstructWorldPos(uv, depthCenter, ubo.invViewProj);
-				float novW = clamp(dot(savedN, normalize(ubo.cameraPos.xyz - wpW)), 1e-4, 1.0);
-				float hitDistW = isFastRr ? directIn.a : texelFetch(uSpecIn, px, 0).a;
-				imageStore(uPrevNormalDepthOut, px, vec4(ubo.waterBaseColor.rgb, 1.0));
-				imageStore(uUnusedOut, px, vec4(EnvBRDFApprox2(vec3(0.02), 0.04 * 0.04, novW), 1.0));
-				imageStore(uRrNormalRoughOut, px, vec4(savedN, 0.04));
-				imageStore(uRrSpecHitDistOut, px, vec4(clamp(hitDistW > 0.0 ? hitDistW : 65504.0, 0.0, 65504.0), 0.0, 0.0, 0.0));
-			} else {
-				vec4 arH = texelFetch(uGAlbedo, px, 0);
-				float rH = clamp(arH.a, 0.06, 0.96);
-				vec3 wpH = ReconstructWorldPos(uv, depthCenter, ubo.invViewProj);
-				float novH = clamp(dot(savedN, normalize(ubo.cameraPos.xyz - wpH)), 1e-4, 1.0);
-				float hitDistH = isFastRr ? directIn.a : texelFetch(uSpecIn, px, 0).a;
-				imageStore(uPrevNormalDepthOut, px, vec4(clamp(max(arH.rgb, outCol), vec3(0.08), vec3(1.0)), 1.0));
-				imageStore(uUnusedOut, px, vec4(0.0));
-				imageStore(uRrNormalRoughOut, px, vec4(savedN, rH));
-				imageStore(uRrSpecHitDistOut, px, vec4(65504.0, 0.0, 0.0, 0.0));
-			}
+		bool isSky = (depthCenter >= 0.99999 || dot(nrmCenter.xyz, nrmCenter.xyz) < 0.01);
+		if (isSky) {
+			imageStore(uRrDiffuseAlbedoOut, px, vec4(0.5, 0.5, 0.5, 1.0));
+			imageStore(uRrSpecularAlbedoOut, px, vec4(0.0));
+			imageStore(uRrNormalRoughOut, px, vec4(0.0));
+			imageStore(uRrSpecHitDistOut, px, vec4(65504.0, 0.0, 0.0, 0.0));
+		} else if (nrmCenter.w < -2.5) {
+			vec3 wpW = ReconstructWorldPos(uv, depthCenter, ubo.invViewProj);
+			float novW = clamp(dot(savedN, normalize(ubo.cameraPos.xyz - wpW)), 1e-4, 1.0);
+			imageStore(uRrDiffuseAlbedoOut, px, vec4(ubo.waterBaseColor.rgb, 1.0));
+			imageStore(uRrSpecularAlbedoOut, px, vec4(EnvBRDFApprox2(vec3(0.02), 0.04 * 0.04, novW), 1.0));
+			imageStore(uRrNormalRoughOut, px, vec4(savedN, 0.04));
+			imageStore(uRrSpecHitDistOut, px, vec4(clamp(directIn.a > 0.0 ? directIn.a : 65504.0, 0.0, 65504.0), 0.0, 0.0, 0.0));
+		} else {
+			vec4 arH = texelFetch(uGAlbedo, px, 0);
+			float rH = clamp(arH.a, 0.06, 0.96);
+			imageStore(uRrDiffuseAlbedoOut, px, vec4(clamp(max(arH.rgb, outCol), vec3(0.08), vec3(1.0)), 1.0));
+			imageStore(uRrSpecularAlbedoOut, px, vec4(0.0));
+			imageStore(uRrNormalRoughOut, px, vec4(savedN, rH));
+			imageStore(uRrSpecHitDistOut, px, vec4(65504.0, 0.0, 0.0, 0.0));
 		}
 		return;
 	}
@@ -168,9 +146,6 @@ void main() {
 	vec4 diffVis = texelFetch(uDiffIn, px, 0);
 	vec3 indirectDiffGI = max(diffVis.rgb, vec3(0.0));
 	float sunVis = clamp(diffVis.a, 0.0, 1.0);
-	vec4 specSample = isFastRr ? vec4(0.0, 0.0, 0.0, directIn.a) : texelFetch(uSpecIn, px, 0);
-	vec3 specRefl = isFastRr ? vec3(0.0) : max(specSample.rgb, vec3(0.0));
-	float hitDist = specSample.a;
 	vec3 unblurredDirect = max(directIn.rgb, vec3(0.0));
 
 	vec3 wp = ReconstructWorldPos(uv, depthCenter, ubo.invViewProj);
@@ -182,14 +157,9 @@ void main() {
 	float NdotH = clamp(dot(nC, H), 0.0, 1.0);
 	float VdotH = clamp(dot(V, H), 0.0, 1.0);
 
-	bool isRl     = (ubo.featureFlags.x & VK_FLAG_RECOILLIGHTS) != 0u;
-	bool isRlHigh = (ubo.featureFlags.x & VK_FLAG_RECOILLIGHTS_HIGH) != 0u;
-	// Subtle cinematic daylight contrast when RecoilLights is active makes colored reactors, explosions & beams pop clearly!
-	float sunScale = 1.0;
-
 	vec3 finalHdr;
 	if (isModel) {
-		float metalness = clamp(nrmCenter.w, 0.05, 1.0);
+		float metalness = ModelMetalness(nrmCenter.w);
 		float roughness = clamp(albedoRough.a, 0.06, 0.96);
 		float roughness2 = roughness * roughness;
 		float roughness4 = roughness2 * roughness2;
@@ -200,7 +170,7 @@ void main() {
 		vec2 envBRDF = EnvBRDFApprox(NdotV, roughness);
 		vec3 energyComp = clamp(1.0 + F0 * (1.0 / max(envBRDF.x, 1e-4) - 1.0), vec3(1.0), vec3(2.0));
 		vec3 maxSun = mix(ubo.sunSpecularModel.rgb, ubo.sunDiffuseModel.rgb,
-			step(dot(ubo.sunSpecularModel.rgb, LUMA), dot(ubo.sunDiffuseModel.rgb, LUMA))) * sunScale;
+			step(dot(ubo.sunSpecularModel.rgb, LUMA), dot(ubo.sunDiffuseModel.rgb, LUMA)));
 
 		float shadowTerm = mix(1.0, sunVis, ubo.sunAmbientMap.a);
 		vec3 F = FresnelSchlick(F0, F90, VdotH);
@@ -214,30 +184,20 @@ void main() {
 		vec3 kD_ibl = (vec3(1.0) - F_ibl) * (1.0 - metalness);
 		vec3 iblDiff = kD_ibl * indirectDiffGI * albedo;
 
-		vec3 rawModel = iblDiff + specRefl + dirContrib + unblurredDirect;
-		vec3 hdrExtra = ((ubo.featureFlags.x & VK_FLAG_HDR_OUTPUT) != 0u)
-			? (max(rawModel - vec3(0.85), vec3(0.0)) * 0.55)
-			: vec3(0.0);
-		finalHdr = (CustomTM(max(rawModel, vec3(0.0))) + hdrExtra) * 1.48;
+		vec3 rawModel = iblDiff + dirContrib + unblurredDirect;
+		finalHdr = ToneMapModel(rawModel);
+		if (IsDarkAtNight(nrmCenter.w)) // but not in the light of lamps and explosions
+			finalHdr -= ToneMapModel(iblDiff + dirContrib) * (1.0 - ubo.linearAmbientModel.w);
 	} else {
 		float roughness = clamp(albedoRough.a, 0.15, 0.95);
 		float shadowTerm = mix(1.0, sunVis, ubo.sunDiffuseMap.a);
-		vec3 directSun = ubo.sunDiffuseMap.rgb * (NdotL * shadowTerm * SMF_INTENSITY_MULT * sunScale);
-		vec3 lit = albedo * (directSun + indirectDiffGI) + specRefl + unblurredDirect;
+		vec3 directSun = ubo.sunDiffuseMap.rgb * (NdotL * shadowTerm * SMF_INTENSITY_MULT);
+		vec3 lit = albedo * (directSun + indirectDiffGI) + unblurredDirect;
 
 		float specStr = clamp(1.0 - roughness, 0.0, 0.85);
 		if (specStr > 0.05) {
 			float specExp = mix(4.0, 48.0, specStr);
-			lit += max(ubo.sunSpecularMap.rgb, ubo.sunDiffuseMap.rgb * 0.42) * pow(max(NdotH, 0.001), specExp) * (specStr * 0.65 * shadowTerm * sunScale);
-		}
-		if (!rrMode) {
-			float knee = isRlHigh ? 1.45 : (isRl ? 1.25 : 0.95);
-			float litPeak = max(lit.r, max(lit.g, lit.b));
-			if (litPeak > knee) {
-				float excess = litPeak - knee;
-				float targetPeak = knee + excess / (1.0 + excess * 1.6);
-				lit *= (targetPeak / litPeak);
-			}
+			lit += max(ubo.sunSpecularMap.rgb, ubo.sunDiffuseMap.rgb * 0.42) * pow(max(NdotH, 0.001), specExp) * (specStr * 0.65 * shadowTerm);
 		}
 		finalHdr = lit;
 	}
@@ -250,15 +210,13 @@ void main() {
 
 	if (any(isnan(finalHdr)) || any(isinf(finalHdr)))
 		finalHdr = vec3(0.0);
-	imageStore(uFinalHdrOut, px, vec4(clamp(finalHdr, vec3(0.0), vec3(rrMode ? 32.0 : 64.0)), 1.0));
+	imageStore(uFinalHdrOut, px, vec4(clamp(finalHdr, vec3(0.0), vec3(32.0)), 1.0));
 
-	if (rrMode) {
-		float rrMetal = (isModel && nrmCenter.w <= 1.5) ? clamp(nrmCenter.w, 0.05, 1.0) : 0.0;
-		float rrRough = isModel ? clamp(albedoRough.a, 0.06, 0.96) : clamp(albedoRough.a, 0.15, 0.95);
-		vec3 rrF0 = mix(vec3(0.04), albedo, rrMetal);
-		imageStore(uPrevNormalDepthOut, px, vec4(albedo * (1.0 - rrMetal), 1.0));
-		imageStore(uUnusedOut, px, vec4(EnvBRDFApprox2(rrF0, rrRough * rrRough, NdotV), 1.0));
-		imageStore(uRrNormalRoughOut, px, vec4(savedN, rrRough));
-		imageStore(uRrSpecHitDistOut, px, vec4(clamp(hitDist, 0.0, 65504.0), 0.0, 0.0, 0.0));
-	}
+	float rrMetal = (isModel && nrmCenter.w <= 1.5) ? ModelMetalness(nrmCenter.w) : 0.0;
+	float rrRough = isModel ? clamp(albedoRough.a, 0.06, 0.96) : clamp(albedoRough.a, 0.15, 0.95);
+	vec3 rrF0 = mix(vec3(0.04), albedo, rrMetal);
+	imageStore(uRrDiffuseAlbedoOut, px, vec4(albedo * (1.0 - rrMetal), 1.0));
+	imageStore(uRrSpecularAlbedoOut, px, vec4(EnvBRDFApprox2(rrF0, rrRough * rrRough, NdotV), 1.0));
+	imageStore(uRrNormalRoughOut, px, vec4(savedN, rrRough));
+	imageStore(uRrSpecHitDistOut, px, vec4(clamp(directIn.a, 0.0, 65504.0), 0.0, 0.0, 0.0));
 }

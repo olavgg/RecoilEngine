@@ -124,7 +124,7 @@ void main() {
 
 		if (isModel) {
 			// Exact BAR cus_gl4 Cook-Torrance PBR (gamma = 1.0, CustomTM * 1.5!) + real 3-bounce RT GI + RT refl + RecoilLights!
-			float metalness = clamp(nrmCenter.w, 0.05, 1.0);
+			float metalness = ModelMetalness(nrmCenter.w);
 			float roughness = clamp(albedoRough.a, 0.08, 0.96);
 			float roughness2 = roughness * roughness;
 			float roughness4 = roughness2 * roughness2;
@@ -151,6 +151,8 @@ void main() {
 
 			vec3 rawModel = iblDiff + dirContrib + unblurredSpecDyn;
 			finalHdr = CustomTM(max(rawModel, vec3(0.0))) * 1.48;
+			if (IsDarkAtNight(nrmCenter.w)) // but not in the light of lamps and explosions
+				finalHdr -= CustomTM(max(iblDiff + dirContrib, vec3(0.0))) * (1.48 * (1.0 - ubo.linearAmbientModel.w));
 		} else {
 			// Crisp full-res terrain: exact SMFFragProg per-pixel NdotL + RT soft shadows + 3-bounce GI + RecoilLights!
 			float roughness = clamp(albedoRough.a, 0.15, 0.95);

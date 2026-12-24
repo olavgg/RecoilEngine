@@ -57,9 +57,14 @@ bool CreateBuffer(
 		| VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
 	const bool preferVram = ctx.hasHostVisibleVram && (usage & GPU_READ_USAGE) != 0 && (memProps & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
 
+	// Only the CPU reads what the GPU can do nothing but copy into; without the CPU cache each such read is about a
+	// hundred times slower
+	const bool cpuReads = usage == VK_BUFFER_USAGE_TRANSFER_DST_BIT && (memProps & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+
 	uint32_t memType = 0;
 	uint32_t vramType = 0;
-	if (!ctx.FindMemoryType(memReq.memoryTypeBits, memProps, memType)) {
+	if (!(cpuReads && ctx.FindMemoryType(memReq.memoryTypeBits, memProps | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, memType))
+		&& !ctx.FindMemoryType(memReq.memoryTypeBits, memProps, memType)) {
 		ctx.fn.vkDestroyBuffer(ctx.device, outBuf.buffer, nullptr);
 		outBuf = {};
 		return false;

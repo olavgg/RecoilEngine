@@ -16,12 +16,13 @@
  *	  4. Pass 3 (Ray Tracing / Water): optional hardware RT shadows, GI, or
  *		 multi-bounce path tracing + SVGF denoising, followed by water.
  *	  5. Pass 3.5 (Transparent World): under-construction building holograms
- *		 (modelBuildPipe, alpha-blended, after lighting), particles,
- *		 ground flashes (dimmed under PT so RT blast shadows stay crisp), and
- *		 nano-spray.
+ *		 (modelBuildPipe, alpha-blended, after lighting), particles and
+ *		 nano-spray, and the layer of the ground flashes.
  *	  6. Pass 4 (Upscale & Post): DLSS SR/RR or built-in TAAU/post-process
  *		 writes the final world image (SDR RGBA8 or HDR FP16).
- *	  7. PresentSwapchain(): records offscreen FBO passes, 3D world overlays,
+ *	  7. PresentSwapchain(): records offscreen FBO passes, 3D world overlays
+ *		 (the ground flashes come after the widgets' scorch marks; with
+ *		 overlaysInScene both are drawn between the ground and the units),
  *		 building placement ghosts, and 2D HUD (in HDR mode, 2D UI renders into
  *		 a dedicated RGBA8_UNORM presentUiImgs layer and is composited with
  *		 exact piecewise sRGB EOTF in vk_hdr_present.frag), then presents.
@@ -52,6 +53,7 @@ CONFIG(bool, VulkanFrameGen).defaultValue(false).description("Enable Vulkan 2x m
 CONFIG(int,  VulkanNeuralTextures).defaultValue(0).minimumValue(0).maximumValue(3).description("Vulkan Neural Textures: 0=Off, 1=Balanced (~4x VRAM), 2=High Compression (~12x VRAM), 3=Super-Detail (Neural 2x Detail Enhance)");
 CONFIG(bool, VulkanHDR).defaultValue(false).description("Enable native Vulkan HDR swapchain output (HDR10 ST.2084 / extended linear scRGB)");
 CONFIG(int,  VulkanHDRPeakNits).defaultValue(1000).minimumValue(300).maximumValue(4000).description("HDR peak display brightness in nits (300..4000)");
+CONFIG(float, VulkanFeatureBrightness).defaultValue(1.0f).minimumValue(0.0f).description("How much of their brightness trees and rocks keep. Set by the game when night falls, not meant to be saved.");
 CONFIG(int,  VulkanHDRUINits).defaultValue(250).minimumValue(80).maximumValue(1000).description("HDR SDR/UI paper-white brightness in nits (80..1000)");
 
 CVkRenderer vkRenderer;
@@ -79,15 +81,20 @@ void CVkRenderer::NotifyTransformsChanged() {}
 void CVkRenderer::NotifyHeightMapChanged() {}
 void CVkRenderer::NotifyHeightMapChanged(int, int, int, int) {}
 void CVkRenderer::NotifyMapSquareTextureChanged(int, int, unsigned int) {}
+void CVkRenderer::NotifyMapShadingTextureChanged() {}
 void CVkRenderer::NotifySunOrShadingChanged() {}
 bool CVkRenderer::RenderWorld() { return false; }
 bool CVkRenderer::HandlesShadows() const { return false; }
 void CVkRenderer::NotifyWidgetSharpening() {}
 void CVkRenderer::NotifySceneDepthUse() {}
 void CVkRenderer::NotifyMapDepthUse() {}
+void CVkRenderer::NotifyModelDepthUse() {}
 bool CVkRenderer::HasWidgetGbuffer() const { return false; }
 bool CVkRenderer::WillHaveWidgetGbuffer() const { return false; }
 void CVkRenderer::NotifyWidgetGbufferUse(uint32_t) {}
+bool CVkRenderer::WillPathTraceQuality() const { return false; }
+void CVkRenderer::QueueWidgetLights(const WidgetLightGroup&, const WidgetLight*) {}
+void CVkRenderer::QueueFire(float, const FireParticle*, uint32_t) {}
 bool CVkRenderer::IsPresentTargetHdr() const { return false; }
 
 #else
@@ -112,6 +119,7 @@ bool CVkRenderer::IsPresentTargetHdr() const { return false; }
 #include "Rendering/Env/MapRendering.h"
 #include "Rendering/Env/NanoParticles/NanoParticleConfig.h"
 #include "Rendering/Env/NanoParticles/NanoParticleRenderer.h"
+#include "Rendering/Env/Particles/Classes/SimpleParticleSystem.h"
 #include "Rendering/Env/Particles/ProjectileDrawer.h"
 #include "Rendering/Env/SkyLight.h"
 #include "Rendering/Env/SunLighting.h"
@@ -479,8 +487,10 @@ void CVkRenderer::Init()
 		hdrConfig            = configHandler->GetBool("VulkanHDR");
 		hdrPeakNitsConfig    = static_cast<float>(std::clamp(configHandler->GetInt("VulkanHDRPeakNits"), 300, 4000));
 		hdrUiNitsConfig      = static_cast<float>(std::clamp(configHandler->GetInt("VulkanHDRUINits"), 80, 1000));
+		featureBrightnessConfig = configHandler->GetFloat("VulkanFeatureBrightness");
 
 		configHandler->NotifyOnChange(this, {
+			"VulkanFeatureBrightness",
 			"VulkanRenderer",
 			"VulkanQuality",
 			"VulkanRTXShadows",
@@ -629,7 +639,7 @@ bool CVkRenderer::EnsurePresentTarget(uint32_t w, uint32_t h)
 		}
 	}
 	if (!CreateImage2D(ctx, { w, h }, wantHdrTarget ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM,
-			VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, coveredOverlayImg, false, 1)) {
+			VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, coveredOverlayImg, false, 1)) {
 		cleanupPresent();
 		return false;
 	}
@@ -758,13 +768,49 @@ enum DepthResolveFlags : uint32_t {
 	DEPTH_RESOLVE_FLIP_Y      = 8u,
 	DEPTH_RESOLVE_REUSE       = 16u,
 	DEPTH_RESOLVE_PARTICLES   = 32u,
+	DEPTH_RESOLVE_SCENE_BEHIND = 64u,
+	DEPTH_RESOLVE_GRASS       = 128u,
+	DEPTH_RESOLVE_ONLY_MODELS = 256u,
 };
 struct DepthResolvePC {
 	float reprojection[16];
 	uint32_t flags;
 };
 
+struct LightGlowPC {
+	int32_t viewOffset[2];
+	uint32_t isGenerated;
+	uint32_t hasParticles;
+	uint32_t hasFlashes;
+};
+
 } // namespace
+
+// The light of the sun and the sky for vk_linear_light.glsl. They come out such that level ground, in the sun as well as
+// in a shadow, gets the same brightness as from the colours that OpenGL adds up without linearizing them.
+static void SetLinearLight(VkFrameUBO& ubo)
+{
+	constexpr float GAMMA = 2.2f;
+	constexpr float TERRAIN_SCALE = 210.0f / 255.0f; // SMF_INTENSITY_MULT
+	constexpr float MODEL_SCALE = 1.4f;              // MODEL_LIGHT_GAIN in vk_linear_light.glsl, gamma encoded
+	const float sunHeight = std::max(ubo.sunDir[1], 0.25f);
+
+	const auto convert = [&](const float* sun, const float* ambient, float shadowDensity, float scale, float* linearSun, float* linearAmbient) {
+		for (int i = 0; i < 3; ++i) {
+			const float sunlit = scale * (ambient[i] + sun[i] * sunHeight);
+			// Half of what OpenGL lets through its shadows is taken for light from the sky
+			const float shadowed = scale * (ambient[i] + 0.5f * sun[i] * sunHeight * (1.0f - std::clamp(shadowDensity, 0.0f, 1.0f)));
+			linearAmbient[i] = std::pow(std::max(shadowed, 0.0f), GAMMA);
+			linearSun[i] = std::max(std::pow(std::max(sunlit, 0.0f), GAMMA) - linearAmbient[i], 0.0f) / sunHeight;
+		}
+	};
+	const auto luma = [](const float* color) { return color[0] * 0.2126f + color[1] * 0.7152f + color[2] * 0.0722f; };
+	const float* modelSun = (luma(ubo.sunSpecularModel) > luma(ubo.sunDiffuseModel)) ? ubo.sunSpecularModel : ubo.sunDiffuseModel; // see vk_model.frag
+	convert(ubo.sunDiffuseMap, ubo.sunAmbientMap, ubo.sunDiffuseMap[3], TERRAIN_SCALE, ubo.linearSunMap, ubo.linearAmbientMap);
+	convert(modelSun, ubo.sunAmbientModel, ubo.sunAmbientMap[3], MODEL_SCALE, ubo.linearSunModel, ubo.linearAmbientModel);
+	// The eye adapts to a bright day
+	ubo.linearSunMap[3] = std::clamp(0.2f / std::max(luma(ubo.linearAmbientMap) + luma(ubo.linearSunMap) * sunHeight, 1e-3f), 0.25f, 1.0f);
+}
 
 // OpenGL's framebuffer, which clamps whatever is drawn into it, unless something needs the range beyond
 static constexpr VkFormat GetSceneColorFormat(bool needsHighRange)
@@ -786,7 +832,7 @@ VkFormat CVkRenderer::GetParticleLayerFormat() const
 void CVkRenderer::DrawDepthResolve(VkCommandBuffer cb, uint32_t fi, VkPipeline pipe, uint32_t flags)
 {
 	DepthResolvePC pc{};
-	pc.flags = flags & DEPTH_RESOLVE_PARTICLES;
+	pc.flags = flags & (DEPTH_RESOLVE_PARTICLES | DEPTH_RESOLVE_SCENE_BEHIND);
 	if (lastFrameWasGenerated) {
 		CMatrix44f renderedVp;
 		std::memcpy(&renderedVp.m[0], prevViewProjMat, sizeof(prevViewProjMat));
@@ -846,7 +892,7 @@ void CVkRenderer::RecordSmokeShadow(VkCommandBuffer cb, uint32_t fi, const VkDes
 		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 }
 
-// Fills an image behind $map_gbuffer_zvaltex or $model_gbuffer_zvaltex
+// Fills an image behind $map_gbuffer_zvaltex, $model_gbuffer_zvaltex or a copy of the depth buffer
 void CVkRenderer::ResolveWidgetDepth(VkCommandBuffer cb, uint32_t fi, const VkImageObj& img, VkPipeline pipe, uint32_t flags)
 {
 	if (img.view == VK_NULL_HANDLE || pipe == VK_NULL_HANDLE)
@@ -889,11 +935,14 @@ void CVkRenderer::RunGL4DepthResolve(VkCommandBuffer cb, uint32_t fi)
 	ResolveWidgetDepth(cb, fi, gl4DepthCopyImg, gl4DepthResolvePipe, 0u);
 	if (frameCounter - mapDepthUseFrame <= 2u)
 		ResolveWidgetDepth(cb, fi, gl4MapDepthImg, gl4MapDepthResolvePipe, DEPTH_RESOLVE_REUSE);
+	if (frameCounter - modelDepthUseFrame <= 2u)
+		ResolveWidgetDepth(cb, fi, gl4ModelDepthImg, gl4ModelDepthResolvePipe, DEPTH_RESOLVE_REUSE);
 }
 
 void CVkRenderer::NotifyWidgetSharpening() { widgetSharpenFrame = frameCounter; }
 void CVkRenderer::NotifySceneDepthUse() { sceneDepthUseFrame = frameCounter; }
 void CVkRenderer::NotifyMapDepthUse() { mapDepthUseFrame = frameCounter; }
+void CVkRenderer::NotifyModelDepthUse() { (overlay.inGroundPhase ? mapDepthUseFrame : modelDepthUseFrame) = frameCounter; } // see GetGL4ModelDepthView()
 void CVkRenderer::NotifyWidgetGbufferUse(uint32_t output) { widgetGbufferUseFrame[output] = frameCounter; }
 bool CVkRenderer::IsPresentTargetHdr() const { return presentHdrAllocated; }
 
@@ -906,6 +955,23 @@ bool CVkRenderer::WillHaveWidgetGbuffer() const
 {
 	const int quality = std::clamp(configHandler->GetInt("VulkanQuality"), 0, 3);
 	return configHandler->GetInt("VulkanRTXPathTracing") <= 0 || !rt.supported || !GetQualityProfile(quality).allowExtraEffects;
+}
+
+bool CVkRenderer::WillPathTraceQuality() const
+{
+	return !WillHaveWidgetGbuffer() && configHandler->GetInt("VulkanRTXPathTracing") >= 2;
+}
+
+void CVkRenderer::QueueWidgetLights(const WidgetLightGroup& group, const WidgetLight* lights)
+{
+	if (widgetLightsFrame != globalRendering->drawFrame) {
+		widgetLightsFrame = globalRendering->drawFrame;
+		widgetLightsSimFrame = gs->frameNum;
+		widgetLights.clear();
+		widgetLightGroups.clear();
+	}
+	widgetLights.insert(widgetLights.end(), lights, lights + group.count);
+	widgetLightGroups.push_back(group);
 }
 
 bool CVkRenderer::CreateWidgetGbufferPipeline(uint32_t outputs)
@@ -929,10 +995,11 @@ bool CVkRenderer::CreateWidgetGbufferPipeline(uint32_t outputs)
 		VkPipelineMultisampleStateCreateInfo msState{ VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
 		msState.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
 
-		const VkBool32 writeDepth = (outputs >> WIDGET_GBUFFER_COUNT) & 1u;
-		const VkSpecializationMapEntry writeDepthEntry{ 0u, 0u, sizeof(writeDepth) };
-		const VkSpecializationInfo writeDepthSpec{ 1u, &writeDepthEntry, sizeof(writeDepth), &writeDepth };
-		stages[1].pSpecializationInfo = &writeDepthSpec;
+		const uint32_t depthOutput = outputs >> WIDGET_GBUFFER_COUNT;
+		const VkBool32 writeDepth = (depthOutput != 0u) ? VK_TRUE : VK_FALSE;
+		const VkSpecializationMapEntry depthOutputEntry{ 0u, 0u, sizeof(depthOutput) };
+		const VkSpecializationInfo depthOutputSpec{ 1u, &depthOutputEntry, sizeof(depthOutput), &depthOutput };
+		stages[1].pSpecializationInfo = &depthOutputSpec;
 		VkPipelineDepthStencilStateCreateInfo ds{ VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
 		ds.depthTestEnable = writeDepth; ds.depthWriteEnable = writeDepth; ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
 
@@ -965,8 +1032,9 @@ bool CVkRenderer::CreateWidgetGbufferPipeline(uint32_t outputs)
 	return widgetGbufferPipes[outputs] != VK_NULL_HANDLE;
 }
 
-// Runs right after the opaque pass, with its colour attachments still in that layout. The bit after those of
-// WidgetGbufferOutput stands for gl4DepthCopyImg, which needs gl4MapDepthImg and gDepth in the read-only layout.
+// Runs right after the opaque pass, with its colour attachments still in that layout. The bits after those of
+// WidgetGbufferOutput stand for gl4DepthCopyImg and gl4ModelDepthImg, of which one pass can only fill one. They need
+// gDepth in the read-only layout, and gl4DepthCopyImg also gl4MapDepthImg.
 void CVkRenderer::RunWidgetGbufferPass(VkCommandBuffer cb, uint32_t fi, uint32_t outputs)
 {
 	if (widgetGbufferPipes[outputs] == VK_NULL_HANDLE && !CreateWidgetGbufferPipeline(outputs))
@@ -976,7 +1044,8 @@ void CVkRenderer::RunWidgetGbufferPass(VkCommandBuffer cb, uint32_t fi, uint32_t
 	constexpr VkImageLayout readLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	constexpr VkPipelineStageFlags2 attStage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
 	constexpr VkPipelineStageFlags2 readStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-	const bool writeDepth = ((outputs >> WIDGET_GBUFFER_COUNT) & 1u) != 0u;
+	const bool writeDepth = (outputs >> WIDGET_GBUFFER_COUNT) != 0u;
+	const VkImageObj& depthImg = ((outputs >> WIDGET_GBUFFER_COUNT) == 2u) ? gl4ModelDepthImg : gl4DepthCopyImg;
 	VkImageMemoryBarrier2 bars[3u + WIDGET_GBUFFER_COUNT + 1u]{};
 	uint32_t numBars = 0u;
 	const auto addBarrier = [&](VkImage img, VkImageLayout from, VkImageLayout to, bool toRead, VkAccessFlags2 attAccess) {
@@ -1016,7 +1085,7 @@ void CVkRenderer::RunWidgetGbufferPass(VkCommandBuffer cb, uint32_t fi, uint32_t
 	const auto addDepthBarrier = [&](VkImageLayout from, VkImageLayout to, bool toRead) {
 		constexpr VkPipelineStageFlags2 testStages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
 		constexpr VkAccessFlags2 testAccess = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-		addBarrier(gl4DepthCopyImg.image, from, to, toRead, testAccess);
+		addBarrier(depthImg.image, from, to, toRead, testAccess);
 		VkImageMemoryBarrier2& b = bars[numBars - 1u];
 		(toRead ? b.srcStageMask : b.dstStageMask) = testStages;
 		b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -1024,7 +1093,7 @@ void CVkRenderer::RunWidgetGbufferPass(VkCommandBuffer cb, uint32_t fi, uint32_t
 	VkRenderingAttachmentInfo depthAtt{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
 	if (writeDepth) {
 		addDepthBarrier(VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, false);
-		depthAtt.imageView = gl4DepthCopyImg.view;
+		depthAtt.imageView = depthImg.view;
 		depthAtt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
 		depthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 		depthAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -1082,7 +1151,7 @@ void CVkRenderer::RunDepthResolve(
 	VkCommandBuffer cb,
 	uint32_t fi,
 	const VkImageObj& curPresentImg,
-	uint32_t occludeModels,
+	VkPipeline pipe,
 	bool firstPass
 )
 {
@@ -1131,7 +1200,7 @@ void CVkRenderer::RunDepthResolve(
 
 	ctx.fn.vkCmdBeginRendering(cb, &drRend);
 	SetWorldViewport(cb, curPresentImg.extent);
-	DrawDepthResolve(cb, fi, (occludeModels != 0u) ? depthResolveOccluderPipe : depthResolvePipe, DEPTH_RESOLVE_REUSE);
+	DrawDepthResolve(cb, fi, pipe, DEPTH_RESOLVE_REUSE);
 	ctx.fn.vkCmdEndRendering(cb);
 	ctx.TransitionImage(cb, screenDepthStencilImg.image,
 		VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
@@ -1173,7 +1242,7 @@ void CVkRenderer::CopyPresentImage(VkCommandBuffer cb, const VkImageObj& present
 		VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
 	ctx.TransitionImage(cb, dst.image, VK_IMAGE_ASPECT_COLOR_BIT,
 		VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
+		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
 		VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
 	for (const VkRect2D& area : areas) {
 		VkImageBlit blit{};
@@ -1191,7 +1260,7 @@ void CVkRenderer::CopyPresentImage(VkCommandBuffer cb, const VkImageObj& present
 	ctx.TransitionImage(cb, dst.image, VK_IMAGE_ASPECT_COLOR_BIT,
 		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
 		VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 	ctx.TransitionImage(cb, presentImg.image, VK_IMAGE_ASPECT_COLOR_BIT,
 		VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 		VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
@@ -1524,17 +1593,25 @@ void CVkRenderer::UpdateCoveredOverlayAreas(VkExtent2D targetExtent, bool drewWa
 
 void CVkRenderer::BeginCoveredOverlays(VkCommandBuffer cb, const VkImageObj& curPresentImg)
 {
-	if (coveredOverlayPending || didPostUnitThisFrame || coveredOverlayPipes[frameHdrActive ? 1 : 0] == VK_NULL_HANDLE)
+	if (coveredOverlayPending || didPostUnitThisFrame)
+		return;
+	if (coveredOverlayImg.extent.width != curPresentImg.extent.width || coveredOverlayImg.extent.height != curPresentImg.extent.height)
+		return;
+	if (hasLightGlow && !lightGlowPending) {
+		const VkRect2D wholeImage{ { 0, 0 }, curPresentImg.extent };
+		CopyPresentImage(cb, curPresentImg, coveredOverlayImg, { &wholeImage, 1u });
+		lightGlowPending = true;
+	}
+	if (coveredOverlayPipes[frameHdrActive ? 1 : 0] == VK_NULL_HANDLE)
 		return;
 	const bool drewWater = globalRendering->drawWater && readMap->HasVisibleWater();
 	if ((!drewWater && !particlesDrawnLastRender) || !overlay.HasPreUnitDraws())
 		return;
-	if (coveredOverlayImg.extent.width != curPresentImg.extent.width || coveredOverlayImg.extent.height != curPresentImg.extent.height)
-		return;
 	UpdateCoveredOverlayAreas(curPresentImg.extent, drewWater);
 	if (numCoveredOverlayAreas == 0u)
 		return;
-	CopyPresentImage(cb, curPresentImg, coveredOverlayImg, { coveredOverlayAreas.data(), numCoveredOverlayAreas });
+	if (!lightGlowPending)
+		CopyPresentImage(cb, curPresentImg, coveredOverlayImg, { coveredOverlayAreas.data(), numCoveredOverlayAreas });
 	coveredOverlayPending = true;
 }
 
@@ -1577,6 +1654,50 @@ void CVkRenderer::FinishCoveredOverlays(VkCommandBuffer cb, uint32_t fi, const V
 	ctx.fn.vkCmdEndRendering(cb);
 }
 
+// The ground flashes come after the game's scorch marks, which are drawn over the finished image, and before the grass
+void CVkRenderer::RecordFlashLayer(VkCommandBuffer cb, uint32_t fi, const VkImageObj& curPresentImg)
+{
+	constexpr VkPipelineStageFlags2 readStages = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+	constexpr VkPipelineStageFlags2 colorStage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+	constexpr VkAccessFlags2 colorAccess = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+	constexpr VkImageLayout colorLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	constexpr VkImageLayout readLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	const auto addFlashes = [&](const VkImageObj& target) {
+		VkRenderingAttachmentInfo colorAtt{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+		colorAtt.imageView = target.view;
+		colorAtt.imageLayout = colorLayout;
+		colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+		colorAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+		VkRenderingInfo rend{ VK_STRUCTURE_TYPE_RENDERING_INFO };
+		rend.renderArea = { {0, 0}, target.extent };
+		rend.layerCount = 1;
+		rend.colorAttachmentCount = 1;
+		rend.pColorAttachments = &colorAtt;
+		ctx.fn.vkCmdBeginRendering(cb, &rend);
+		SetWorldViewport(cb, target.extent);
+		DrawDepthResolve(cb, fi, flashLayerPipes[frameHdrActive ? 1 : 0], particlesDrawnLastRender ? DEPTH_RESOLVE_PARTICLES : 0u);
+		ctx.fn.vkCmdEndRendering(cb);
+	};
+	const auto waitForImage = [&]() {
+		ctx.TransitionImage(cb, curPresentImg.image, VK_IMAGE_ASPECT_COLOR_BIT, colorLayout, colorLayout,
+			colorStage, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, colorStage, colorAccess);
+	};
+	waitForImage();
+	addFlashes(curPresentImg);
+	waitForImage();
+	if (coveredOverlayPending || lightGlowPending) {
+		ctx.TransitionImage(cb, coveredOverlayImg.image, VK_IMAGE_ASPECT_COLOR_BIT, readLayout, colorLayout, readStages, 0, colorStage, colorAccess);
+		addFlashes(coveredOverlayImg);
+		ctx.TransitionImage(cb, coveredOverlayImg.image, VK_IMAGE_ASPECT_COLOR_BIT, colorLayout, readLayout,
+			colorStage, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, readStages, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+	}
+	constexpr VkPipelineStageFlags2 depthStages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+	ctx.TransitionImage(cb, screenDepthStencilImg.image, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+		VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		depthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+		depthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+}
+
 // Workers may still be writing this frame's particles; they have to be done before the GPU may read them
 static void WaitForParticleCopy()
 {
@@ -1609,16 +1730,28 @@ void CVkRenderer::SubmitFrame(VkFrameSlot& slot)
 
 // What the widgets queued before the units has to be drawn after the ground and before the units, but RenderWorld() has
 // already recorded both. This goes into a command buffer that is submitted between theirs.
-void CVkRenderer::RecordGroundOverlays(VkFrameSlot& slot)
+void CVkRenderer::RecordGroundOverlays(VkFrameSlot& slot, uint32_t fi)
 {
-	if (!overlaysInScene || !presentImgHasWorld || midFrameFlushedThisFrame || !overlay.HasPreUnitDraws())
+	if (!presentImgHasWorld || midFrameFlushedThisFrame)
+		return;
+	const bool hasPreUnitDraws = overlay.HasPreUnitDraws();
+	if (!overlaysInScene) {
+		if (hasPreUnitDraws)
+			RecordMapExtension(slot);
+		return;
+	}
+	if (!hasPreUnitDraws && pendingGroundDecals == 0u && pendingGroundFlashIndices == 0u)
 		return;
 	VkCommandBuffer cmd = slot.cmdBufs[slot.numFinishedCmdBufs];
 	VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
 	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	ctx.fn.vkBeginCommandBuffer(cmd, &bi);
 	texCache.RecordPendingUploads(ctx, cmd);
-	overlay.RecordGroundPass(ctx, texCache, cmd, hdrA.image, hdrA.view, hdrA.format, gDepth.view, hdrA.extent, &gl4Runtime);
+	std::function<void(VkCommandBuffer)> onGroundDecals;
+	if (pendingGroundDecals > 0u || pendingGroundFlashIndices > 0u)
+		onGroundDecals = [this, fi](VkCommandBuffer cb) { RecordGroundDecals(cb, fi); };
+	overlay.RecordGroundPass(ctx, texCache, cmd, hdrA.image, hdrA.view, hdrA.format, gDepth.view, hdrA.extent, &gl4Runtime, onGroundDecals);
+	RecordGroundDecals(cmd, fi); // after a mid-frame flush from DrawPreDecals
 	ctx.TransitionImage(cmd, hdrA.image, VK_IMAGE_ASPECT_COLOR_BIT,
 		VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
@@ -1631,6 +1764,168 @@ void CVkRenderer::RecordGroundOverlays(VkFrameSlot& slot)
 	ctx.fn.vkEndCommandBuffer(cmd);
 	slot.finishedCmdBufs[slot.numFinishedCmdBufs++] = cmd;
 	sceneStencilCleared = true;
+}
+
+void CVkRenderer::DrawGroundFlashes(VkCommandBuffer cmd, uint32_t fi, VkPipeline pipe, uint32_t numIndices) const
+{
+	const VkDeviceSize zeroOff = 0;
+	ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+	ctx.fn.vkCmdBindVertexBuffers(cmd, 0, 1, &groundFlashVertBufs[fi].buffer, &zeroOff);
+	ctx.fn.vkCmdBindIndexBuffer(cmd, groundFlashIndxBufs[fi].buffer, 0, VK_INDEX_TYPE_UINT32);
+	ctx.fn.vkCmdDrawIndexed(cmd, numIndices, 1u, 0u, 0, 0u);
+}
+
+// The engine's decals (building plates, craters, unit tracks) and ground flashes, on top of the widgets' decals
+void CVkRenderer::RecordGroundDecals(VkCommandBuffer cmd, uint32_t fi)
+{
+	const uint32_t numDecals = std::exchange(pendingGroundDecals, 0u);
+	const uint32_t numFlashIndices = std::exchange(pendingGroundFlashIndices, 0u);
+	if (numDecals == 0u && numFlashIndices == 0u)
+		return;
+
+	constexpr VkImageAspectFlags depthAspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+	constexpr VkImageLayout depthWriteLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	constexpr VkImageLayout depthReadLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+	constexpr VkPipelineStageFlags2 depthStages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+	const auto waitForColor = [&]() {
+		ctx.TransitionImage(cmd, hdrA.image, VK_IMAGE_ASPECT_COLOR_BIT,
+			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+	};
+	waitForColor();
+	ctx.TransitionImage(cmd, gDepth.image, depthAspects, depthWriteLayout, depthReadLayout,
+		depthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+		depthStages | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+	VkRenderingAttachmentInfo colorAtt{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+	colorAtt.imageView = hdrA.view;
+	colorAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	colorAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	VkRenderingAttachmentInfo testAtt = colorAtt;
+	testAtt.imageView = gDepth.view;
+	testAtt.imageLayout = depthReadLayout;
+	testAtt.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+	VkRenderingInfo rend{ VK_STRUCTURE_TYPE_RENDERING_INFO };
+	rend.renderArea = { {0, 0}, curRenderExtent };
+	rend.layerCount = 1;
+	rend.colorAttachmentCount = 1;
+	rend.pColorAttachments = &colorAtt;
+	rend.pDepthAttachment = &testAtt;
+	ctx.fn.vkCmdBeginRendering(cmd, &rend);
+
+	const VkViewport viewport{ 0.0f, 0.0f, static_cast<float>(curRenderExtent.width), static_cast<float>(curRenderExtent.height), 0.0f, 1.0f };
+	const VkDescriptorSet sceneBind[2] = { texCache.bindlessSet, sceneSets[fi] };
+	ctx.fn.vkCmdSetViewport(cmd, 0, 1, &viewport);
+	ctx.fn.vkCmdSetScissor(cmd, 0, 1, &rend.renderArea);
+	ctx.fn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, scenePipeLayout, 0, 2, sceneBind, 0, nullptr);
+	if (numDecals > 0u) {
+		ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, decalPipe);
+		ctx.fn.vkCmdDraw(cmd, 96u, numDecals, 0u, 0u);
+	}
+	if (numFlashIndices > 0u)
+		DrawGroundFlashes(cmd, fi, groundFlashPipe, numFlashIndices);
+	ctx.fn.vkCmdEndRendering(cmd);
+	waitForColor();
+	ctx.TransitionImage(cmd, gDepth.image, depthAspects, depthReadLayout, depthWriteLayout,
+		depthStages | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+		depthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+}
+
+// Of the widgets' draws before the units, the terrain that map_edge_extension2.lua adds around the map always has to be
+// in the scene: the sea there takes its color and depth from it, and units and trees at the edge have it behind them.
+void CVkRenderer::RecordMapExtension(VkFrameSlot& slot)
+{
+	if (mapExtensionPipe == VK_NULL_HANDLE)
+		return;
+	const std::vector<int32_t> draws = overlay.TakeMapExtensionDraws();
+	if (draws.empty() || lastFrameWasGenerated) // a generated frame already shows it
+		return;
+
+	constexpr VkPipelineStageFlags2 colorStage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+	constexpr VkPipelineStageFlags2 depthStages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+	constexpr VkPipelineStageFlags2 readStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+	constexpr VkAccessFlags2 colorAccess = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+	constexpr VkAccessFlags2 depthAccess = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	constexpr VkImageLayout colorLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	constexpr VkImageLayout depthLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+	constexpr VkImageLayout stencilLayout = VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL;
+
+	VkCommandBuffer cmd = slot.cmdBufs[slot.numFinishedCmdBufs];
+	VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	ctx.fn.vkBeginCommandBuffer(cmd, &bi);
+	texCache.RecordPendingUploads(ctx, cmd);
+	const auto waitForColors = [&]() {
+		for (const VkImageObj* img : { &hdrA, &gAlbedo, &gNormal, &gMotion })
+			ctx.TransitionImage(cmd, img->image, VK_IMAGE_ASPECT_COLOR_BIT, colorLayout, colorLayout, colorStage, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, colorStage, colorAccess);
+	};
+	waitForColors();
+	ctx.TransitionImage(cmd, gDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT, depthLayout, depthLayout, depthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, depthStages, depthAccess);
+	ctx.TransitionImage(cmd, gDepth.image, VK_IMAGE_ASPECT_STENCIL_BIT, VK_IMAGE_LAYOUT_UNDEFINED, stencilLayout, depthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, depthStages, depthAccess);
+
+	VkRenderingAttachmentInfo colorAtts[3]{};
+	for (VkRenderingAttachmentInfo& att : colorAtts) {
+		att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+		att.imageLayout = colorLayout;
+		att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+		att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	}
+	VkRenderingAttachmentInfo depthAtt = colorAtts[0];
+	depthAtt.imageView = gDepth.view;
+	depthAtt.imageLayout = depthLayout;
+	VkRenderingAttachmentInfo stencilAtt = depthAtt;
+	stencilAtt.imageLayout = stencilLayout;
+	stencilAtt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+
+	VkRenderingInfo rend{ VK_STRUCTURE_TYPE_RENDERING_INFO };
+	rend.renderArea = { {0, 0}, curRenderExtent };
+	rend.layerCount = 1;
+	rend.colorAttachmentCount = 1;
+	rend.pColorAttachments = colorAtts;
+	rend.pDepthAttachment = &depthAtt;
+	rend.pStencilAttachment = &stencilAtt;
+	colorAtts[0].imageView = hdrA.view;
+
+	const float width = static_cast<float>(curRenderExtent.width);
+	const float height = static_cast<float>(curRenderExtent.height);
+	const VkViewport jitteredViewport{
+		0.5f * lastRealFrameUbo.jitterParams[0] * width, height + 0.5f * lastRealFrameUbo.jitterParams[1] * height, width, -height, 0.0f, 1.0f
+	};
+	ctx.fn.vkCmdBeginRendering(cmd, &rend);
+	for (int32_t draw : draws)
+		gl4Runtime.RecordDraw(ctx, cmd, draw, hdrA.format, sceneDepthFmt, curRenderExtent, false, true, false, &jitteredViewport);
+	ctx.fn.vkCmdEndRendering(cmd);
+
+	ctx.TransitionImage(cmd, hdrA.image, VK_IMAGE_ASPECT_COLOR_BIT, colorLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		colorStage, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, readStage, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+	ctx.TransitionImage(cmd, gDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT, depthLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+		depthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, readStage, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+	ctx.TransitionImage(cmd, gDepth.image, VK_IMAGE_ASPECT_STENCIL_BIT, stencilLayout, stencilLayout,
+		depthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, depthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
+
+	colorAtts[0].imageView = gAlbedo.view;
+	colorAtts[1].imageView = gNormal.view;
+	colorAtts[2].imageView = gMotion.view;
+	rend.colorAttachmentCount = 3;
+	rend.pDepthAttachment = nullptr;
+	stencilAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	const VkViewport viewport{ 0.0f, 0.0f, width, height, 0.0f, 1.0f };
+	const VkDescriptorSet sets[2] = { texCache.bindlessSet, depthResolveSets[openFrameIdx] };
+	ctx.fn.vkCmdBeginRendering(cmd, &rend);
+	ctx.fn.vkCmdSetViewport(cmd, 0, 1, &viewport);
+	ctx.fn.vkCmdSetScissor(cmd, 0, 1, &rend.renderArea);
+	ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mapExtensionPipe);
+	ctx.fn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, depthResolvePipeLayout, 0, 2, sets, 0, nullptr);
+	ctx.fn.vkCmdDraw(cmd, 3u, 1u, 0u, 0u);
+	ctx.fn.vkCmdEndRendering(cmd);
+
+	ctx.TransitionImage(cmd, hdrA.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, colorLayout, readStage, 0, colorStage, colorAccess);
+	ctx.TransitionImage(cmd, gDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, depthLayout, readStage, 0, depthStages, depthAccess);
+	waitForColors();
+	ctx.fn.vkEndCommandBuffer(cmd);
+	slot.finishedCmdBufs[slot.numFinishedCmdBufs++] = cmd;
 }
 
 // Records the overlays and the UI that are queued so far, on top of the world if there is one
@@ -1653,6 +1948,7 @@ void CVkRenderer::RecordQueuedOverlays(VkCommandBuffer cmd, uint32_t fi, bool en
 	bool keepStencil = true;
 	bool resolvesDepth = false;
 	std::function<void(VkCommandBuffer)> onPostUnitPhase;
+	std::function<void(VkCommandBuffer)> onGrass;
 	const auto drawGhosts = [this, fi, &curPresentImg, &depthView](VkCommandBuffer cb) {
 		if (drewGhostsThisFrame || queuedGhosts.empty())
 			return;
@@ -1678,19 +1974,20 @@ void CVkRenderer::RecordQueuedOverlays(VkCommandBuffer cmd, uint32_t fi, bool en
 	 && screenDepthStencilImg.extent.width == curPresentImg.extent.width
 	 && screenDepthStencilImg.extent.height == curPresentImg.extent.height) {
 		depthView = screenDepthStencilImg.view;
-		resolvesDepth = (depthResolvePipe != VK_NULL_HANDLE) && (depthResolveOccluderPipe != VK_NULL_HANDLE)
+		resolvesDepth = (depthResolvePipe != VK_NULL_HANDLE) && (depthResolveOccluderPipe != VK_NULL_HANDLE) && (depthResolveGrassPipe != VK_NULL_HANDLE)
 			&& (gl4DepthResolvePipe != VK_NULL_HANDLE) && (depthResolveSets[fi] != VK_NULL_HANDLE)
 			&& (gDepth.image != VK_NULL_HANDLE) && (gNormal.image != VK_NULL_HANDLE);
 		if (resolvesDepth) {
 			// Before the units everything they cover is nearest, so that the ground overlays never clip over them
 			if (!depthResolvedThisFrame)
-				RunDepthResolve(cmd, fi, curPresentImg, didPostUnitThisFrame ? 0u : 1u, true);
+				RunDepthResolve(cmd, fi, curPresentImg, didPostUnitThisFrame ? depthResolvePipe : depthResolveOccluderPipe, true);
 			BeginCoveredOverlays(cmd, curPresentImg);
 			onPostUnitPhase = [this, fi, &curPresentImg, &drawGhosts](VkCommandBuffer cb) {
 				FinishCoveredOverlays(cb, fi, curPresentImg);
-				RunDepthResolve(cb, fi, curPresentImg, 0u, false);
+				RunDepthResolve(cb, fi, curPresentImg, depthResolvePipe, false);
 				drawGhosts(cb);
 			};
+			onGrass = [this, fi, &curPresentImg](VkCommandBuffer cb) { RunDepthResolve(cb, fi, curPresentImg, depthResolveGrassPipe, false); };
 		} else if (!depthResolvedThisFrame) {
 			clearDepth = true;
 			keepStencil = false;
@@ -1704,18 +2001,31 @@ void CVkRenderer::RecordQueuedOverlays(VkCommandBuffer cmd, uint32_t fi, bool en
 		}
 		depthResolvedThisFrame = true;
 	}
+	VkOverlayRenderer::GlowCallback onWorldDone;
+	if (resolvesDepth && curNeedBloomTargets && effectGlowPipe != VK_NULL_HANDLE
+	 && effectGlowImg.extent.width == curPresentImg.extent.width && effectGlowImg.extent.height == curPresentImg.extent.height) {
+		onWorldDone = [this, fi, &curPresentImg](VkCommandBuffer cb, const std::vector<int32_t>& draws) {
+			RecordEffectGlow(cb, fi, curPresentImg, draws);
+		};
+	}
+	std::function<void(VkCommandBuffer)> onWorldDrawn;
+	if (lightGlowPending)
+		onWorldDrawn = [this, fi, &curPresentImg](VkCommandBuffer cb) { RecordLightGlow(cb, fi, curPresentImg); };
+	std::function<void(VkCommandBuffer)> onGroundDecals;
+	if (hasFlashLayer && resolvesDepth && flashLayerPipes[frameHdrActive ? 1 : 0] != VK_NULL_HANDLE)
+		onGroundDecals = [this, fi, &curPresentImg](VkCommandBuffer cb) { RecordFlashLayer(cb, fi, curPresentImg); };
 	overlay.RecordScreenPass(ctx, texCache, cmd, curPresentImg.view, depthView,
 		curPresentImg.extent, false, unusedClear, &gl4Runtime, clearDepth, onPostUnitPhase, curPresentImg.format,
 		frameHdrActive ? presentUiImgs[fi].view : VK_NULL_HANDLE,
 		curPresentImg.image,
 		frameHdrActive ? presentUiImgs[fi].image : VK_NULL_HANDLE,
 		keepStencil,
-		&didPostUnitThisFrame, &didScreenUiThisFrame);
+		&didPostUnitThisFrame, &didScreenUiThisFrame, onWorldDone, onGrass, onWorldDrawn, onGroundDecals);
 	if (!endOfFrame)
 		return;
 	if (!drewGhostsThisFrame && !queuedGhosts.empty() && (resolvesDepth || overlaysInScene)) {
 		if (resolvesDepth)
-			RunDepthResolve(cmd, fi, curPresentImg, 0u, false);
+			RunDepthResolve(cmd, fi, curPresentImg, depthResolvePipe, false);
 		drawGhosts(cmd);
 	}
 	queuedGhosts.clear();
@@ -1735,6 +2045,7 @@ void CVkRenderer::CloseOpenFrameBeforeWorld()
 	depthResolvedThisFrame = false;
 	didPostUnitThisFrame = false;
 	coveredOverlayPending = false;
+	lightGlowPending = false;
 	didScreenUiThisFrame = false;
 	drewGhostsThisFrame = false;
 }
@@ -1875,7 +2186,7 @@ bool CVkRenderer::FlushCurrentFrameForReadback(bool forOffscreenFbo)
 	// offscreen/screen overlays into the current command buffer, submit, wait, and reopen for the rest of the frame.
 	const uint32_t fi = openFrameIdx;
 	VkFrameSlot& slot = ctx.frames[fi];
-	RecordGroundOverlays(slot);
+	RecordGroundOverlays(slot, fi);
 	VkCommandBuffer cmd = slot.cmdBuf;
 	VkImageObj& curPresentImg = frameHdrActive ? presentHdrImgs[fi] : presentColorImgs[fi];
 
@@ -2101,7 +2412,18 @@ bool CVkRenderer::ReadbackImagePixels(
 
 	const uint32_t mipW = std::max(1u, srcExt.width >> srcMip);
 	const uint32_t mipH = std::max(1u, srcExt.height >> srcMip);
-	const VkDeviceSize byteSize = static_cast<VkDeviceSize>(mipW) * static_cast<VkDeviceSize>(mipH) * bytesPerPx;
+	const int64_t dstX0 = std::max<int64_t>(0, -static_cast<int64_t>(x));
+	const int64_t dstY0 = std::max<int64_t>(0, -static_cast<int64_t>(y));
+	const int64_t srcX0 = static_cast<int64_t>(x) + dstX0;
+	const int64_t srcY0 = static_cast<int64_t>(y) + dstY0;
+	const int64_t copyW = std::min<int64_t>(static_cast<int64_t>(w) - dstX0, static_cast<int64_t>(mipW) - srcX0);
+	const int64_t copyH = std::min<int64_t>(static_cast<int64_t>(h) - dstY0, static_cast<int64_t>(mipH) - srcY0);
+	if (copyW <= 0 || copyH <= 0) {
+		outRgbaFloat.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0.0f);
+		return true;
+	}
+
+	const VkDeviceSize byteSize = static_cast<VkDeviceSize>(copyW) * static_cast<VkDeviceSize>(copyH) * bytesPerPx;
 	VkBufferObj staging{};
 	if (!CreateBuffer(ctx, byteSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true, staging))
@@ -2129,7 +2451,8 @@ bool CVkRenderer::ReadbackImagePixels(
 
 		VkBufferImageCopy reg{};
 		reg.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, srcMip, 0u, 1u };
-		reg.imageExtent = { mipW, mipH, 1u };
+		reg.imageOffset = { static_cast<int32_t>(srcX0), static_cast<int32_t>(flipY ? (mipH - srcY0 - copyH) : srcY0), 0 };
+		reg.imageExtent = { static_cast<uint32_t>(copyW), static_cast<uint32_t>(copyH), 1u };
 		ctx.fn.vkCmdCopyImageToBuffer(cmd, srcImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging.buffer, 1u, &reg);
 
 		bar.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
@@ -2144,94 +2467,84 @@ bool CVkRenderer::ReadbackImagePixels(
 
 	if (ok && staging.mapped != nullptr) {
 		outRgbaFloat.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0.0f);
-		const int64_t dstX0 = std::max<int64_t>(0, -static_cast<int64_t>(x));
-		const int64_t dstY0 = std::max<int64_t>(0, -static_cast<int64_t>(y));
-		const int64_t srcX0 = static_cast<int64_t>(x) + dstX0;
-		const int64_t srcY0 = static_cast<int64_t>(y) + dstY0;
-		const int64_t copyW = std::min<int64_t>(static_cast<int64_t>(w) - dstX0, static_cast<int64_t>(mipW) - srcX0);
-		const int64_t copyH = std::min<int64_t>(static_cast<int64_t>(h) - dstY0, static_cast<int64_t>(mipH) - srcY0);
 		const auto* raw = static_cast<const uint8_t*>(staging.mapped);
 		constexpr float inv255 = 1.0f / 255.0f;
-		if (copyW > 0 && copyH > 0) {
-			for (int64_t rIdx = 0; rIdx < copyH; ++rIdx) {
-				const uint32_t dstRowIdx = static_cast<uint32_t>(dstY0 + rIdx);
-				const uint32_t srcRow = flipY
-					? ((mipH - 1u) - static_cast<uint32_t>(srcY0 + rIdx))
-					: static_cast<uint32_t>(srcY0 + rIdx);
-				float* dstRow = outRgbaFloat.data() + (static_cast<size_t>(dstRowIdx) * w + static_cast<size_t>(dstX0)) * 4u;
-				const uint8_t* srcRowPtr = raw + (static_cast<size_t>(srcRow) * mipW + static_cast<size_t>(srcX0)) * bytesPerPx;
-				for (int64_t col = 0; col < copyW; ++col) {
-					const uint8_t* sp = srcRowPtr + static_cast<size_t>(col) * bytesPerPx;
-					float r = 0.0f, g = 0.0f, b = 0.0f, a = 1.0f;
-					switch (srcFmt) {
-						case VK_FORMAT_R8_UNORM:
-							r = static_cast<float>(sp[0]) * inv255;
-							break;
-						case VK_FORMAT_R8G8_UNORM:
-							r = static_cast<float>(sp[0]) * inv255;
-							g = static_cast<float>(sp[1]) * inv255;
-							break;
-						case VK_FORMAT_R8G8B8A8_UNORM:
-						case VK_FORMAT_R8G8B8A8_SRGB:
-							r = static_cast<float>(sp[0]) * inv255;
-							g = static_cast<float>(sp[1]) * inv255;
-							b = static_cast<float>(sp[2]) * inv255;
-							a = static_cast<float>(sp[3]) * inv255;
-							break;
-						case VK_FORMAT_B8G8R8A8_UNORM:
-							b = static_cast<float>(sp[0]) * inv255;
-							g = static_cast<float>(sp[1]) * inv255;
-							r = static_cast<float>(sp[2]) * inv255;
-							a = static_cast<float>(sp[3]) * inv255;
-							break;
-						case VK_FORMAT_A2B10G10R10_UNORM_PACK32: {
-							uint32_t pk = 0u;
-							std::memcpy(&pk, sp, 4u);
-							r = static_cast<float>(pk & 0x3FFu) * (1.0f / 1023.0f);
-							g = static_cast<float>((pk >> 10u) & 0x3FFu) * (1.0f / 1023.0f);
-							b = static_cast<float>((pk >> 20u) & 0x3FFu) * (1.0f / 1023.0f);
-							a = static_cast<float>((pk >> 30u) & 0x3u) * (1.0f / 3.0f);
-						} break;
-						case VK_FORMAT_R16_SFLOAT: {
-							uint16_t h0 = 0u;
-							std::memcpy(&h0, sp, 2u);
-							r = HalfBitsToFloat(h0);
-						} break;
-						case VK_FORMAT_R16G16_SFLOAT: {
-							uint16_t hs[2]{};
-							std::memcpy(hs, sp, 4u);
-							r = HalfBitsToFloat(hs[0]);
-							g = HalfBitsToFloat(hs[1]);
-						} break;
-						case VK_FORMAT_R16G16B16A16_SFLOAT: {
-							uint16_t hs[4]{};
-							std::memcpy(hs, sp, 8u);
-							r = HalfBitsToFloat(hs[0]);
-							g = HalfBitsToFloat(hs[1]);
-							b = HalfBitsToFloat(hs[2]);
-							a = HalfBitsToFloat(hs[3]);
-						} break;
-						case VK_FORMAT_R32_SFLOAT:
-							std::memcpy(&r, sp, 4u);
-							break;
-						case VK_FORMAT_R32G32_SFLOAT:
-							std::memcpy(&r, sp, 4u);
-							std::memcpy(&g, sp + 4u, 4u);
-							break;
-						case VK_FORMAT_R32G32B32A32_SFLOAT:
-							std::memcpy(&r, sp, 4u);
-							std::memcpy(&g, sp + 4u, 4u);
-							std::memcpy(&b, sp + 8u, 4u);
-							std::memcpy(&a, sp + 12u, 4u);
-							break;
-						default:
-							break;
-					}
-					dstRow[col * 4u + 0u] = r;
-					dstRow[col * 4u + 1u] = g;
-					dstRow[col * 4u + 2u] = b;
-					dstRow[col * 4u + 3u] = a;
+		for (int64_t rIdx = 0; rIdx < copyH; ++rIdx) {
+			const uint32_t dstRowIdx = static_cast<uint32_t>(dstY0 + rIdx);
+			const int64_t srcRow = flipY ? (copyH - 1 - rIdx) : rIdx;
+			float* dstRow = outRgbaFloat.data() + (static_cast<size_t>(dstRowIdx) * w + static_cast<size_t>(dstX0)) * 4u;
+			const uint8_t* srcRowPtr = raw + static_cast<size_t>(srcRow * copyW) * bytesPerPx;
+			for (int64_t col = 0; col < copyW; ++col) {
+				const uint8_t* sp = srcRowPtr + static_cast<size_t>(col) * bytesPerPx;
+				float r = 0.0f, g = 0.0f, b = 0.0f, a = 1.0f;
+				switch (srcFmt) {
+					case VK_FORMAT_R8_UNORM:
+						r = static_cast<float>(sp[0]) * inv255;
+						break;
+					case VK_FORMAT_R8G8_UNORM:
+						r = static_cast<float>(sp[0]) * inv255;
+						g = static_cast<float>(sp[1]) * inv255;
+						break;
+					case VK_FORMAT_R8G8B8A8_UNORM:
+					case VK_FORMAT_R8G8B8A8_SRGB:
+						r = static_cast<float>(sp[0]) * inv255;
+						g = static_cast<float>(sp[1]) * inv255;
+						b = static_cast<float>(sp[2]) * inv255;
+						a = static_cast<float>(sp[3]) * inv255;
+						break;
+					case VK_FORMAT_B8G8R8A8_UNORM:
+						b = static_cast<float>(sp[0]) * inv255;
+						g = static_cast<float>(sp[1]) * inv255;
+						r = static_cast<float>(sp[2]) * inv255;
+						a = static_cast<float>(sp[3]) * inv255;
+						break;
+					case VK_FORMAT_A2B10G10R10_UNORM_PACK32: {
+						uint32_t pk = 0u;
+						std::memcpy(&pk, sp, 4u);
+						r = static_cast<float>(pk & 0x3FFu) * (1.0f / 1023.0f);
+						g = static_cast<float>((pk >> 10u) & 0x3FFu) * (1.0f / 1023.0f);
+						b = static_cast<float>((pk >> 20u) & 0x3FFu) * (1.0f / 1023.0f);
+						a = static_cast<float>((pk >> 30u) & 0x3u) * (1.0f / 3.0f);
+					} break;
+					case VK_FORMAT_R16_SFLOAT: {
+						uint16_t h0 = 0u;
+						std::memcpy(&h0, sp, 2u);
+						r = HalfBitsToFloat(h0);
+					} break;
+					case VK_FORMAT_R16G16_SFLOAT: {
+						uint16_t hs[2]{};
+						std::memcpy(hs, sp, 4u);
+						r = HalfBitsToFloat(hs[0]);
+						g = HalfBitsToFloat(hs[1]);
+					} break;
+					case VK_FORMAT_R16G16B16A16_SFLOAT: {
+						uint16_t hs[4]{};
+						std::memcpy(hs, sp, 8u);
+						r = HalfBitsToFloat(hs[0]);
+						g = HalfBitsToFloat(hs[1]);
+						b = HalfBitsToFloat(hs[2]);
+						a = HalfBitsToFloat(hs[3]);
+					} break;
+					case VK_FORMAT_R32_SFLOAT:
+						std::memcpy(&r, sp, 4u);
+						break;
+					case VK_FORMAT_R32G32_SFLOAT:
+						std::memcpy(&r, sp, 4u);
+						std::memcpy(&g, sp + 4u, 4u);
+						break;
+					case VK_FORMAT_R32G32B32A32_SFLOAT:
+						std::memcpy(&r, sp, 4u);
+						std::memcpy(&g, sp + 4u, 4u);
+						std::memcpy(&b, sp + 8u, 4u);
+						std::memcpy(&a, sp + 12u, 4u);
+						break;
+					default:
+						break;
 				}
+				dstRow[col * 4u + 0u] = r;
+				dstRow[col * 4u + 1u] = g;
+				dstRow[col * 4u + 2u] = b;
+				dstRow[col * 4u + 3u] = a;
 			}
 		}
 	}
@@ -2328,6 +2641,7 @@ bool CVkRenderer::PresentSwapchain()
 			depthResolvedThisFrame = false;
 			didPostUnitThisFrame = false;
 			coveredOverlayPending = false;
+			lightGlowPending = false;
 			didScreenUiThisFrame = false;
 			drewGhostsThisFrame = false;
 			ctx.frameIndex = (openFrameIdx + 1u) % MAX_FRAMES_IN_FLIGHT;
@@ -2344,7 +2658,7 @@ bool CVkRenderer::PresentSwapchain()
 	const uint32_t fi = cmdOpenThisFrame ? openFrameIdx : ctx.frameIndex;
 	VkFrameSlot& slot = ctx.frames[fi];
 	if (cmdOpenThisFrame)
-		RecordGroundOverlays(slot);
+		RecordGroundOverlays(slot, fi);
 	VkCommandBuffer cmd = slot.cmdBuf;
 
 	if (!cmdOpenThisFrame) {
@@ -2452,6 +2766,7 @@ bool CVkRenderer::PresentSwapchain()
 		depthResolvedThisFrame = false;
 		didPostUnitThisFrame = false;
 		coveredOverlayPending = false;
+		lightGlowPending = false;
 		didScreenUiThisFrame = false;
 		drewGhostsThisFrame = false;
 		ctx.frameIndex = (fi + 1u) % MAX_FRAMES_IN_FLIGHT;
@@ -2609,6 +2924,7 @@ bool CVkRenderer::PresentSwapchain()
 	depthResolvedThisFrame = false;
 	didPostUnitThisFrame = false;
 	coveredOverlayPending = false;
+	lightGlowPending = false;
 	didScreenUiThisFrame = false;
 	drewGhostsThisFrame = false;
 	ctx.frameIndex = (fi + 1u) % MAX_FRAMES_IN_FLIGHT;
@@ -3073,6 +3389,8 @@ void CVkRenderer::ConfigNotify(const std::string& key, const std::string& value)
 		}
 		enabledConfig = reqEnabled;
 		LOG("[Vulkan] VulkanRenderer set to %d", static_cast<int>(enabledConfig));
+	} else if (key == "VulkanFeatureBrightness") {
+		featureBrightnessConfig = configHandler->GetFloat("VulkanFeatureBrightness");
 	} else if (key == "VulkanQuality") {
 		qualityConfig = std::clamp(configHandler->GetInt("VulkanQuality"), 0, 3);
 		hasPrevFrame = false;
@@ -3157,6 +3475,8 @@ void CVkRenderer::OnMapChanged()
 	waterCoastSlot = UINT32_MAX;
 	grassDensityTexSlot = VkTextureCache::FALLBACK_BLACK;
 	nuclearAfterglows.clear();
+	fires.clear();
+	fireTextures.clear();
 	crystalGlows.clear();
 	crystalFeatures.clear();
 	nextCrystalScanFrame = 0u;
@@ -3310,6 +3630,11 @@ void CVkRenderer::NotifySunOrShadingChanged()
 	shadingTexDirty = true;
 }
 
+void CVkRenderer::NotifyMapShadingTextureChanged()
+{
+	mapTextureSlotsDirty = true;
+}
+
 void CVkRenderer::NotifyMapSquareTextureChanged(int texSquareX, int texSquareY, unsigned int glTexID)
 {
 	if (!initialized || cachedReadMapPtr == nullptr || readMap == nullptr || squareTexSlots.empty() || terrainSquareBuf.mapped == nullptr)
@@ -3416,6 +3741,7 @@ void CVkRenderer::Kill()
 			depthResolvedThisFrame = false;
 			didPostUnitThisFrame = false;
 			coveredOverlayPending = false;
+			lightGlowPending = false;
 			didScreenUiThisFrame = false;
 			drewGhostsThisFrame = false;
 			ctx.frameIndex = (openFrameIdx + 1u) % MAX_FRAMES_IN_FLIGHT;
@@ -3525,6 +3851,10 @@ void CVkRenderer::ShutdownAll()
 	destroyPipe(rtxPathQualityPipe);
 	destroyPipe(rtxSvgfAtrousPipe);
 	destroyPipe(rtxSvgfCompositePipe);
+	destroyPipe(rtxQualityCompositePipe);
+	destroyPipe(bloomPipe);
+	destroyPipe(effectGlowPipe);
+	destroyPipe(lightGlowPipe);
 	destroyPipe(rtxDenoisePipe);
 	destroyPipe(taauPipe);
 	destroyPipe(frameGenPipe);
@@ -3877,7 +4207,7 @@ bool CVkRenderer::CreateDescriptorLayoutsAndPools()
 	if (ctx.hasMeshShader)
 		uboStages |= VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT;
 
-	VkDescriptorSetLayoutBinding sceneBindings[14]{};
+	VkDescriptorSetLayoutBinding sceneBindings[15]{};
 	sceneBindings[0]  = { 0,  VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, uboStages, nullptr };
 	sceneBindings[1]  = { 1,  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
 	sceneBindings[2]  = { 2,  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
@@ -3891,11 +4221,12 @@ bool CVkRenderer::CreateDescriptorLayoutsAndPools()
 	sceneBindings[10] = { 10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
 	sceneBindings[11] = { 11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr };
 	sceneBindings[12] = { 12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
-	sceneBindings[13] = { 13, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_TASK_BIT_EXT, nullptr };
+	sceneBindings[13] = { 14, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+	sceneBindings[14] = { 13, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_TASK_BIT_EXT, nullptr };
 
 	VkDescriptorSetLayoutCreateInfo dslCi{};
 	dslCi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	dslCi.bindingCount = ctx.hasMeshShader ? 14 : 13;
+	dslCi.bindingCount = ctx.hasMeshShader ? 15 : 14;
 	dslCi.pBindings = sceneBindings;
 	if (ctx.fn.vkCreateDescriptorSetLayout(ctx.device, &dslCi, nullptr, &sceneSetLayout) != VK_SUCCESS)
 		return false;
@@ -3913,8 +4244,8 @@ bool CVkRenderer::CreateDescriptorLayoutsAndPools()
 	if (ctx.fn.vkCreateDescriptorSetLayout(ctx.device, &dslCi, nullptr, &postSetLayout) != VK_SUCCESS)
 		return false;
 
-	// 2b. Display-res un-jittered PreUnit/PostUnit depth resolve set layout (set 1: binding 0 UBO, 3 uPreWaterDepthIn, 4 uDepthIn, 5 uNormalIn, 6 scene before the pre-unit overlays, 7 particle layer, 8 gl4DepthCopyImg, 9 hdrA, 10 gAlbedo, 11 gl4MapDepthImg)
-	VkDescriptorSetLayoutBinding drBindings[10]{};
+	// 2b. Display-res un-jittered PreUnit/PostUnit depth resolve set layout (set 1: binding 0 UBO, 3 uPreWaterDepthIn, 4 uDepthIn, 5 uNormalIn, 6 scene before the pre-unit overlays, 7 particle layer, 8 gl4DepthCopyImg, 9 hdrA, 10 gAlbedo, 11 gl4MapDepthImg, 12 rtxDiffPong = hdrA without particles, 13 groundFlashImg)
+	VkDescriptorSetLayoutBinding drBindings[12]{};
 	drBindings[0] = { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
 	drBindings[1] = { 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
 	drBindings[2] = { 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
@@ -3925,7 +4256,9 @@ bool CVkRenderer::CreateDescriptorLayoutsAndPools()
 	drBindings[7] = { 9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
 	drBindings[8] = { 10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
 	drBindings[9] = { 11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
-	dslCi.bindingCount = 10;
+	drBindings[10] = { 12, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+	drBindings[11] = { 13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+	dslCi.bindingCount = 12;
 	dslCi.pBindings = drBindings;
 	if (ctx.fn.vkCreateDescriptorSetLayout(ctx.device, &dslCi, nullptr, &depthResolveSetLayout) != VK_SUCCESS)
 		return false;
@@ -3941,7 +4274,7 @@ bool CVkRenderer::CreateDescriptorLayoutsAndPools()
 
 	// 3. Hardware RT Compute Set Layout (set 1, only if RT supported)
 	if (rt.supported) {
-		VkDescriptorSetLayoutBinding rtBindings[19]{};
+		VkDescriptorSetLayoutBinding rtBindings[20]{};
 		rtBindings[0]  = { 0,  VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
 		rtBindings[1]  = { 1,  VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
 		rtBindings[2]  = { 2,  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
@@ -3957,8 +4290,9 @@ bool CVkRenderer::CreateDescriptorLayoutsAndPools()
 		rtBindings[16] = { 16, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
 		rtBindings[17] = { 17, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
 		rtBindings[18] = { 18, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+		rtBindings[19] = { 19, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
 
-		dslCi.bindingCount = 19;
+		dslCi.bindingCount = 20;
 		dslCi.pBindings = rtBindings;
 		if (ctx.fn.vkCreateDescriptorSetLayout(ctx.device, &dslCi, nullptr, &rtSetLayout) != VK_SUCCESS)
 			return false;
@@ -3978,18 +4312,19 @@ bool CVkRenderer::CreateDescriptorLayoutsAndPools()
 	}
 
 	// Descriptor Pool for all per-frame sets
+	constexpr uint32_t NUM_BLOOM_SETS = MAX_FRAMES_IN_FLIGHT * (2u * BLOOM_STEPS + 2u);
 	std::vector<VkDescriptorPoolSize> poolSizes = {
-		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         96 },
+		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         96 + NUM_BLOOM_SETS },
 		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         104 },
-		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 512 },
-		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          256 },
+		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 512 + NUM_BLOOM_SETS * 5 },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          256 + NUM_BLOOM_SETS * 4 },
 	};
 	if (rt.supported)
 		poolSizes.push_back({ VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 16 });
 
 	VkDescriptorPoolCreateInfo dpCi{};
 	dpCi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-	dpCi.maxSets = 80;
+	dpCi.maxSets = 80 + NUM_BLOOM_SETS;
 	dpCi.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
 	dpCi.pPoolSizes = poolSizes.data();
 	if (ctx.fn.vkCreateDescriptorPool(ctx.device, &dpCi, nullptr, &frameDescPool) != VK_SUCCESS)
@@ -4014,6 +4349,10 @@ bool CVkRenderer::CreateDescriptorLayoutsAndPools()
 		 || !allocSet(depthResolveSetLayout, depthResolveSets[i])
 		 || !allocSet(hdrPresentSetLayout, hdrPresentSets[i]))
 			return false;
+		for (VkDescriptorSet& set : bloomSets[i]) {
+			if (!allocSet(postSetLayout, set))
+				return false;
+		}
 		if (rt.supported) {
 			if (!allocSet(rtSetLayout, rtSets[i]))
 				return false;
@@ -4030,17 +4369,20 @@ bool CVkRenderer::CreateDescriptorLayoutsAndPools()
 bool CVkRenderer::CreatePipelineLayouts()
 {
 	// Pipeline Layouts (all share Set 0 = bindless textures, Set 1 = pass-specific set)
-	auto makePipeLayout = [&](VkDescriptorSetLayout set1, VkPipelineLayout& out) -> bool {
+	auto makePipeLayout = [&](VkDescriptorSetLayout set1, VkPipelineLayout& out, uint32_t computePushBytes = 0u) -> bool {
 		VkDescriptorSetLayout sets[2] = { texCache.setLayout, set1 };
+		const VkPushConstantRange pushRange{ VK_SHADER_STAGE_COMPUTE_BIT, 0, computePushBytes };
 		VkPipelineLayoutCreateInfo ci{};
 		ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
 		ci.setLayoutCount = 2;
 		ci.pSetLayouts = sets;
+		ci.pushConstantRangeCount = (computePushBytes > 0u) ? 1u : 0u;
+		ci.pPushConstantRanges = &pushRange;
 		return ctx.fn.vkCreatePipelineLayout(ctx.device, &ci, nullptr, &out) == VK_SUCCESS;
 	};
 
 	if (!makePipeLayout(sceneSetLayout, scenePipeLayout)
-	 || !makePipeLayout(postSetLayout,  postPipeLayout))
+	 || !makePipeLayout(postSetLayout,  postPipeLayout, sizeof(LightGlowPC)))
 		return false;
 	{
 		VkPushConstantRange hdrPc{ VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16u };
@@ -4321,8 +4663,11 @@ bool CVkRenderer::CreatePipelines()
 				true, true, true, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_BACK_BIT, false, 4u, modelPipes[plain][MODEL_PIPE_DEPTH_OTHER], nullptr, nullptr, false))
 			return false;
 	}
+	const VkSpecializationMapEntry afterTracingEntry{ 4u, 0u, sizeof(VkBool32) };
+	const VkBool32 afterTracing = VK_TRUE;
+	const VkSpecializationInfo afterTracingSpec{ 1u, &afterTracingEntry, sizeof(VkBool32), &afterTracing };
 	if (!makeGfxPipe(kVkModelVertSpv, kVkModelVertSpvWords, kVkModelFragSpv, kVkModelFragSpvWords,
-			true, true, true, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_BACK_BIT, true, 3u, modelBuildPipe, nullptr, lateUnitFormats)
+			true, true, true, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_BACK_BIT, true, 3u, modelBuildPipe, &afterTracingSpec, lateUnitFormats)
 	 || !makeGfxPipe(kVkModelVertSpv, kVkModelVertSpvWords, kVkModelFragSpv, kVkModelFragSpvWords,
 			true, true, true, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_BACK_BIT, true, 3u, modelBuildWaterPipe, &belowWaterSpec, lateUnitFormats))
 		return false;
@@ -4472,10 +4817,12 @@ bool CVkRenderer::CreatePipelines()
 			};
 			makeResolvePipe(DEPTH_RESOLVE_REUSE, depthResolvePipe);
 			makeResolvePipe(DEPTH_RESOLVE_REUSE | DEPTH_RESOLVE_MODELS_NEAR, depthResolveOccluderPipe);
+			makeResolvePipe(DEPTH_RESOLVE_REUSE | DEPTH_RESOLVE_MODELS_NEAR | DEPTH_RESOLVE_GRASS, depthResolveGrassPipe);
 			rendCi.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
 			rendCi.stencilAttachmentFormat = VK_FORMAT_UNDEFINED;
 			makeResolvePipe(DEPTH_RESOLVE_FLIP_Y, gl4DepthResolvePipe);
 			makeResolvePipe(DEPTH_RESOLVE_FLIP_Y | DEPTH_RESOLVE_REUSE | DEPTH_RESOLVE_MODELS_FAR, gl4MapDepthResolvePipe);
+			makeResolvePipe(DEPTH_RESOLVE_FLIP_Y | DEPTH_RESOLVE_REUSE | DEPTH_RESOLVE_ONLY_MODELS, gl4ModelDepthResolvePipe);
 			dStages[1].pSpecializationInfo = nullptr;
 
 			VkShaderModule copyFs = VK_NULL_HANDLE;
@@ -4486,6 +4833,32 @@ bool CVkRenderer::CreatePipelines()
 					gl4MapDepthCopyPipe = VK_NULL_HANDLE;
 				}
 				ctx.fn.vkDestroyShaderModule(ctx.device, copyFs, nullptr);
+			}
+
+			VkShaderModule extensionFs = VK_NULL_HANDLE;
+			if (sceneDepthFmt == screenDepthStencilFmt && CreateShaderModule(ctx, kVkMapExtensionFragSpv, kVkMapExtensionFragSpvWords, extensionFs)) {
+				dStages[1].module = extensionFs;
+				VkPipelineDepthStencilStateCreateInfo markedOnly{ VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+				markedOnly.stencilTestEnable = VK_TRUE;
+				markedOnly.front = { VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_EQUAL, 0xFFu, 0u, 1u };
+				markedOnly.back = markedOnly.front;
+				VkPipelineColorBlendAttachmentState atts[3]{};
+				for (VkPipelineColorBlendAttachmentState& att : atts)
+					att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+				VkPipelineColorBlendStateCreateInfo colors = cb;
+				colors.attachmentCount = 3; colors.pAttachments = atts;
+				VkPipelineRenderingCreateInfo targets = rendCi;
+				targets.colorAttachmentCount = 3;
+				targets.pColorAttachmentFormats = gbufFormats + 1;
+				targets.depthAttachmentFormat = VK_FORMAT_UNDEFINED;
+				targets.stencilAttachmentFormat = sceneDepthFmt;
+				VkGraphicsPipelineCreateInfo extensionCi = gpCi;
+				extensionCi.pNext = &targets;
+				extensionCi.pDepthStencilState = &markedOnly;
+				extensionCi.pColorBlendState = &colors;
+				if (ctx.fn.vkCreateGraphicsPipelines(ctx.device, ctx.pipelineCache, 1, &extensionCi, nullptr, &mapExtensionPipe) != VK_SUCCESS)
+					mapExtensionPipe = VK_NULL_HANDLE;
+				ctx.fn.vkDestroyShaderModule(ctx.device, extensionFs, nullptr);
 			}
 
 			VkShaderModule coveredFs = VK_NULL_HANDLE;
@@ -4522,6 +4895,23 @@ bool CVkRenderer::CreatePipelines()
 					if (ctx.fn.vkCreateGraphicsPipelines(ctx.device, ctx.pipelineCache, 1, &gpCi, nullptr, &particleLayerPipe) != VK_SUCCESS)
 						particleLayerPipe = VK_NULL_HANDLE;
 					ctx.fn.vkDestroyShaderModule(ctx.device, layerFs, nullptr);
+				}
+
+				VkShaderModule flashFs = VK_NULL_HANDLE;
+				if (CreateShaderModule(ctx, kVkFlashLayerFragSpv, kVkFlashLayerFragSpvWords, flashFs)) {
+					dStages[1].module = flashFs;
+					ds.depthTestEnable = VK_FALSE;
+					att.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+					att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+					rendCi.depthAttachmentFormat = VK_FORMAT_UNDEFINED;
+					rendCi.stencilAttachmentFormat = VK_FORMAT_UNDEFINED;
+					for (uint32_t hdr = 0; hdr < 2u; ++hdr) {
+						const VkFormat colorFmt = (hdr != 0u) ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+						rendCi.pColorAttachmentFormats = &colorFmt;
+						if (ctx.fn.vkCreateGraphicsPipelines(ctx.device, ctx.pipelineCache, 1, &gpCi, nullptr, &flashLayerPipes[hdr]) != VK_SUCCESS)
+							flashLayerPipes[hdr] = VK_NULL_HANDLE;
+					}
+					ctx.fn.vkDestroyShaderModule(ctx.device, flashFs, nullptr);
 				}
 			}
 		}
@@ -4642,11 +5032,11 @@ bool CVkRenderer::CreatePipelines()
 		if (!makeHdrAlphaPipe(kVkSmokeShadowVertSpv, kVkSmokeShadowVertSpvWords, kVkSmokeShadowFragSpv, kVkSmokeShadowFragSpvWords, pVi, SMOKE_SHADOW_FORMAT, smokeShadowPipe, nullptr, true))
 			return false;
 
-		{
+		const auto makeGroundFlashPipe = [&](const uint32_t* fragCode, size_t fragWords, VkPipeline& pipe) {
 			VkShaderModule gvs = VK_NULL_HANDLE;
 			VkShaderModule gfs = VK_NULL_HANDLE;
 			if (!CreateShaderModule(ctx, kVkParticleVertSpv, kVkParticleVertSpvWords, gvs)
-			 || !CreateShaderModule(ctx, kVkParticleFragSpv, kVkParticleFragSpvWords, gfs)) {
+			 || !CreateShaderModule(ctx, fragCode, fragWords, gfs)) {
 				if (gvs != VK_NULL_HANDLE) ctx.fn.vkDestroyShaderModule(ctx.device, gvs, nullptr);
 				if (gfs != VK_NULL_HANDLE) ctx.fn.vkDestroyShaderModule(ctx.device, gfs, nullptr);
 				return false;
@@ -4658,10 +5048,8 @@ bool CVkRenderer::CreatePipelines()
 			VkPipelineViewportStateCreateInfo vp{}; vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO; vp.viewportCount = 1; vp.scissorCount = 1;
 			VkPipelineRasterizationStateCreateInfo rs{}; rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
 			rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = VK_CULL_MODE_NONE; rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE; rs.lineWidth = 1.0f;
-			rs.depthBiasEnable = VK_TRUE; rs.depthBiasConstantFactor = -4.0f; rs.depthBiasSlopeFactor = -1.5f;
 			VkPipelineMultisampleStateCreateInfo msState{}; msState.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO; msState.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
 			VkPipelineDepthStencilStateCreateInfo ds{}; ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-			ds.depthTestEnable = VK_TRUE; ds.depthWriteEnable = VK_FALSE; ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
 			VkPipelineColorBlendAttachmentState blend{};
 			blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
 			blend.blendEnable = VK_TRUE;
@@ -4677,12 +5065,14 @@ bool CVkRenderer::CreatePipelines()
 			gpCi.stageCount = 2; gpCi.pStages = stages; gpCi.pVertexInputState = &pVi; gpCi.pInputAssemblyState = &ia;
 			gpCi.pViewportState = &vp; gpCi.pRasterizationState = &rs; gpCi.pMultisampleState = &msState;
 			gpCi.pDepthStencilState = &ds; gpCi.pColorBlendState = &cb; gpCi.pDynamicState = &dyn; gpCi.layout = scenePipeLayout;
-			const VkResult gfRes = ctx.fn.vkCreateGraphicsPipelines(ctx.device, ctx.pipelineCache, 1, &gpCi, nullptr, &groundFlashPipe);
+			const VkResult gfRes = ctx.fn.vkCreateGraphicsPipelines(ctx.device, ctx.pipelineCache, 1, &gpCi, nullptr, &pipe);
 			ctx.fn.vkDestroyShaderModule(ctx.device, gvs, nullptr);
 			ctx.fn.vkDestroyShaderModule(ctx.device, gfs, nullptr);
-			if (gfRes != VK_SUCCESS)
-				return false;
-		}
+			return gfRes == VK_SUCCESS;
+		};
+		if (!makeGroundFlashPipe(kVkGroundFlashFragSpv, kVkGroundFlashFragSpvWords, groundFlashPipe)
+		 || !makeGroundFlashPipe(kVkLateGroundFlashFragSpv, kVkLateGroundFlashFragSpvWords, lateGroundFlashPipe))
+			return false;
 
 		VkPipelineVertexInputStateCreateInfo emptyVi{};
 		emptyVi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
@@ -4692,6 +5082,10 @@ bool CVkRenderer::CreatePipelines()
 				return false;
 		}
 		if (!makeHdrAlphaPipe(kVkDecalVertSpv, kVkDecalVertSpvWords, kVkDecalFragSpv, kVkDecalFragSpvWords, emptyVi, sceneColorFmt, decalPipe))
+			return false;
+		const VkBool32 albedoOnly = VK_TRUE;
+		const VkSpecializationInfo albedoOnlySpec{ 1u, &firstConstantEntry, sizeof(VkBool32), &albedoOnly };
+		if (!makeHdrAlphaPipe(kVkDecalVertSpv, kVkDecalVertSpvWords, kVkDecalFragSpv, kVkDecalFragSpvWords, emptyVi, VK_FORMAT_R8G8B8A8_UNORM, decalAlbedoPipe, &albedoOnlySpec))
 			return false;
 	}
 
@@ -4755,16 +5149,23 @@ void CVkRenderer::DestroyPipelines()
 	destroyPipe(waterColorPipe);
 	destroyPipe(depthResolvePipe);
 	destroyPipe(depthResolveOccluderPipe);
+	destroyPipe(depthResolveGrassPipe);
 	destroyPipe(gl4MapDepthResolvePipe);
+	destroyPipe(gl4ModelDepthResolvePipe);
 	destroyPipe(gl4MapDepthCopyPipe);
 	destroyPipe(gl4DepthResolvePipe);
+	destroyPipe(mapExtensionPipe);
 	destroyPipe(coveredOverlayPipes[0]);
 	destroyPipe(coveredOverlayPipes[1]);
 	std::for_each(std::begin(particlePipes), std::end(particlePipes), destroyPipe);
 	std::for_each(std::begin(nanoPipes), std::end(nanoPipes), destroyPipe);
 	destroyPipe(groundFlashPipe);
+	destroyPipe(lateGroundFlashPipe);
 	destroyPipe(particleLayerPipe);
+	destroyPipe(flashLayerPipes[0]);
+	destroyPipe(flashLayerPipes[1]);
 	destroyPipe(decalPipe);
+	destroyPipe(decalAlbedoPipe);
 	destroyPipe(postPipe);
 }
 
@@ -4777,6 +5178,7 @@ void CVkRenderer::DestroyRenderTargets()
 	DestroyImage(ctx, waterDepthCopyImg);
 	DestroyImage(ctx, gl4DepthCopyImg);
 	DestroyImage(ctx, gl4MapDepthImg);
+	DestroyImage(ctx, gl4ModelDepthImg);
 	for (VkImageObj& img : widgetGbufferImgs)
 		DestroyImage(ctx, img);
 	DestroyImage(ctx, screenDepthStencilImg);
@@ -4795,6 +5197,12 @@ void CVkRenderer::DestroyRenderTargets()
 		DestroyImage(ctx, taauHistory[i]);
 		DestroyImage(ctx, fgFrames[i]);
 	}
+	for (VkImageObj& img : bloomImgs)
+		DestroyImage(ctx, img);
+	DestroyImage(ctx, effectGlowImg);
+	DestroyImage(ctx, lightGlowImg);
+	DestroyImage(ctx, groundFlashImg);
+	hasLightGlow = false;
 	DestroyImage(ctx, rtxPrevNormal);
 	DestroyImage(ctx, rtxDiffPing);
 	DestroyImage(ctx, rtxDiffPong);
@@ -4812,6 +5220,7 @@ void CVkRenderer::DestroyRenderTargets()
 	ClearDescWriteCache();
 	curNeedRtxTargets = false;
 	curNeedTaauTargets = false;
+	curNeedBloomTargets = false;
 	curNeedFgTargets = false;
 	curNeedAuxGbufTargets = false;
 	hasPrevFrame = false;
@@ -4827,6 +5236,7 @@ bool CVkRenderer::CreateRenderTargets(
 	bool needTaauTargets,
 	bool needFgTargets,
 	bool needAuxGbufTargets,
+	bool needBloomTargets,
 	uint32_t reqShadowSize,
 	uint32_t reqWaterReflSize
 )
@@ -4846,6 +5256,7 @@ bool CVkRenderer::CreateRenderTargets(
 		&& curNeedTaauTargets == needTaauTargets
 		&& curNeedFgTargets == needFgTargets
 		&& curNeedAuxGbufTargets == needAuxGbufTargets
+		&& curNeedBloomTargets == needBloomTargets
 		&& (widgetGbufferImgs[0].extent.width > 1u) == HasWidgetGbuffer()
 		&& curShadowMapSize == targetShadowSz
 		&& curWaterReflSize == targetReflSz) {
@@ -4860,6 +5271,7 @@ bool CVkRenderer::CreateRenderTargets(
 	};
 	deferDestroy(gl4DepthCopyImg);
 	deferDestroy(gl4MapDepthImg);
+	deferDestroy(gl4ModelDepthImg);
 	for (VkImageObj& img : widgetGbufferImgs)
 		deferDestroy(img);
 
@@ -4929,11 +5341,16 @@ bool CVkRenderer::CreateRenderTargets(
 	ok &= CreateImage2D(ctx, renderExt, GetParticleLayerFormat(),
 		VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, particleLayerImg);
 	particlesDrawnLastRender = false;
+	const bool canDrawOverlaysInScene = !needRtxTargets && !needTaauTargets && !needFgTargets
+		&& renderExt.width == presentExt.width && renderExt.height == presentExt.height;
+	ok &= CreateImage2D(ctx, canDrawOverlaysInScene ? tinyExt : renderExt, sceneColorFmt,
+		VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, groundFlashImg);
+	hasFlashLayer = false;
 	ok &= CreateImage2D(ctx, renderExt, sceneColorFmt,
 		VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, waterRefractImg);
 	ok &= CreateImage2D(ctx, renderExt, sceneDepthFmt,
 		VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, waterDepthCopyImg);
-	for (VkImageObj* img : { &gl4DepthCopyImg, &gl4MapDepthImg }) {
+	for (VkImageObj* img : { &gl4DepthCopyImg, &gl4MapDepthImg, &gl4ModelDepthImg }) {
 		ok &= CreateImage2D(ctx, displayExt, VK_FORMAT_D32_SFLOAT,
 			VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, *img);
 	}
@@ -4959,6 +5376,15 @@ bool CVkRenderer::CreateRenderTargets(
 		ok &= CreateImage2D(ctx, rtxExt,  VK_FORMAT_R16G16B16A16_SFLOAT, histUsage, VK_IMAGE_ASPECT_COLOR_BIT, rtxMoments[i]);
 		ok &= CreateImage2D(ctx, taauExt, VK_FORMAT_R16G16B16A16_SFLOAT, histUsage, VK_IMAGE_ASPECT_COLOR_BIT, taauHistory[i]);
 		ok &= CreateImage2D(ctx, fgExt,   VK_FORMAT_R8G8B8A8_UNORM,      fgUsage,   VK_IMAGE_ASPECT_COLOR_BIT, fgFrames[i]);
+	}
+	for (uint32_t i = 0u; needBloomTargets && i < BLOOM_LEVELS; ++i) {
+		const VkExtent2D ext{ std::max(displayExt.width >> (i + 1u), 1u), std::max(displayExt.height >> (i + 1u), 1u) };
+		ok &= CreateImage2D(ctx, ext, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, bloomImgs[i]);
+	}
+	if (needBloomTargets) {
+		ok &= CreateImage2D(ctx, displayExt, VK_FORMAT_R16G16B16A16_SFLOAT,
+			VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, effectGlowImg);
+		ok &= CreateImage2D(ctx, rtxExt, VK_FORMAT_R32G32_UINT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, lightGlowImg);
 	}
 	ok &= CreateImage2D(ctx, rtxExt, VK_FORMAT_R16G16B16A16_SFLOAT, histUsage, VK_IMAGE_ASPECT_COLOR_BIT, rtxPrevNormal);
 	ok &= CreateImage2D(ctx, rtxExt, VK_FORMAT_R16G16B16A16_SFLOAT, histUsage, VK_IMAGE_ASPECT_COLOR_BIT, rtxDiffPing);
@@ -5021,6 +5447,9 @@ bool CVkRenderer::CreateRenderTargets(
 		initReadOnly(rtxSpecHitDist.image);
 		initReadOnly(waterRefractImg.image);
 		initReadOnly(particleLayerImg.image);
+		initReadOnly(groundFlashImg.image);
+		if (needBloomTargets)
+			initReadOnly(lightGlowImg.image);
 		for (const VkImageObj& img : widgetGbufferImgs) {
 			ctx.TransitionImage(cmd, img.image, VK_IMAGE_ASPECT_COLOR_BIT,
 				VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -5038,7 +5467,7 @@ bool CVkRenderer::CreateRenderTargets(
 			VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
 			VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
 			VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-		for (const VkImageObj* img : { &gl4DepthCopyImg, &gl4MapDepthImg }) {
+		for (const VkImageObj* img : { &gl4DepthCopyImg, &gl4MapDepthImg, &gl4ModelDepthImg }) {
 			ctx.TransitionImage(cmd, img->image, VK_IMAGE_ASPECT_DEPTH_BIT,
 				VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
 				VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
@@ -5047,15 +5476,16 @@ bool CVkRenderer::CreateRenderTargets(
 		ctx.EndOneShot(cmd);
 	}
 
-	// Update sceneSets & waterReflSets bindings 4 (shadowMap), 7 (gDepth), 8 (waterRefract), 9 (waterReflect), 10 (waterDepthCopy)
+	// Update sceneSets & waterReflSets bindings 4 (shadowMap), 7 (gDepth), 8 (waterRefract), 9 (waterReflect), 10 (waterDepthCopy), 14 (gNormal)
 	for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
 		VkDescriptorImageInfo shInfo{ texCache.linearClampSampler, shadowMap.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 		VkDescriptorImageInfo depthInfo{ texCache.nearestClampSampler, gDepth.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL };
 		VkDescriptorImageInfo refrInfo{ texCache.linearClampSampler, waterRefractImg.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 		VkDescriptorImageInfo reflInfo{ texCache.linearClampSampler, waterReflColorImg.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 		VkDescriptorImageInfo wDepthInfo{ texCache.nearestClampSampler, waterDepthCopyImg.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL };
+		VkDescriptorImageInfo normalInfo{ texCache.nearestClampSampler, gNormal.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 		auto updateImgBindings = [&](VkDescriptorSet dstSet) {
-			VkWriteDescriptorSet writes[5]{};
+			VkWriteDescriptorSet writes[6]{};
 			writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 			writes[0].dstSet = dstSet; writes[0].dstBinding = 4; writes[0].descriptorCount = 1;
 			writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; writes[0].pImageInfo = &shInfo;
@@ -5076,7 +5506,11 @@ bool CVkRenderer::CreateRenderTargets(
 			writes[4].dstSet = dstSet; writes[4].dstBinding = 10; writes[4].descriptorCount = 1;
 			writes[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; writes[4].pImageInfo = &wDepthInfo;
 
-			ctx.fn.vkUpdateDescriptorSets(ctx.device, 5, writes, 0, nullptr);
+			writes[5].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			writes[5].dstSet = dstSet; writes[5].dstBinding = 14; writes[5].descriptorCount = 1;
+			writes[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; writes[5].pImageInfo = &normalInfo;
+
+			ctx.fn.vkUpdateDescriptorSets(ctx.device, 6, writes, 0, nullptr);
 		};
 		updateImgBindings(sceneSets[i]);
 		updateImgBindings(waterReflSets[i]);
@@ -5091,7 +5525,9 @@ bool CVkRenderer::CreateRenderTargets(
 			const VkDescriptorImageInfo sceneInfo{ texCache.nearestClampSampler, hdrA.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 			const VkDescriptorImageInfo albedoInfo{ texCache.nearestClampSampler, gAlbedo.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 			const VkDescriptorImageInfo mapDepthInfo{ texCache.nearestClampSampler, gl4MapDepthImg.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL };
-			VkWriteDescriptorSet drWrites[8]{};
+			const VkDescriptorImageInfo behindInfo{ texCache.nearestClampSampler, rtxDiffPong.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+			const VkDescriptorImageInfo flashInfo{ texCache.linearClampSampler, groundFlashImg.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+			VkWriteDescriptorSet drWrites[10]{};
 			drWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 			drWrites[0].dstSet = depthResolveSets[i]; drWrites[0].dstBinding = 3; drWrites[0].descriptorCount = 1;
 			drWrites[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; drWrites[0].pImageInfo = &preWaterInfo;
@@ -5113,7 +5549,11 @@ bool CVkRenderer::CreateRenderTargets(
 			drWrites[6].dstBinding = 10; drWrites[6].pImageInfo = &albedoInfo;
 			drWrites[7] = drWrites[4];
 			drWrites[7].dstBinding = 11; drWrites[7].pImageInfo = &mapDepthInfo;
-			ctx.fn.vkUpdateDescriptorSets(ctx.device, 8, drWrites, 0, nullptr);
+			drWrites[8] = drWrites[4];
+			drWrites[8].dstBinding = 12; drWrites[8].pImageInfo = &behindInfo;
+			drWrites[9] = drWrites[4];
+			drWrites[9].dstBinding = 13; drWrites[9].pImageInfo = &flashInfo;
+			ctx.fn.vkUpdateDescriptorSets(ctx.device, 10, drWrites, 0, nullptr);
 		}
 	}
 
@@ -5121,6 +5561,7 @@ bool CVkRenderer::CreateRenderTargets(
 	curDisplayExtent = displayExt;
 	curNeedRtxTargets = needRtxTargets;
 	curNeedTaauTargets = needTaauTargets;
+	curNeedBloomTargets = needBloomTargets;
 	curNeedFgTargets = needFgTargets;
 	curNeedAuxGbufTargets = needAuxGbufTargets;
 	targetsInitialized = true;
@@ -5157,6 +5598,51 @@ void CVkRenderer::RefreshSlotCachesIfReallocated()
 			std::memcpy(terrainSquareBuf.mapped, squareTexSlots.data(), copyCount * sizeof(uint32_t));
 		}
 	}
+}
+
+// The textures of the map other than its diffuse squares. Lua can replace them with Spring.SetMapShadingTexture.
+void CVkRenderer::SyncMapTextureSlots()
+{
+	// Mirror SMF shading/detail/splat/specular/normals/blend-normals/splat-normals textures
+	const GLuint normId     = readMap->GetTexture(MAP_BASE_NORMALS_TEX);
+	const GLuint detId      = readMap->GetTexture(MAP_BASE_DETAIL_TEX);
+	const GLuint shdId      = readMap->GetTexture(MAP_BASE_SHADING_TEX);
+	const GLuint spcId      = readMap->GetTexture(MAP_SSMF_SPECULAR_TEX);
+	const GLuint splD       = readMap->GetTexture(MAP_SSMF_SPLAT_DISTRIB_TEX);
+	const GLuint splT       = readMap->GetTexture(MAP_SSMF_SPLAT_DETAIL_TEX);
+	const GLuint blendNrmId = readMap->GetTexture(MAP_SSMF_NORMALS_TEX);
+	const GLuint skyRefId   = readMap->GetTexture(MAP_SSMF_SKY_REFLECTION_TEX);
+	const GLuint lightEmId  = readMap->GetTexture(MAP_SSMF_LIGHT_EMISSION_TEX);
+
+	normalsTexSlot       = texCache.MirrorGLTexture(ctx, normId,     true,  false, VkTextureCache::FALLBACK_NORMAL);
+	detailTexSlot        = texCache.MirrorGLTexture(ctx, detId,      false, true,  VkTextureCache::FALLBACK_GREY);
+	shadingTexSlot       = texCache.MirrorGLTexture(ctx, shdId,      true,  false, VkTextureCache::FALLBACK_WHITE);
+	specularTexSlot      = texCache.MirrorGLTexture(ctx, spcId,      true,  false, VkTextureCache::FALLBACK_BLACK);
+	splatDistrTexSlot    = texCache.MirrorGLTexture(ctx, splD,       true,  false, VkTextureCache::FALLBACK_BLACK);
+	splatDetailTexSlot   = texCache.MirrorGLTexture(ctx, splT,       false, true,  VkTextureCache::FALLBACK_GREY);
+	blendNormalsTexSlot  = texCache.MirrorGLTexture(ctx, blendNrmId, true,  true,  VkTextureCache::FALLBACK_NORMAL);
+	skyReflectModTexSlot = texCache.MirrorGLTexture(ctx, skyRefId,   true,  true,  VkTextureCache::FALLBACK_BLACK);
+	lightEmissionTexSlot = texCache.MirrorGLTexture(ctx, lightEmId,  true,  true,  VkTextureCache::FALLBACK_BLACK);
+
+	bool anySplatNorm = false;
+	for (uint32_t k = 0; k < 4u; ++k) {
+		const GLuint snId = readMap->GetTexture(MAP_SSMF_SPLAT_NORMAL_TEX, k);
+		splatNormalTexSlots[k] = texCache.MirrorGLTexture(ctx, snId, false, true, VkTextureCache::FALLBACK_NORMAL);
+		if (snId != 0 && splatNormalTexSlots[k] >= VkTextureCache::FIRST_DYNAMIC_SLOT)
+			anySplatNorm = true;
+	}
+
+	hasNormalsTexture       = (normId != 0 && normalsTexSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT);
+	hasSpecularTexture      = (spcId  != 0 && specularTexSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT);
+	hasBlendNormalsTexture  = (blendNrmId != 0 && blendNormalsTexSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT);
+	hasSkyReflectModTexture = (skyRefId != 0 && skyReflectModTexSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT);
+	hasLightEmissionTexture = (lightEmId != 0 && lightEmissionTexSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT);
+	hasSplatNormalTextures  = (splD != 0 && splatDistrTexSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT && anySplatNorm);
+	splatNormalDiffuseAlpha = (mapRendering != nullptr && mapRendering->splatDetailNormalDiffuseAlpha);
+	hasSplatTextures        = (splD != 0 && splT != 0
+		&& splatDistrTexSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT
+		&& splatDetailTexSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT);
+	mapTextureSlotsDirty = false;
 }
 
 void CVkRenderer::SyncMapResources()
@@ -5321,26 +5807,9 @@ void CVkRenderer::SyncMapResources()
 		if (!mapChanged)
 			return;
 
-		// Mirror SMF shading/detail/splat/specular/normals/blend-normals/splat-normals textures
-		const GLuint normId     = readMap->GetTexture(MAP_BASE_NORMALS_TEX);
-		const GLuint detId      = readMap->GetTexture(MAP_BASE_DETAIL_TEX);
-		const GLuint shdId      = readMap->GetTexture(MAP_BASE_SHADING_TEX);
-		const GLuint spcId      = readMap->GetTexture(MAP_SSMF_SPECULAR_TEX);
-		const GLuint splD       = readMap->GetTexture(MAP_SSMF_SPLAT_DISTRIB_TEX);
-		const GLuint splT       = readMap->GetTexture(MAP_SSMF_SPLAT_DETAIL_TEX);
-		const GLuint blendNrmId = readMap->GetTexture(MAP_SSMF_NORMALS_TEX);
-		const GLuint skyRefId   = readMap->GetTexture(MAP_SSMF_SKY_REFLECTION_TEX);
-		const GLuint lightEmId  = readMap->GetTexture(MAP_SSMF_LIGHT_EMISSION_TEX);
-
-		normalsTexSlot       = texCache.MirrorGLTexture(ctx, normId,     true,  false, VkTextureCache::FALLBACK_NORMAL);
-		detailTexSlot        = texCache.MirrorGLTexture(ctx, detId,      false, true,  VkTextureCache::FALLBACK_GREY);
-		shadingTexSlot       = texCache.MirrorGLTexture(ctx, shdId,      true,  false, VkTextureCache::FALLBACK_WHITE);
-		specularTexSlot      = texCache.MirrorGLTexture(ctx, spcId,      true,  false, VkTextureCache::FALLBACK_BLACK);
-		splatDistrTexSlot    = texCache.MirrorGLTexture(ctx, splD,       true,  false, VkTextureCache::FALLBACK_BLACK);
-		splatDetailTexSlot   = texCache.MirrorGLTexture(ctx, splT,       false, true,  VkTextureCache::FALLBACK_GREY);
-		blendNormalsTexSlot  = texCache.MirrorGLTexture(ctx, blendNrmId, true,  true,  VkTextureCache::FALLBACK_NORMAL);
-		skyReflectModTexSlot = texCache.MirrorGLTexture(ctx, skyRefId,   true,  true,  VkTextureCache::FALLBACK_BLACK);
-		lightEmissionTexSlot = texCache.MirrorGLTexture(ctx, lightEmId,  true,  true,  VkTextureCache::FALLBACK_BLACK);
+		SyncMapTextureSlots();
+		SyncMapNormalsAndShading();
+		shadingTexDirty = false;
 
 		// Upload SMF grass density byte map once per map load for Path Tracing grass micro-shadows
 		grassDensityTexSlot = VkTextureCache::FALLBACK_BLACK;
@@ -5362,27 +5831,6 @@ void CVkRenderer::SyncMapResources()
 				readMap->FreeInfoMap("grass", grassData);
 		}
 
-		bool anySplatNorm = false;
-		for (uint32_t k = 0; k < 4u; ++k) {
-			const GLuint snId = readMap->GetTexture(MAP_SSMF_SPLAT_NORMAL_TEX, k);
-			splatNormalTexSlots[k] = texCache.MirrorGLTexture(ctx, snId, false, true, VkTextureCache::FALLBACK_NORMAL);
-			if (snId != 0 && splatNormalTexSlots[k] >= VkTextureCache::FIRST_DYNAMIC_SLOT)
-				anySplatNorm = true;
-		}
-
-		hasNormalsTexture       = (normId != 0 && normalsTexSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT);
-		SyncMapNormalsAndShading();
-		shadingTexDirty = false;
-		hasSpecularTexture      = (spcId  != 0 && specularTexSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT);
-		hasBlendNormalsTexture  = (blendNrmId != 0 && blendNormalsTexSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT);
-		hasSkyReflectModTexture = (skyRefId != 0 && skyReflectModTexSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT);
-		hasLightEmissionTexture = (lightEmId != 0 && lightEmissionTexSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT);
-		hasSplatNormalTextures  = (splD != 0 && splatDistrTexSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT && anySplatNorm);
-		splatNormalDiffuseAlpha = (mapRendering != nullptr && mapRendering->splatDetailNormalDiffuseAlpha);
-		hasSplatTextures        = (splD != 0 && splT != 0
-			&& splatDistrTexSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT
-			&& splatDetailTexSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT);
-
 		// Only load the 35 water/caustic textures + coastmap when the map actually has visible water (loaded lazily if terraforming exposes water)
 		waterTexturesLoaded = false;
 		waterCausticSlots.clear();
@@ -5400,6 +5848,9 @@ void CVkRenderer::SyncMapResources()
 			static_cast<int>(grassDensityTexSlot >= VkTextureCache::FIRST_DYNAMIC_SLOT),
 			waterCausticSlots.size());
 	}
+
+	if (mapTextureSlotsDirty)
+		SyncMapTextureSlots();
 
 	// Refresh Vulkan heightmap incrementally (zero-stall async ring upload) when explosions/terraforming create craters
 	if (heightMapDirty && heightTexSlot != UINT32_MAX) {
@@ -5877,7 +6328,8 @@ void CVkRenderer::SyncInfoTextures()
 
 }
 
-size_t CVkRenderer::GatherGroundFlashes(uint32_t frameIdx)
+// areTracedLights: they light the scene as well, so the large ones only show faintly
+size_t CVkRenderer::GatherGroundFlashes(uint32_t frameIdx, bool areTracedLights)
 {
 	if (groundFlashVertBufs[frameIdx].mapped == nullptr || groundFlashIndxBufs[frameIdx].mapped == nullptr
 	 || projectileDrawer == nullptr || projectileDrawer->groundFXAtlas == nullptr
@@ -5892,7 +6344,6 @@ size_t CVkRenderer::GatherGroundFlashes(uint32_t frameIdx)
 
 	const bool fullSpec = gu->spectatingFullView;
 	const int myAlly = gu->myAllyTeam;
-	const bool ptActive = rt.supported && (rtxPathTracingConfig > 0);
 	for (CGroundFlash* gf : projectileHandler.groundFlashes) {
 		if (gf == nullptr)
 			continue;
@@ -5902,7 +6353,7 @@ size_t CVkRenderer::GatherGroundFlashes(uint32_t frameIdx)
 			continue;
 		const size_t beforeGf = elems.size();
 		gf->Draw();
-		if (ptActive && elems.size() > beforeGf) {
+		if (areTracedLights && elems.size() > beforeGf) {
 			float3 lCol;
 			float lRad = 0.0f;
 			float lInt = 0.0f;
@@ -5930,9 +6381,7 @@ size_t CVkRenderer::GatherGroundFlashes(uint32_t frameIdx)
 		auto* dstV = static_cast<VA_TYPE_PROJ*>(groundFlashVertBufs[frameIdx].mapped);
 		auto* dstI = static_cast<uint32_t*>(groundFlashIndxBufs[frameIdx].mapped);
 		for (size_t i = 0; i < copyV; ++i) {
-			VA_TYPE_PROJ v = elems[savedElems + i];
-			v.uvw.z += 4.0f; // groundFXAtlas resides in ubo.particleAtlas1[0..3] (layers 4..7)
-			dstV[i] = v;
+			dstV[i] = elems[savedElems + i];
 		}
 		const uint32_t baseElem = static_cast<uint32_t>(savedElems);
 		for (size_t i = 0; i < addedIndcs && copiedIndcs < maxI; ++i) {
@@ -6358,13 +6807,14 @@ RecoilVk::VkFeatureKind CVkRenderer::GetFeatureKind(const FeatureDef* def)
 	const auto treeParam = def->customParams.find("treeshader");
 	VkFeatureKind kind = VK_FEATURE_PLAIN;
 	if (def->name.find("raptor_egg") != std::string::npos)
-		kind = VK_FEATURE_PBR;
+		kind = VK_FEATURE_WRECK;
 	else if ((treeParam != def->customParams.end() && treeParam->second == "yes") || knownTreeNames.count(def->name) != 0)
 		kind = VK_FEATURE_TREE;
 	else if (GetCrystalGlow(def).size > 0.0f)
 		kind = VK_FEATURE_CRYSTAL;
-	else if (def->name.find("_dead") != std::string::npos || def->name.find("_heap") != std::string::npos
-	 || def->name.find("pilha_crystal") != std::string::npos || hasParam("cuspbr"))
+	else if (def->name.find("_dead") != std::string::npos || def->name.find("_heap") != std::string::npos)
+		kind = VK_FEATURE_WRECK;
+	else if (def->name.find("pilha_crystal") != std::string::npos || hasParam("cuspbr"))
 		kind = VK_FEATURE_PBR;
 	featureDefKinds[id] = kind;
 	return kind;
@@ -6476,6 +6926,7 @@ int CVkRenderer::GatherVisibleModels(
 	activeBatchIds.clear();
 	cpuIndirectCmds.clear();
 	modelItems.clear();
+	tracedProjectiles.clear();
 
 	if (mirroredVertCount == 0 || mirroredIndxCount == 0)
 		return 0;
@@ -6631,7 +7082,7 @@ int CVkRenderer::GatherVisibleModels(
 		inst.matOffset = packTransforms ? (frameTransformBase + packedTraCursor) : static_cast<uint32_t>(vis.srcTransform);
 		inst.bposeOffset = batchPackedBpose[bId];
 		resolveModelTextures(model, inst.tex1Slot, inst.tex2Slot, inst.ntcMatId);
-		inst.flags = isFeature ? (1u | (static_cast<uint32_t>(featureKind) << 4u)) : 0u;
+		inst.flags = isFeature ? (1u | ((static_cast<uint32_t>(featureKind) & 3u) << 4u) | ((featureKind == VK_FEATURE_WRECK) ? 0x1000000u : 0u)) : 0u;
 		if (isFeature && featureKind == VK_FEATURE_TREE && treesSway)
 			inst.flags |= 0x40u;
 		inst.normalTexSlot = normalSlot;
@@ -6733,6 +7184,8 @@ int CVkRenderer::GatherVisibleModels(
 		inst.flags = 2u | 4u | 128u | (255u << 8u) | (255u << 16u);
 		inst.buildProgress = -1.0f;
 		inst.normalTexSlot = VkTextureCache::FALLBACK_NORMAL;
+		if (rtxPathTracingConfig > 0)
+			tracedProjectiles.push_back({ static_cast<uint32_t>(modelItems.size() - 1), model, piece, Transform::Lerp(prev, curr, globalRendering->timeOffset) });
 	};
 	const auto pushFlyingPiece = [&](const auto& self, const CPieceProjectile* pp, const S3DModelPiece* piece, const Transform& prev, const Transform& curr) -> void {
 		const Transform& bpose = piece->bposeTransform;
@@ -7064,7 +7517,7 @@ void CVkRenderer::AddModelItemsToTlas()
 				};
 				rt.AddInstance(
 					pb.blas.deviceAddress, mat3x4, rtAlb, 0.4f, 0.5f,
-					inst.tex1Slot, inst.tex2Slot, pb.blas.vertAttrBase, inst.normalTexSlot
+					inst.tex1Slot, inst.tex2Slot, pb.blas.vertAttrBase, inst.normalTexSlot, false, static_cast<uint32_t>(obj->id + 1)
 				);
 			}
 		} else {
@@ -7097,6 +7550,52 @@ void CVkRenderer::AddModelItemsToTlas()
 				inst.tex1Slot, inst.tex2Slot, attrBase, inst.normalTexSlot, item.featureKind == VK_FEATURE_TREE
 			);
 		}
+	}
+
+	constexpr uint32_t UNOWNED = 0xFFFFFFu; // no light belongs to them
+	for (const TracedProjectile& projectile : tracedProjectiles) {
+		const VkModelInstance& inst = modelItems[projectile.item].instance;
+		const S3DModel* model = projectile.model;
+		VkDeviceAddress blasAddr = 0;
+		uint32_t attrBase = 0u;
+		if (projectile.piece != nullptr) {
+			const auto* pieceBlases = rt.GetOrBuildModelPieceBlases(
+				ctx,
+				cpuModelVerts.data(), static_cast<uint32_t>(mirroredVertCount),
+				cpuModelIndcs.data(), static_cast<uint32_t>(mirroredIndxCount),
+				model->indxStart, model->indxCount
+			);
+			if (pieceBlases == nullptr)
+				continue;
+			const SVertexData& vert = reinterpret_cast<const SVertexData*>(cpuModelVerts.data())[cpuModelIndcs[projectile.piece->indxStart]];
+			const uint32_t pieceIdx = static_cast<uint32_t>(vert.boneIDsLow[0]) + (static_cast<uint32_t>(vert.boneIDsHigh[0]) << 8u);
+			const auto it = std::find_if(pieceBlases->begin(), pieceBlases->end(), [&](const VkPieceBlas& pb) { return pb.pieceIdx == pieceIdx; });
+			if (it == pieceBlases->end())
+				continue;
+			blasAddr = it->blas.deviceAddress;
+			attrBase = it->blas.vertAttrBase;
+		} else {
+			blasAddr = rt.GetOrBuildModelBlas(
+				ctx,
+				cpuModelVerts.data(), static_cast<uint32_t>(mirroredVertCount),
+				cpuModelIndcs.data(), static_cast<uint32_t>(mirroredIndxCount),
+				traDataRef.data(), totalTraCount, transformsUploader.GetElemOffset(model),
+				model->indxStart, model->indxCount, &attrBase
+			);
+		}
+		if (blasAddr == 0)
+			continue;
+		const CMatrix44f m = projectile.transform.ToMatrix();
+		const float mat3x4[12] = {
+			m.m[0], m.m[4], m.m[8],  m.m[12],
+			m.m[1], m.m[5], m.m[9],  m.m[13],
+			m.m[2], m.m[6], m.m[10], m.m[14],
+		};
+		const float albedo[4] = { inst.teamColor[0], inst.teamColor[1], inst.teamColor[2], 0.0f };
+		rt.AddInstance(
+			blasAddr, mat3x4, albedo, 0.4f, 0.5f, inst.tex1Slot, inst.tex2Slot, attrBase, inst.normalTexSlot,
+			false, UNOWNED, VK_RT_MASK_PROJECTILE
+		);
 	}
 }
 
@@ -7170,6 +7669,138 @@ void CVkRenderer::WriteComputeSet(
 	ctx.fn.vkUpdateDescriptorSets(ctx.device, 10, writes, 0, nullptr);
 }
 
+VkImageView CVkRenderer::RecordBloom(VkCommandBuffer cmd, uint32_t frameIdx, VkImageView source, bool ofEffects)
+{
+	uint32_t numSteps = ofEffects ? BLOOM_STEPS : 0u;
+	const auto runStep = [&](VkImageView from, const VkImageObj& target, VkImageLayout targetLayout) {
+		VkDescriptorSet set = bloomSets[frameIdx][numSteps++];
+		WriteComputeSet(
+			set, uboBufs[frameIdx].buffer,
+			from, from, from, gDepth.view, from,
+			target.view, target.view, target.view, target.view
+		);
+		constexpr VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+		ctx.TransitionImage(cmd, target.image, VK_IMAGE_ASPECT_COLOR_BIT,
+			targetLayout, VK_IMAGE_LAYOUT_GENERAL,
+			stage, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+			stage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+		const VkDescriptorSet sets[2] = { texCache.bindlessSet, set };
+		ctx.fn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, postPipeLayout, 0, 2, sets, 0, nullptr);
+		ctx.fn.vkCmdDispatch(cmd, (target.extent.width + 7u) / 8u, (target.extent.height + 7u) / 8u, 1u);
+		ctx.TransitionImage(cmd, target.image, VK_IMAGE_ASPECT_COLOR_BIT,
+			VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			stage, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+			stage, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+	};
+
+	ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ofEffects ? effectGlowPipe : bloomPipe);
+	runStep(source, bloomImgs[0], VK_IMAGE_LAYOUT_UNDEFINED);
+	if (ofEffects)
+		ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bloomPipe);
+	for (uint32_t i = 1u; i < BLOOM_LEVELS; ++i)
+		runStep(bloomImgs[i - 1u].view, bloomImgs[i], VK_IMAGE_LAYOUT_UNDEFINED);
+	for (uint32_t i = BLOOM_LEVELS - 1u; i-- > 0u; )
+		runStep(bloomImgs[i + 1u].view, bloomImgs[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+	return bloomImgs[0].view;
+}
+
+// The game draws beams, plasma and fire over the finished image, in colours that end at white. This adds the glow that
+// such bright things have in the rest of the scene.
+void CVkRenderer::RecordEffectGlow(VkCommandBuffer cmd, uint32_t frameIdx, const VkImageObj& screen, const std::vector<int32_t>& draws)
+{
+	constexpr VkPipelineStageFlags2 compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+	constexpr VkPipelineStageFlags2 colorOutput = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+	constexpr VkPipelineStageFlags2 depthTests = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+	constexpr VkAccessFlags2 colorAccess = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+	constexpr VkAccessFlags2 storageAccess = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+
+	ctx.TransitionImage(cmd, effectGlowImg.image, VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+		compute, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, colorOutput, colorAccess);
+	ctx.TransitionImage(cmd, screenDepthStencilImg.image, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+		VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		depthTests, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+		depthTests, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+
+	VkRenderingAttachmentInfo colorAtt{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+	colorAtt.imageView = effectGlowImg.view;
+	colorAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+	colorAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	VkRenderingAttachmentInfo depthAtt{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+	depthAtt.imageView = screenDepthStencilImg.view;
+	depthAtt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	depthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	depthAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	VkRenderingInfo ri{ VK_STRUCTURE_TYPE_RENDERING_INFO };
+	ri.renderArea = { {0, 0}, effectGlowImg.extent };
+	ri.layerCount = 1u;
+	ri.colorAttachmentCount = 1u;
+	ri.pColorAttachments = &colorAtt;
+	ri.pDepthAttachment = &depthAtt;
+	ri.pStencilAttachment = &depthAtt;
+	ctx.fn.vkCmdBeginRendering(cmd, &ri);
+	for (const int32_t drawIdx : draws)
+		gl4Runtime.RecordDraw(ctx, cmd, drawIdx, effectGlowImg.format, screenDepthStencilFmt, effectGlowImg.extent, false, false, true);
+	ctx.fn.vkCmdEndRendering(cmd);
+
+	ctx.TransitionImage(cmd, effectGlowImg.image, VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		colorOutput, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, compute, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+	const VkImageView glow = RecordBloom(cmd, frameIdx, effectGlowImg.view, true);
+
+	ctx.TransitionImage(cmd, screen.image, VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+		colorOutput, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, compute, storageAccess);
+	VkDescriptorSet set = bloomSets[frameIdx][2u * BLOOM_STEPS];
+	WriteComputeSet(
+		set, uboBufs[frameIdx].buffer,
+		glow, glow, glow, gDepth.view, glow,
+		presentHdrImgs[frameIdx].view, presentColorImgs[frameIdx].view, glow, glow
+	);
+	const VkDescriptorSet sets[2] = { texCache.bindlessSet, set };
+	ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, effectGlowPipe);
+	ctx.fn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, postPipeLayout, 0, 2, sets, 0, nullptr);
+	ctx.fn.vkCmdDispatch(cmd, (screen.extent.width + 7u) / 8u, (screen.extent.height + 7u) / 8u, 1u);
+	ctx.TransitionImage(cmd, screen.image, VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+		compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, colorOutput, colorAccess);
+}
+
+void CVkRenderer::RecordLightGlow(VkCommandBuffer cmd, uint32_t frameIdx, const VkImageObj& screen)
+{
+	lightGlowPending = false;
+	const LightGlowPC pc{ { worldViewRect.offset.x, worldViewRect.offset.y }, lastFrameWasGenerated, particlesDrawnLastRender, hasFlashLayer };
+	constexpr VkPipelineStageFlags2 compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+	constexpr VkPipelineStageFlags2 colorOutput = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+	ctx.TransitionImage(cmd, screen.image, VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+		colorOutput, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+		compute, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+	constexpr VkPipelineStageFlags2 depthTests = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+	ctx.TransitionImage(cmd, screenDepthStencilImg.image, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+		VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		depthTests, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+		depthTests, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+	const VkImageView before = coveredOverlayImg.view;
+	const VkImageView light = lightGlowImg.view;
+	VkDescriptorSet set = bloomSets[frameIdx][2u * BLOOM_STEPS + 1u];
+	WriteComputeSet(
+		set, (lastFrameWasGenerated ? fgUboBufs : uboBufs)[frameIdx].buffer,
+		before, particleLayerImg.view, groundFlashImg.view, gDepth.view, light,
+		presentHdrImgs[frameIdx].view, presentColorImgs[frameIdx].view, light, light
+	);
+	const VkDescriptorSet sets[2] = { texCache.bindlessSet, set };
+	ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, lightGlowPipe);
+	ctx.fn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, postPipeLayout, 0, 2, sets, 0, nullptr);
+	ctx.fn.vkCmdPushConstants(cmd, postPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+	ctx.fn.vkCmdDispatch(cmd, (worldViewRect.extent.width + 7u) / 8u, (worldViewRect.extent.height + 7u) / 8u, 1u);
+	ctx.TransitionImage(cmd, screen.image, VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+		compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+		colorOutput, VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+}
+
 // The crystal lights of BAR's luaui/configs/DeferredLightsGL4config.lua
 const CVkRenderer::CrystalGlow& CVkRenderer::GetCrystalGlow(const FeatureDef* def)
 {
@@ -7219,31 +7850,377 @@ float CVkRenderer::GetCrystalPulse(const CrystalGlow& glow)
 	return 0.8f + 0.2f * std::cos(simFrame * glow.pulseRate);
 }
 
-uint32_t CVkRenderer::GatherDynamicLights(uint32_t frameIdx, bool includeUnitLights, bool highRecoilLights, uint32_t* outSpotCount)
+// VkDynamicLight::params[3] for vk_rtx_pathtrace_quality.comp, instead of a unit that the light belongs to
+static constexpr float LIGHT_WITHOUT_SOURCE = -1.0f;
+
+// Many lamps of units end within the unit in OpenGL. The path tracer lets their light fall on what is around it.
+static constexpr float MIN_LAMP_RANGE = 60.0f;
+
+// Moves and fades the lights like deferred_lights_gl4.vert.glsl, for vk_rtx_pathtrace_quality.comp
+void CVkRenderer::AddWidgetLights()
+{
+	// The widget draws after the world, so these are the lights of the last frame. It draws nothing without lights.
+	if (globalRendering->drawFrame - widgetLightsFrame > 1u)
+		return;
+
+	constexpr float TWO_PI = 6.2831853f;
+	const float now = static_cast<float>(gs->frameNum) + globalRendering->timeOffset;
+	const float moveTime = now - static_cast<float>(widgetLightsSimFrame);
+	const float alpha = std::clamp(globalRendering->timeOffset, 0.0f, 1.0f);
+	const float3 camPos = camera->GetPos();
+	const float pixelsPerRadian = static_cast<float>(globalRendering->viewSizeY) / (2.0f * std::max(camera->GetTanHalfFov(), 0.01f));
+	const auto& transforms = transformsMemStorage.GetData();
+	const size_t numTransforms = transformsMemStorage.GetSize();
+	const auto& uniforms = modelUniformsStorage.GetData();
+
+	size_t first = 0;
+	for (const WidgetLightGroup& group : widgetLightGroups) {
+		const std::span<const WidgetLight> lights(widgetLights.data() + first, group.count);
+		first += group.count;
+		for (const WidgetLight& wl : lights) {
+			const float radius = wl.posRadius[3] * group.radiusScale;
+			float strength = wl.color[3] * group.intensityScale;
+			if (!(radius > 1.0f) || !(strength > 0.0f))
+				continue;
+
+			float3 color(wl.color[0], wl.color[1], wl.color[2]);
+			float3 color2(wl.color2[0], wl.color2[1], wl.color2[2]);
+			Transform toWorld;
+			uint32_t unitID = 0u;
+			if (group.onUnits) {
+				const size_t base = wl.instData[0];
+				if (base + 1u >= numTransforms || wl.instData[1] >= uniforms.size() || (uniforms[wl.instData[1]].drawFlag & 0x1Fu) == 0u)
+					continue;
+				unitID = uniforms[wl.instData[1]].id;
+				toWorld = Transform::Lerp(transforms[base], transforms[base + 1u], alpha);
+				if (toWorld.t.distance(camPos) > pixelsPerRadian * radius)
+					continue;
+				if (wl.piece > 0u) {
+					const size_t piece = base + 2u * static_cast<size_t>(wl.piece);
+					if (piece + 1u >= numTransforms)
+						continue;
+					const Transform pieceTra = Transform::Lerp(transforms[piece], transforms[piece + 1u], alpha);
+					if (pieceTra.s <= 0.0f)
+						continue;
+					toWorld = toWorld * pieceTra;
+				}
+				const CTeam* team = teamHandler.IsValidTeam(wl.instData[2] & 0xFFu) ? teamHandler.Team(wl.instData[2] & 0xFFu) : nullptr;
+				if (team != nullptr) {
+					const float3 teamColor(team->color[0] / 255.0f, team->color[1] / 255.0f, team->color[2] / 255.0f);
+					if (std::min({ color.x, color.y, color.z }) < -0.01f) color = teamColor;
+					if (std::min({ color2.x, color2.y, color2.z }) < -99.0f) color2 = teamColor;
+				}
+			}
+
+			const float age = now - wl.timing[0];
+			const float lifeTime = wl.timing[1];
+			const float sustain = wl.timing[2];
+			if (lifeTime > 0.0f) {
+				strength *= (sustain > 1.0f)
+					? std::clamp((lifeTime - age) / ((lifeTime == sustain) ? 0.001f : lifeTime - sustain), 0.0f, 1.0f)
+					: std::clamp(std::exp(-100.0f * sustain * age), 0.0f, 1.0f);
+			}
+
+			const float colorTime = wl.color2[3];
+			float share2 = 0.0f;
+			if (group.onUnits) {
+				if (colorTime > 0.5f) {
+					share2 = 0.5f - 0.5f * std::cos(age * TWO_PI / colorTime);
+				} else if (colorTime <= -1.0f) {
+					const float pulse = std::max(-0.2f, std::sin(now * (2.0f / 30.0f) + static_cast<float>(unitID) * 0.1f)) + 0.2f;
+					share2 = (pulse - 1.0f) / colorTime;
+				}
+			} else if (colorTime > 1.0f) {
+				share2 = std::clamp(age / colorTime, 0.0f, 1.0f);
+			} else if (colorTime > 0.0f) {
+				share2 = 0.5f + 0.5f * std::cos(age * TWO_PI * colorTime);
+			}
+			color += (color2 - color) * share2;
+			color = float3(std::max(color.x, 0.0f), std::max(color.y, 0.0f), std::max(color.z, 0.0f));
+			const float peak = std::max({ color.x, color.y, color.z });
+
+			// What OpenGL adds to a gamma encoded grey surface next to the light, and linear light that looks as bright.
+			const bool blast = !group.onUnits && lifeTime > 0.0f && group.shape == WIDGET_LIGHT_POINT;
+			const float glow = 1.8f * strength * peak;
+			if (glow < 0.02f)
+				continue;
+			float irradiance = 5.0f * std::pow(glow, (group.onUnits || glow < 1.0f) ? 1.4f : 2.2f);
+			irradiance /= 1.0f + irradiance * (blast ? 1.0f / 600.0f : 1.0f / 150.0f);
+			const float intensity = irradiance / 4.5f; // DYNAMIC_LIGHT_GAIN in vk_linear_light.glsl
+
+			float3 pos(wl.posRadius[0], wl.posRadius[1], wl.posRadius[2]);
+			const float3 vec2(wl.posRadius2[0], wl.posRadius2[1], wl.posRadius2[2]);
+			float3 dirOrEnd;
+			float shape = 0.0f;
+			float cosInner = 0.0f;
+			if (group.shape == WIDGET_LIGHT_POINT) {
+				const float mode = wl.posRadius2[3];
+				if (mode == 0.0f) {
+					pos += vec2 * moveTime;
+				} else if (mode < 0.0f) {
+					const float3 phase = vec2 * (age * 0.2094395f);
+					pos += float3(std::sin(phase.x), std::sin(phase.y), std::sin(phase.z)) * -mode;
+				} else {
+					pos += vec2 * (age + age * age * (mode - 1.0f));
+				}
+			} else if (group.shape == WIDGET_LIGHT_BEAM) {
+				dirOrEnd = toWorld * vec2;
+			} else {
+				if (!group.onUnits)
+					pos += vec2 * moveTime;
+				dirOrEnd = toWorld.r.Rotate(vec2);
+				if (dirOrEnd.SqLength() < 1e-6f)
+					continue;
+				dirOrEnd.ANormalize();
+				shape = std::clamp(std::cos(wl.posRadius2[3]), 0.01f, 0.9995f);
+				cosInner = 1.0f - (1.0f - shape) * 0.35f;
+			}
+			pos = toWorld * pos;
+
+			float3 center = pos;
+			float viewRadius = std::max(radius * 1.15f, group.onUnits ? MIN_LAMP_RANGE : 0.0f);
+			if (group.shape == WIDGET_LIGHT_BEAM) {
+				center = (pos + dirOrEnd) * 0.5f;
+				viewRadius += pos.distance(center);
+			}
+			const float dist = std::max(center.distance(camPos) - viewRadius, 1.0f);
+			const float pixels = radius * pixelsPerRadian / dist;
+			if (!(pixels > 1.5f) || !camera->InView(center, viewRadius))
+				continue;
+
+			float emitter = std::clamp(radius * 0.02f, 1.5f, 8.0f);
+			if (blast)
+				emitter = std::clamp(radius * 0.08f, 3.0f, 60.0f);
+			if (group.shape == WIDGET_LIGHT_BEAM) {
+				emitter = std::clamp(radius * 0.05f, 1.0f, 4.0f);
+				shape = -emitter;
+			}
+
+			RankedLight rl{};
+			VkDynamicLight& light = rl.light;
+			light.posRadius[0] = pos.x;
+			light.posRadius[1] = pos.y;
+			light.posRadius[2] = pos.z;
+			light.posRadius[3] = radius * 1.15f;
+			light.colorIntensity[0] = color.x / peak;
+			light.colorIntensity[1] = color.y / peak;
+			light.colorIntensity[2] = color.z / peak;
+			light.colorIntensity[3] = intensity * std::min((pixels - 1.5f) * 0.5f, 1.0f);
+			light.dirSpot[0] = dirOrEnd.x;
+			light.dirSpot[1] = dirOrEnd.y;
+			light.dirSpot[2] = dirOrEnd.z;
+			light.dirSpot[3] = shape;
+			light.params[0] = emitter;
+			// The widget lights models more, or not at all
+			light.params[1] = (group.shape == WIDGET_LIGHT_CONE) ? cosInner : std::min(std::pow(std::max(1.0f + 2.0f * wl.factors[0], 0.0f), 2.2f) * (1.0f / 2.1f), 5.0f);
+			light.params[2] = std::clamp(wl.factors[2], 0.0f, 4.0f);
+			if (!group.onUnits || group.shape == WIDGET_LIGHT_CONE) {
+				// The factors of deferred_lights_gl4.frag.glsl
+				light.encoded[0] = 1.8f * strength * color.x;
+				light.encoded[1] = 1.8f * strength * color.y;
+				light.encoded[2] = 1.8f * strength * color.z;
+				light.encoded[3] = light.params[2] * (0.2f / 1.8f);
+				if (group.shape != WIDGET_LIGHT_CONE)
+					light.posRadius[3] = radius;
+			}
+			light.params[3] = group.onUnits ? static_cast<float>(unitID + 1u) : 0.0f;
+			rl.priority = light.colorIntensity[3] * light.posRadius[3] / (1.0f + dist * 0.0018f);
+			if (group.onUnits && group.shape == WIDGET_LIGHT_POINT) {
+				light.dirSpot[0] = light.posRadius[3]; // see GameRange()
+				light.posRadius[3] = std::max(light.posRadius[3], MIN_LAMP_RANGE);
+			}
+			if (!std::isfinite(rl.priority + pos.x + pos.y + pos.z + dirOrEnd.x + dirOrEnd.y + dirOrEnd.z))
+				continue;
+			rankedLights.push_back(rl);
+
+			// Muzzle flashes have a shorter sustain, and only what burns leaves embers
+			if (blast && radius >= 160.0f && sustain >= 3.0f && glow > 0.5f && color.x >= std::max(color.y, color.z) && embers.size() < 64u
+			 && CGround::GetHeightReal(pos.x, pos.z, false) > 0.0f
+			 && std::none_of(embers.begin(), embers.end(), [&](const Ember& ember) { return ember.startFrame == wl.timing[0] && ember.pos.SqDistance2D(pos) < 100.0f; }))
+				embers.push_back({ pos, radius, wl.timing[0] });
+		}
+	}
+}
+
+static bool IsProjectileVisible(const CProjectile* p)
+{
+	if (p->alwaysVisible || gu->spectatingFullView)
+		return true;
+	const int allyTeam = p->GetAllyteamID();
+	if (teamHandler.IsValidAllyTeam(allyTeam) && teamHandler.Ally(allyTeam, gu->myAllyTeam))
+		return true;
+	return (losHandler != nullptr) && losHandler->InLos(p, gu->myAllyTeam);
+}
+
+void CVkRenderer::AddFlame(const float3& origin, const float3& pos, float strength)
+{
+	constexpr float CELL_SIZE = 80.0f;
+	const auto cell = [](float coor) { return static_cast<uint64_t>(static_cast<int64_t>(std::floor(coor / CELL_SIZE)) & 0xFFFFF); };
+	Fire& fire = fires[cell(origin.x) | (cell(origin.y * 0.5f) << 20u) | (cell(origin.z) << 40u)];
+	fire.posSum += pos * strength;
+	fire.strength += strength;
+}
+
+void CVkRenderer::QueueFire(float fireType, const FireParticle* particles, uint32_t count)
+{
+	const float now = static_cast<float>(gs->frameNum) + globalRendering->timeOffset;
+	for (const FireParticle& p : std::span(particles, count)) {
+		const float age = now - p.posBirth[3];
+		if (p.type != fireType || age < 0.0f || age >= p.velLife[3])
+			continue;
+		// About what the vertex shaders of both effects do
+		const float t = age / p.velLife[3];
+		const float moved = (1.0f - std::exp(-0.12f * age)) / 0.12f;
+		const float3 origin(p.posBirth);
+		const float size = p.size * (1.0f + t);
+		const float alpha = p.tintAlpha[3] * std::min(t * 8.0f, 1.0f) * std::min((1.0f - t) * 2.5f, 1.0f);
+		AddFlame(origin, origin + float3(p.velLife) * moved, alpha * size * size);
+	}
+}
+
+void CVkRenderer::AddFireLights()
+{
+	// The engine's own effects show fire with few textures
+	if (fireTextures.empty() && projectileDrawer != nullptr && projectileDrawer->textureAtlas != nullptr) {
+		for (const auto& [name, entry] : projectileDrawer->textureAtlas->GetTextures()) {
+			const std::string lowerName = StringToLower(name);
+			if (lowerName.find("flame") != std::string::npos || lowerName.find("fire") != std::string::npos)
+				fireTextures.push_back(projectileDrawer->textureAtlas->GetTexturePtr(name));
+		}
+	}
+
+	for (const CProjectile* p : projectileHandler.GetActiveProjectiles(false)) {
+		if (p == nullptr || p->deleteMe || p->GetClass() != CSimpleParticleSystem::StaticClass())
+			continue;
+		const auto* particles = static_cast<const CSimpleParticleSystem*>(p);
+		if (std::find(fireTextures.begin(), fireTextures.end(), particles->GetParticleTexture()) == fireTextures.end() || !IsProjectileVisible(p))
+			continue;
+		float3 center;
+		const float brightness = particles->GetBrightness(center);
+		if (brightness > 0.0f)
+			AddFlame(center, center, brightness);
+	}
+
+	const float now = static_cast<float>(gs->frameNum) + globalRendering->timeOffset;
+	for (const auto& [cell, fire] : fires) {
+		const float phase = static_cast<float>(cell % 6283u) * 0.001f;
+		const float flicker = 1.0f + 0.12f * std::sin(now * 0.9f + phase) + 0.08f * std::sin(now * 2.3f + 2.0f * phase);
+		const float strength = 0.6f * fire.strength * flicker;
+		const float range = std::clamp(3.5f * std::sqrt(strength), 60.0f, 450.0f);
+		const float3 pos = fire.posSum / fire.strength;
+		if (strength < 20.0f || !camera->InView(pos, range))
+			continue;
+		RankedLight rl{};
+		rl.light.posRadius[0] = pos.x;
+		rl.light.posRadius[1] = pos.y;
+		rl.light.posRadius[2] = pos.z;
+		rl.light.posRadius[3] = range;
+		rl.light.colorIntensity[0] = 1.0f;
+		rl.light.colorIntensity[1] = 0.52f;
+		rl.light.colorIntensity[2] = 0.17f;
+		const float core = range * 0.23f; // see GetLightCore()
+		rl.light.colorIntensity[3] = std::min(strength / (4.5f * core * core), 0.6f);
+		rl.light.params[0] = std::clamp(range * 0.1f, 6.0f, 40.0f);
+		rl.light.params[1] = 1.0f;
+		rl.light.params[2] = 1.0f;
+		for (int i = 0; i < 3; ++i)
+			rl.light.encoded[i] = 0.4f * rl.light.colorIntensity[3] * rl.light.colorIntensity[i];
+		rl.light.encoded[3] = 0.3f;
+		rl.light.params[3] = LIGHT_WITHOUT_SOURCE;
+		rl.priority = rl.light.colorIntensity[3] * range / (1.0f + pos.distance(camera->GetPos()) * 0.0018f);
+		rankedLights.push_back(rl);
+	}
+
+	// The lights above end close to their flames. All flames of an area together light what is further away.
+	constexpr uint64_t GROUP_CELLS = 12u;
+	for (const auto& [cell, fire] : fires) {
+		Fire& group = fireGroups[((cell & 0xFFFFFu) / GROUP_CELLS) | (((cell >> 40u) / GROUP_CELLS) << 32u)];
+		group.posSum += fire.posSum;
+		group.strength += fire.strength;
+	}
+	for (const auto& [cell, group] : fireGroups) {
+		const float phase = static_cast<float>(cell % 6283u) * 0.001f;
+		const float strength = 0.6f * group.strength * (1.0f + 0.05f * std::sin(now * 0.7f + phase) + 0.04f * std::sin(now * 1.9f + 2.0f * phase));
+		if (strength < 20.0f)
+			continue;
+		const float range = std::min(10.0f * std::sqrt(strength), 2000.0f);
+		// Above the crowns of burning trees, which would keep most of the light to themselves
+		const float3 pos = group.posSum / group.strength + float3(0.0f, range * 0.06f, 0.0f);
+		if (!camera->InView(pos, range))
+			continue;
+		RankedLight rl{};
+		rl.light.posRadius[0] = pos.x;
+		rl.light.posRadius[1] = pos.y;
+		rl.light.posRadius[2] = pos.z;
+		rl.light.posRadius[3] = range;
+		rl.light.colorIntensity[0] = 1.0f;
+		rl.light.colorIntensity[1] = 0.52f;
+		rl.light.colorIntensity[2] = 0.17f;
+		const float core = range * 0.23f; // see GetLightCore()
+		rl.light.colorIntensity[3] = 1.4f * std::pow(lastRealFrameUbo.linearSunMap[3], 1.5f) * strength / (4.5f * core * core);
+		rl.light.params[0] = range * 0.06f;
+		rl.light.params[1] = 1.0f;
+		rl.light.params[2] = 0.4f;
+		rl.light.params[3] = LIGHT_WITHOUT_SOURCE;
+		rl.priority = rl.light.colorIntensity[3] * range / (1.0f + pos.distance(camera->GetPos()) * 0.0018f);
+		rankedLights.push_back(rl);
+	}
+	fireGroups.clear();
+	fires.clear();
+}
+
+void CVkRenderer::AddEmberLights()
+{
+	const float now = static_cast<float>(gs->frameNum) + globalRendering->timeOffset;
+	const auto lifeTime = [](const Ember& ember) { return std::clamp(10.0f + ember.radius * 0.11f, 24.0f, 75.0f); };
+	std::erase_if(embers, [&](const Ember& ember) { return now < ember.startFrame - 1.0f || now >= ember.startFrame + lifeTime(ember); });
+
+	for (const Ember& ember : embers) {
+		const float age = std::clamp((now - ember.startFrame) / lifeTime(ember), 0.0f, 1.0f);
+		const float3 pos = ember.pos + float3(0.0f, ember.radius * 0.1f * (age - 1.0f), 0.0f);
+		if (!camera->InView(pos, ember.radius))
+			continue;
+		RankedLight rl{};
+		rl.light.posRadius[0] = pos.x;
+		rl.light.posRadius[1] = pos.y;
+		rl.light.posRadius[2] = pos.z;
+		rl.light.posRadius[3] = ember.radius * 0.85f;
+		rl.light.colorIntensity[0] = 1.0f;
+		rl.light.colorIntensity[1] = mix(0.55f, 0.24f, std::sqrt(age));
+		rl.light.colorIntensity[2] = mix(0.20f, 0.04f, std::sqrt(age));
+		rl.light.colorIntensity[3] = 0.9f * std::exp(-3.0f * age) * (1.0f - age);
+		rl.light.params[0] = std::clamp(ember.radius * 0.06f, 4.0f, 50.0f);
+		rl.light.params[1] = 1.7f;
+		rl.light.params[2] = 0.5f;
+		rl.light.params[3] = LIGHT_WITHOUT_SOURCE;
+		rl.priority = rl.light.colorIntensity[3] * rl.light.posRadius[3] / (1.0f + pos.distance(camera->GetPos()) * 0.0018f);
+		rankedLights.push_back(rl);
+	}
+}
+
+uint32_t CVkRenderer::GatherDynamicLights(uint32_t frameIdx, bool includeUnitLights, bool highRecoilLights, bool linearLight, uint32_t* outSpotCount)
 {
 	if (outSpotCount != nullptr)
 		*outSpotCount = 0u;
 	if (dynLightBufs[frameIdx].mapped == nullptr || camera == nullptr)
 		return 0u;
 
-	struct RankedLight {
-		VkDynamicLight light;
-		float priority;
-	};
-	static std::vector<RankedLight> candidates;
+	std::vector<RankedLight>& candidates = rankedLights;
 	candidates.clear();
 	candidates.reserve(2048);
 
 	const float3 camPos = camera->GetPos();
 	const float rangeScale = includeUnitLights ? (highRecoilLights ? 0.95f : 0.85f) : 1.0f;
 	const float intScale   = includeUnitLights ? (highRecoilLights ? 0.65f : 0.48f) : 0.40f;
+	float owner = 0.0f; // of the next light in linear mode, which doesn't cast shadows of it
+	float unitLightScale = 1.0f;
 
 	const auto addLight = [&](
 		const float3& posA, float radius, const float3& col, float intensity, float prioBoost,
 		const float3& dirOrPosB, float typeW, float areaEmitR, float cosInner, float volStr, float bounceBoost
 	) {
 		const float effRadius = (radius >= 140.0f) ? radius : (radius * rangeScale);
-		const float effInt    = intensity * intScale;
+		const float effInt    = intensity * intScale * unitLightScale;
 		if (effInt <= 0.02f || effRadius <= 5.0f)
 			return;
 		float3 cullCenter = posA;
@@ -7268,15 +8245,15 @@ uint32_t CVkRenderer::GatherDynamicLights(uint32_t frameIdx, bool includeUnitLig
 		rl.light.colorIntensity[0] = std::clamp(col.x, 0.0f, 3.0f);
 		rl.light.colorIntensity[1] = std::clamp(col.y, 0.0f, 3.0f);
 		rl.light.colorIntensity[2] = std::clamp(col.z, 0.0f, 3.0f);
-		rl.light.colorIntensity[3] = std::clamp(effInt, 0.0f, 24.0f);
+		rl.light.colorIntensity[3] = std::clamp(effInt, 0.0f, linearLight ? 200.0f : 24.0f);
 		rl.light.dirSpot[0] = dirOrPosB.x;
 		rl.light.dirSpot[1] = dirOrPosB.y;
 		rl.light.dirSpot[2] = dirOrPosB.z;
 		rl.light.dirSpot[3] = typeW;
-		rl.light.params[0]  = std::clamp(areaEmitR, 2.5f, 18.0f);
-		rl.light.params[1]  = cosInner;
+		rl.light.params[0]  = std::clamp(areaEmitR, 2.5f, linearLight ? 160.0f : 18.0f);
+		rl.light.params[1]  = (linearLight && typeW <= 1e-4f) ? 1.0f : cosInner;
 		rl.light.params[2]  = std::clamp(volStr, 0.0f, 3.0f);
-		rl.light.params[3]  = std::clamp(bounceBoost, 0.5f, 3.0f);
+		rl.light.params[3]  = linearLight ? owner : std::clamp(bounceBoost, 0.5f, 3.0f);
 		rl.priority = prio;
 		candidates.push_back(rl);
 	};
@@ -7304,155 +8281,157 @@ uint32_t CVkRenderer::GatherDynamicLights(uint32_t frameIdx, bool includeUnitLig
 			std::clamp(capsuleR, 3.0f, 14.0f), 0.0f, volStr, 1.45f);
 	};
 
-	// 1. All active Ground Flashes (explosions, muzzle flashes, nukes, plasma impacts, seismic rings!)
-	const auto isProjVisible = [&](const CProjectile* p) -> bool {
-		if (p->alwaysVisible || gu->spectatingFullView)
-			return true;
-		const int allyTeam = p->GetAllyteamID();
-		if (teamHandler.IsValidAllyTeam(allyTeam) && teamHandler.Ally(allyTeam, gu->myAllyTeam))
-			return true;
-		return (losHandler != nullptr) && losHandler->InLos(p, gu->myAllyTeam);
-	};
-	const double nowSecs = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-	for (const CGroundFlash* gf : projectileHandler.groundFlashes) {
-		if (gf == nullptr)
-			continue;
-		if (!gf->alwaysVisible && !gu->spectatingFullView
-		 && (losHandler == nullptr || !losHandler->InAirLos(gf, gu->myAllyTeam)))
-			continue;
-		float3 col;
-		float radius = 0.0f;
-		float intensity = 0.0f;
-		if (gf->GetLightParams(col, radius, intensity)) {
-			const float blastBoost = std::clamp(radius / 140.0f, 1.0f, 6.5f);
-			const float flashInt = (intensity * 2.4f * blastBoost) / std::max(intScale, 0.25f);
-			const float3 liftPos = gf->pos + float3(0.0f, std::clamp(radius * 0.045f, 16.0f, 44.0f), 0.0f);
-			if (radius >= 450.0f) {
-				// Record/refresh 500ms cubic-out nuclear afterglow (Commander death / Nuke)
-				bool merged = false;
-				for (NuclearAfterglow& ag : nuclearAfterglows) {
-					const float dx = gf->pos.x - ag.pos[0];
-					const float dy = gf->pos.y - ag.pos[1];
-					const float dz = gf->pos.z - ag.pos[2];
-					if (dx * dx + dy * dy + dz * dz < 140.0f * 140.0f) {
-						if (radius > ag.radius) ag.radius = radius;
-						if (flashInt >= ag.peakIntensity * 0.65f) {
-							ag.peakIntensity = std::max(ag.peakIntensity, flashInt);
-							ag.color[0] = col.x; ag.color[1] = col.y; ag.color[2] = col.z;
-							ag.startSecs = nowSecs;
+	// The widget has better ones for explosions, projectiles and units
+	const bool useWidgetLights = linearLight && widgetLightsActive;
+	if (useWidgetLights) {
+		AddWidgetLights();
+		AddEmberLights();
+	}
+	if (linearLight)
+		AddFireLights();
+	if (!useWidgetLights) {
+		// 1. All active Ground Flashes (explosions, muzzle flashes, nukes, plasma impacts, seismic rings!)
+		const double nowSecs = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+		for (const CGroundFlash* gf : projectileHandler.groundFlashes) {
+			if (gf == nullptr)
+				continue;
+			if (!gf->alwaysVisible && !gu->spectatingFullView
+			 && (losHandler == nullptr || !losHandler->InAirLos(gf, gu->myAllyTeam)))
+				continue;
+			float3 col;
+			float radius = 0.0f;
+			float intensity = 0.0f;
+			if (gf->GetLightParams(col, radius, intensity)) {
+				const float blastBoost = std::clamp(radius / 140.0f, 1.0f, 6.5f);
+				const float flashInt = (intensity * 2.4f * blastBoost) / std::max(intScale, 0.25f);
+				const float3 liftPos = gf->pos + float3(0.0f, std::clamp(radius * 0.045f, 16.0f, 44.0f), 0.0f);
+				if (radius >= 450.0f) {
+					// Record/refresh 500ms cubic-out nuclear afterglow (Commander death / Nuke)
+					bool merged = false;
+					for (NuclearAfterglow& ag : nuclearAfterglows) {
+						const float dx = gf->pos.x - ag.pos[0];
+						const float dy = gf->pos.y - ag.pos[1];
+						const float dz = gf->pos.z - ag.pos[2];
+						if (dx * dx + dy * dy + dz * dz < 140.0f * 140.0f) {
+							if (radius > ag.radius) ag.radius = radius;
+							if (flashInt >= ag.peakIntensity * 0.65f) {
+								ag.peakIntensity = std::max(ag.peakIntensity, flashInt);
+								ag.color[0] = col.x; ag.color[1] = col.y; ag.color[2] = col.z;
+								ag.startSecs = nowSecs;
+							}
+							merged = true;
+							break;
 						}
-						merged = true;
-						break;
 					}
+					if (!merged && nuclearAfterglows.size() < 8u) {
+						NuclearAfterglow ag{};
+						ag.pos[0] = gf->pos.x; ag.pos[1] = gf->pos.y; ag.pos[2] = gf->pos.z;
+						ag.radius = radius;
+						ag.color[0] = col.x; ag.color[1] = col.y; ag.color[2] = col.z;
+						ag.peakIntensity = flashInt;
+						ag.startSecs = nowSecs;
+						nuclearAfterglows.push_back(ag);
+					}
+					continue;
 				}
-				if (!merged && nuclearAfterglows.size() < 8u) {
-					NuclearAfterglow ag{};
-					ag.pos[0] = gf->pos.x; ag.pos[1] = gf->pos.y; ag.pos[2] = gf->pos.z;
-					ag.radius = radius;
-					ag.color[0] = col.x; ag.color[1] = col.y; ag.color[2] = col.z;
-					ag.peakIntensity = flashInt;
-					ag.startSecs = nowSecs;
-					nuclearAfterglows.push_back(ag);
-				}
+				addLight(
+					liftPos,
+					radius * 1.45f, col, flashInt, 4.5f,
+					float3(0.0f, 0.0f, 0.0f), 0.0f,
+					std::clamp(radius * 0.006f, 2.5f, 5.5f), 0.0f, 2.0f, 1.9f
+				);
+			}
+		}
+		for (size_t i = 0; i < nuclearAfterglows.size(); ) {
+			const NuclearAfterglow& ag = nuclearAfterglows[i];
+			const double age = nowSecs - ag.startSecs;
+			if (age >= 0.50 || age < -0.50 || ag.radius <= 1.0f) {
+				nuclearAfterglows[i] = nuclearAfterglows.back();
+				nuclearAfterglows.pop_back();
 				continue;
 			}
+			const float u = std::clamp(static_cast<float>(age / 0.50), 0.0f, 1.0f);
+			const float inv = 1.0f - u;
+			const float decay = inv * inv * inv; // smooth cubic-out over 500ms
+			const float3 agPos(ag.pos[0], ag.pos[1] + std::clamp(ag.radius * 0.045f, 16.0f, 44.0f), ag.pos[2]);
+			const float agRad = std::max(ag.radius * 2.0f, 3000.0f);
 			addLight(
-				liftPos,
-				radius * 1.45f, col, flashInt, 4.5f,
+				agPos, agRad, float3(ag.color[0], ag.color[1], ag.color[2]), ag.peakIntensity * decay, 5.0f,
 				float3(0.0f, 0.0f, 0.0f), 0.0f,
-				std::clamp(radius * 0.006f, 2.5f, 5.5f), 0.0f, 2.0f, 1.9f
+				std::clamp(ag.radius * 0.006f, 2.5f, 5.5f), 0.0f, 2.0f, 1.9f
 			);
+			++i;
 		}
-	}
-	for (size_t i = 0; i < nuclearAfterglows.size(); ) {
-		const NuclearAfterglow& ag = nuclearAfterglows[i];
-		const double age = nowSecs - ag.startSecs;
-		if (age >= 0.50 || age < -0.50 || ag.radius <= 1.0f) {
-			nuclearAfterglows[i] = nuclearAfterglows.back();
-			nuclearAfterglows.pop_back();
-			continue;
-		}
-		const float u = std::clamp(static_cast<float>(age / 0.50), 0.0f, 1.0f);
-		const float inv = 1.0f - u;
-		const float decay = inv * inv * inv; // smooth cubic-out over 500ms
-		const float3 agPos(ag.pos[0], ag.pos[1] + std::clamp(ag.radius * 0.045f, 16.0f, 44.0f), ag.pos[2]);
-		const float agRad = std::max(ag.radius * 2.0f, 3000.0f);
-		addLight(
-			agPos, agRad, float3(ag.color[0], ag.color[1], ag.color[2]), ag.peakIntensity * decay, 5.0f,
-			float3(0.0f, 0.0f, 0.0f), 0.0f,
-			std::clamp(ag.radius * 0.006f, 2.5f, 5.5f), 0.0f, 2.0f, 1.9f
-		);
-		++i;
-	}
 
-	// 2. All active Weapon Projectiles (TRUE CAPSULE beamlasers & lightning bolts + bright plasma, missiles, flames & D-Gun!)
-	const auto& projs = projectileHandler.GetSyncedProjectiles();
-	for (const CProjectile* p : projs) {
-		if (p == nullptr || !p->weapon || p->deleteMe || !isProjVisible(p))
-			continue;
-		const auto* wp = static_cast<const CWeaponProjectile*>(p);
-		const WeaponDef* wd = wp->GetWeaponDef();
-		if (wd == nullptr)
-			continue;
-
-		float3 col = wd->visuals.color;
-		if (col.SqLength() < 0.01f)
-			col = float3(1.0f, 0.72f, 0.30f);
-
-		const uint32_t pType = p->GetProjectileType();
-		const float baseIntensity = std::clamp(wd->intensity, 0.55f, 2.8f) * 1.35f;
-		const float flare = std::max(wd->visuals.laserflaresize, wd->visuals.thickness);
-
-		if (pType == WEAPON_LIGHTNING_PROJECTILE) {
-			// Full start->target glowing electric lightning capsule!
-			const float rad = std::clamp(115.0f + flare * 14.0f, 115.0f, 220.0f);
-			tryAddCapsule(
-				wp->GetStartPos() + float3(0.0f, 8.0f, 0.0f),
-				wp->GetTargetPos() + float3(0.0f, 10.0f, 0.0f),
-				6.0f, rad, col * 1.15f, baseIntensity * 1.35f, 2.8f, 1.70f
-			);
-		} else if (pType == WEAPON_BEAMLASER_PROJECTILE || pType == WEAPON_LARGEBEAMLASER_PROJECTILE) {
-			// Full start->target continuous glowing laser beam capsule illuminating everything underneath!
-			const float rad = std::clamp(105.0f + flare * 12.0f + (wd->largeBeamLaser ? 95.0f : 0.0f), 105.0f, 290.0f);
-			const float boost = wd->largeBeamLaser ? 1.85f : 1.25f;
-			tryAddCapsule(
-				wp->GetStartPos() + float3(0.0f, 6.0f, 0.0f),
-				wp->GetTargetPos() + float3(0.0f, 8.0f, 0.0f),
-				wd->largeBeamLaser ? 10.0f : 5.5f, rad, col, baseIntensity * boost, 2.7f, 1.80f
-			);
-		} else if (pType == WEAPON_LASER_PROJECTILE) {
-			const float rad = std::clamp(95.0f + flare * 11.0f, 95.0f, 210.0f);
-			tryAddPoint(p->drawPos + float3(0.0f, 9.0f, 0.0f), rad, col, baseIntensity * 1.25f, 2.3f, 1.30f, 1.35f);
-		} else if (pType == WEAPON_FIREBALL_PROJECTILE || pType == WEAPON_FLAME_PROJECTILE) {
-			tryAddPoint(p->drawPos + float3(0.0f, 12.0f, 0.0f), 125.0f, float3(1.15f, 0.50f, 0.12f), 1.35f, 2.2f, 1.55f, 1.50f);
-		} else {
-			const float rad = std::clamp(88.0f + flare * 9.0f + (wd->targetable ? 115.0f : 0.0f), 88.0f, 240.0f);
-			tryAddPoint(p->drawPos + float3(0.0f, 9.0f, 0.0f), rad, col, baseIntensity * 1.15f, 2.2f, 1.25f, 1.30f);
-		}
-	}
-
-	// 2b. Unsynced CBitmapMuzzleFlame emitters (Commander spawn beam/burst, explosion flares, muzzle flashes)
-	{
-		uint32_t unsyncedEmitted = 0u;
-		const auto& uProjs = projectileHandler.GetActiveProjectiles(false);
-		for (const CProjectile* p : uProjs) {
-			if (unsyncedEmitted >= 256u)
-				break;
-			if (p == nullptr || p->deleteMe || !isProjVisible(p))
+		// 2. All active Weapon Projectiles (TRUE CAPSULE beamlasers & lightning bolts + bright plasma, missiles, flames & D-Gun!)
+		const auto& projs = projectileHandler.GetSyncedProjectiles();
+		for (const CProjectile* p : projs) {
+			if (p == nullptr || !p->weapon || p->deleteMe || !IsProjectileVisible(p))
 				continue;
-			float3 posA, posB, col;
-			float rad = 0.0f, inten = 0.0f;
-			bool isCap = false;
-			if (!p->GetDynamicLightParams(posA, posB, col, rad, inten, isCap))
+			const auto* wp = static_cast<const CWeaponProjectile*>(p);
+			const WeaponDef* wd = wp->GetWeaponDef();
+			if (wd == nullptr)
 				continue;
-			const float effI = (inten * 1.45f) / std::max(intScale, 0.30f);
-			if (isCap) {
-				tryAddCapsule(posA, posB, std::clamp(rad * 0.008f, 3.0f, 5.5f), rad, col, effI, 3.6f, 1.85f);
+
+			float3 col = wd->visuals.color;
+			if (col.SqLength() < 0.01f)
+				col = float3(1.0f, 0.72f, 0.30f);
+
+			const uint32_t pType = p->GetProjectileType();
+			const float baseIntensity = std::clamp(wd->intensity, 0.55f, 2.8f) * 1.35f;
+			const float flare = std::max(wd->visuals.laserflaresize, wd->visuals.thickness);
+
+			if (pType == WEAPON_LIGHTNING_PROJECTILE) {
+				// Full start->target glowing electric lightning capsule!
+				const float rad = std::clamp(115.0f + flare * 14.0f, 115.0f, 220.0f);
+				tryAddCapsule(
+					wp->GetStartPos() + float3(0.0f, 8.0f, 0.0f),
+					wp->GetTargetPos() + float3(0.0f, 10.0f, 0.0f),
+					6.0f, rad, col * 1.15f, baseIntensity * 1.35f, 2.8f, 1.70f
+				);
+			} else if (pType == WEAPON_BEAMLASER_PROJECTILE || pType == WEAPON_LARGEBEAMLASER_PROJECTILE) {
+				// Full start->target continuous glowing laser beam capsule illuminating everything underneath!
+				const float rad = std::clamp(105.0f + flare * 12.0f + (wd->largeBeamLaser ? 95.0f : 0.0f), 105.0f, 290.0f);
+				const float boost = wd->largeBeamLaser ? 1.85f : 1.25f;
+				tryAddCapsule(
+					wp->GetStartPos() + float3(0.0f, 6.0f, 0.0f),
+					wp->GetTargetPos() + float3(0.0f, 8.0f, 0.0f),
+					wd->largeBeamLaser ? 10.0f : 5.5f, rad, col, baseIntensity * boost, 2.7f, 1.80f
+				);
+			} else if (pType == WEAPON_LASER_PROJECTILE) {
+				const float rad = std::clamp(95.0f + flare * 11.0f, 95.0f, 210.0f);
+				tryAddPoint(p->drawPos + float3(0.0f, 9.0f, 0.0f), rad, col, baseIntensity * 1.25f, 2.3f, 1.30f, 1.35f);
+			} else if (pType == WEAPON_FIREBALL_PROJECTILE || pType == WEAPON_FLAME_PROJECTILE) {
+				tryAddPoint(p->drawPos + float3(0.0f, 12.0f, 0.0f), 125.0f, float3(1.15f, 0.50f, 0.12f), 1.35f, 2.2f, 1.55f, 1.50f);
 			} else {
-				addLight(posA, rad, col, effI, 3.2f, float3(0.0f, 0.0f, 0.0f), 0.0f,
-					std::clamp(rad * 0.03f, 2.5f, 7.0f), 0.0f, 1.65f, 1.60f);
+				const float rad = std::clamp(88.0f + flare * 9.0f + (wd->targetable ? 115.0f : 0.0f), 88.0f, 240.0f);
+				tryAddPoint(p->drawPos + float3(0.0f, 9.0f, 0.0f), rad, col, baseIntensity * 1.15f, 2.2f, 1.25f, 1.30f);
 			}
-			++unsyncedEmitted;
+		}
+
+		// 2b. Unsynced CBitmapMuzzleFlame emitters (Commander spawn beam/burst, explosion flares, muzzle flashes)
+		{
+			uint32_t unsyncedEmitted = 0u;
+			const auto& uProjs = projectileHandler.GetActiveProjectiles(false);
+			for (const CProjectile* p : uProjs) {
+				if (unsyncedEmitted >= 256u)
+					break;
+				if (p == nullptr || p->deleteMe || !IsProjectileVisible(p))
+					continue;
+				float3 posA, posB, col;
+				float rad = 0.0f, inten = 0.0f;
+				bool isCap = false;
+				if (!p->GetDynamicLightParams(posA, posB, col, rad, inten, isCap))
+					continue;
+				const float effI = (inten * 1.45f) / std::max(intScale, 0.30f);
+				if (isCap) {
+					tryAddCapsule(posA, posB, std::clamp(rad * 0.008f, 3.0f, 5.5f), rad, col, effI, 3.6f, 1.85f);
+				} else {
+					addLight(posA, rad, col, effI, 3.2f, float3(0.0f, 0.0f, 0.0f), 0.0f,
+						std::clamp(rad * 0.03f, 2.5f, 7.0f), 0.0f, 1.65f, 1.60f);
+				}
+				++unsyncedEmitted;
+			}
 		}
 	}
 
@@ -7460,6 +8439,9 @@ uint32_t CVkRenderer::GatherDynamicLights(uint32_t frameIdx, bool includeUnitLig
 	{
 		const float simSecs = (static_cast<float>(std::max(0, gs->frameNum)) + globalRendering->timeOffset) / static_cast<float>(GAME_SPEED);
 		const float headDistSq = highRecoilLights ? (2200.0f * 2200.0f) : (1650.0f * 1650.0f);
+		// Meant for gamma encoded colours. Next to a building, this is about as bright as sunlight in linear ones.
+		if (linearLight)
+			unitLightScale = 0.06f;
 
 		float3 lightTeamCols[MAX_TEAMS];
 		const int nTeams = std::min<int>(teamHandler.ActiveTeams(), MAX_TEAMS);
@@ -7501,6 +8483,9 @@ uint32_t CVkRenderer::GatherDynamicLights(uint32_t frameIdx, bool includeUnitLig
 			}
 			if (!includeUnitLights && !isCommander)
 				continue;
+			if (useWidgetLights && isCommander)
+				continue;
+			owner = static_cast<float>(u->id + 1);
 
 			const float3 mid = u->drawMidPos;
 			const float uRad = std::max(u->radius, 12.0f);
@@ -7574,6 +8559,8 @@ uint32_t CVkRenderer::GatherDynamicLights(uint32_t frameIdx, bool includeUnitLig
 			const bool isEnergyConv = (ud->makesResources.metal > 0.05f && ud->upkeep.energy > 10.0f);
 			const bool isEnergyStore = (ud->storage.energy >= 1000.0f && ud->IsImmobileUnit());
 			const bool isHero = (ud->cost.metal >= 2400.0f);
+			if (useWidgetLights && !isFusion && !ud->needGeo)
+				continue;
 
 			if (isFusion) {
 				const float scale = std::clamp(std::sqrt(energyOut / 1000.0f), 0.75f, 2.1f);
@@ -7655,8 +8642,11 @@ uint32_t CVkRenderer::GatherDynamicLights(uint32_t frameIdx, bool includeUnitLig
 		}
 	}
 
+	owner = LIGHT_WITHOUT_SOURCE;
+	unitLightScale = 1.0f;
+
 	// 4. Light of crystals on the ground around them (vk_model.frag adds their own glow)
-	if (includeUnitLights) {
+	if (includeUnitLights && !useWidgetLights) {
 		// Maps can have thousands of features, so the crystals among them are only looked up now and then
 		if (frameCounter >= nextCrystalScanFrame) {
 			nextCrystalScanFrame = frameCounter + 60u;
@@ -7689,6 +8679,9 @@ uint32_t CVkRenderer::GatherDynamicLights(uint32_t frameIdx, bool includeUnitLig
 		std::partial_sort(candidates.begin(), candidates.begin() + maxLights, candidates.end(),
 			[](const RankedLight& a, const RankedLight& b) { return a.priority > b.priority; });
 		candidates.resize(maxLights);
+	} else if (linearLight) {
+		// vk_rtx_pathtrace_quality.comp expects the strongest ones first
+		std::sort(candidates.begin(), candidates.end(), [](const RankedLight& a, const RankedLight& b) { return a.priority > b.priority; });
 	}
 
 	// In raster mode (!includeUnitLights), only Commander spotlights are emitted, so partitioning them
@@ -7723,7 +8716,7 @@ void CVkRenderer::WriteRtSet(
 )
 {
 	const uint32_t rtSlot = frameIdx % MAX_FRAMES_IN_FLIGHT;
-	const uint64_t key[21] = {
+	const uint64_t key[22] = {
 		reinterpret_cast<uint64_t>(uboBuf),
 		reinterpret_cast<uint64_t>(rt.tlas[rtSlot]),
 		reinterpret_cast<uint64_t>(rt.rtMetaBuf[rtSlot].buffer),
@@ -7738,9 +8731,9 @@ void CVkRenderer::WriteRtSet(
 		reinterpret_cast<uint64_t>(rtxOutView), reinterpret_cast<uint64_t>(hdrOutView),
 		reinterpret_cast<uint64_t>(rtxSpecHistView), reinterpret_cast<uint64_t>(rtxMomHistView),
 		reinterpret_cast<uint64_t>(prevNrmDepthView), reinterpret_cast<uint64_t>(rtxSpecOutView),
-		reinterpret_cast<uint64_t>(rtxMomOutView)
+		reinterpret_cast<uint64_t>(rtxMomOutView), reinterpret_cast<uint64_t>(lightGlowImg.view)
 	};
-	if (IsDescCacheHit(dstSet, key, 21u))
+	if (IsDescCacheHit(dstSet, key, 22u))
 		return;
 
 	VkDescriptorBufferInfo uboInfo{ uboBuf, 0, sizeof(VkFrameUBO) };
@@ -7774,8 +8767,9 @@ void CVkRenderer::WriteRtSet(
 		{ VK_NULL_HANDLE, rtxSpecOutView, VK_IMAGE_LAYOUT_GENERAL },
 		{ VK_NULL_HANDLE, rtxMomOutView,  VK_IMAGE_LAYOUT_GENERAL },
 	};
+	VkDescriptorImageInfo lightGlowInfo{ VK_NULL_HANDLE, lightGlowImg.view, VK_IMAGE_LAYOUT_GENERAL };
 
-	VkWriteDescriptorSet writes[19]{};
+	VkWriteDescriptorSet writes[20]{};
 	writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 	writes[0].dstSet = dstSet; writes[0].dstBinding = 0; writes[0].descriptorCount = 1;
 	writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; writes[0].pBufferInfo = &uboInfo;
@@ -7821,7 +8815,11 @@ void CVkRenderer::WriteRtSet(
 	writes[18].dstSet = dstSet; writes[18].dstBinding = 18; writes[18].descriptorCount = 1;
 	writes[18].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; writes[18].pBufferInfo = &rlTileInfo;
 
-	ctx.fn.vkUpdateDescriptorSets(ctx.device, 19, writes, 0, nullptr);
+	writes[19].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	writes[19].dstSet = dstSet; writes[19].dstBinding = 19; writes[19].descriptorCount = 1;
+	writes[19].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; writes[19].pImageInfo = &lightGlowInfo;
+
+	ctx.fn.vkUpdateDescriptorSets(ctx.device, (lightGlowImg.view != VK_NULL_HANDLE) ? 20u : 19u, writes, 0, nullptr);
 }
 
 void CVkRenderer::WriteSvgfSet(
@@ -8046,7 +9044,10 @@ bool CVkRenderer::RenderWorld()
 		if (!EnsureComputePipeline(kVkRtxRecoilLightsCullCompSpv, kVkRtxRecoilLightsCullCompSpvWords, rtPipeLayout, rtxRecoilLightsCullPipe)
 		 || !EnsureComputePipeline(kVkRtxPathQualityCompSpv, kVkRtxPathQualityCompSpvWords, rtPipeLayout, rtxPathQualityPipe)
 		 || !EnsureComputePipeline(kVkRtxSvgfAtrousCompSpv, kVkRtxSvgfAtrousCompSpvWords, svgfPipeLayout, rtxSvgfAtrousPipe)
-		 || !EnsureComputePipeline(kVkRtxSvgfCompositeCompSpv, kVkRtxSvgfCompositeCompSpvWords, svgfPipeLayout, rtxSvgfCompositePipe)) {
+		 || !EnsureComputePipeline(kVkRtxQualityCompositeCompSpv, kVkRtxQualityCompositeCompSpvWords, svgfPipeLayout, rtxQualityCompositePipe)
+		 || !EnsureComputePipeline(kVkBloomCompSpv, kVkBloomCompSpvWords, postPipeLayout, bloomPipe)
+		 || !EnsureComputePipeline(kVkEffectGlowCompSpv, kVkEffectGlowCompSpvWords, postPipeLayout, effectGlowPipe)
+		 || !EnsureComputePipeline(kVkLightGlowCompSpv, kVkLightGlowCompSpvWords, postPipeLayout, lightGlowPipe)) {
 			wantPathTraceQuality = false;
 			wantPathTrace = false;
 		}
@@ -8066,7 +9067,7 @@ bool CVkRenderer::RenderWorld()
 	}
 
 	const bool wantDlssRr = wantPathTrace && (activeDlss != DlssMode::Off) && dlssRrConfig && dlss.IsNgxRrActive();
-	dlss.Configure(displayExt, activeDlss, wantDlssRr);
+	dlss.Configure(displayExt, activeDlss, wantDlssRr, wantPathTraceQuality);
 
 	VkExtent2D renderExt = dlss.renderExtent;
 	if (activeDlss == DlssMode::Off && qp.renderScale < 0.999f) {
@@ -8089,16 +9090,18 @@ bool CVkRenderer::RenderWorld()
 	const VkFormat colorFmt = GetSceneColorFormat(anyRtx || activeDlss != DlssMode::Off || effFrameGen || hdrActive);
 	if (!CreateRenderTargets(
 		colorFmt, renderExt, displayExt,
-		anyRtx, (activeDlss != DlssMode::Off), effFrameGen, needAuxGbuf,
+		anyRtx, (activeDlss != DlssMode::Off), effFrameGen, needAuxGbuf, wantPathTraceQuality,
 		needShadowMapPass ? shadowMapSize : 0u, qp.waterReflSize))
 		return false;
 
 	// 2x Frame Generation cadence: alternate between full Vulkan render and ~0.25 ms compute interpolated frame!
 	if (effFrameGen && fgHasTwoRealFrames && fgNextIsGenerated) {
 		fgNextIsGenerated = false;
+		fires.clear(); // the widgets queue their particles in every frame
 		return RenderFrameGenIntermediate();
 	}
 	lastFrameWasGenerated = false;
+	hasLightGlow = false;
 
 	SyncMapResources();
 	SyncInfoTextures();
@@ -8248,7 +9251,7 @@ bool CVkRenderer::RenderWorld()
 			if (wantNanoParticles)
 				nanoInstCount = NanoParticles::CollectForVulkan(nanoInstBufs[fi].mapped, maxNanos, nanoBounds);
 		} else if (job == 1) {
-			numDynLights = gatherLights ? GatherDynamicLights(fi, gatherUnitLights, highRecoilLights, &numSpotLights) : 0u;
+			numDynLights = gatherLights ? GatherDynamicLights(fi, gatherUnitLights, highRecoilLights, wantPathTraceQuality, &numSpotLights) : 0u;
 		} else if (job == 2) {
 			if (wantDecals && decalBaseSlot != UINT32_MAX)
 				decalCount = GatherGroundDecals(fi, qp.maxDecals, decalBaseSlot, decalLayerSlots);
@@ -8307,7 +9310,7 @@ bool CVkRenderer::RenderWorld()
 		AddModelItemsToTlas();
 	}
 
-	const size_t groundFlashIndxCount = GatherGroundFlashes(fi);
+	const size_t groundFlashIndxCount = GatherGroundFlashes(fi, wantPathTrace && !(wantPathTraceQuality && widgetLightsActive));
 
 	// Build Vulkan camera matrices + Halton sub-pixel jitter
 	float jx = 0.0f, jy = 0.0f;
@@ -8332,6 +9335,17 @@ bool CVkRenderer::RenderWorld()
 	const uint32_t activeShadowSize = std::max(1u, curShadowMapSize);
 	const ShadowFit shadowFit = FitShadowMap(camera, sunDir3, activeShadowSize);
 	const CMatrix44f& shadowVP = shadowFit.viewProj;
+
+	// Nothing of the last frame is of use after a jump, such as by a click on the minimap
+	if (wantPathTraceQuality && hasPrevFrame) {
+		const float height = camera->GetPos().y - CGround::GetHeightReal(camera->GetPos().x, camera->GetPos().z, false);
+		if (camera->GetPos().distance(prevCameraPos) > std::max(height, 200.0f) * 0.5f || camera->GetDir().dot(prevCameraDir) < 0.87f) {
+			hasPrevFrame = false;
+			dlss.RequestReset();
+		}
+	}
+	prevCameraPos = camera->GetPos();
+	prevCameraDir = camera->GetDir();
 
 	// Populate FrameUBO
 	VkFrameUBO ubo{};
@@ -8384,12 +9398,14 @@ bool CVkRenderer::RenderWorld()
 	ubo.sunAmbientModel[0] = sunLighting->modelAmbientColor.x;
 	ubo.sunAmbientModel[1] = sunLighting->modelAmbientColor.y;
 	ubo.sunAmbientModel[2] = sunLighting->modelAmbientColor.z;
-	ubo.sunAmbientModel[3] = globalRendering->timeOffset;
+	ubo.sunAmbientModel[3] = std::max(globalRendering->timeOffset, 0.0f);
 
 	ubo.sunSpecularModel[0] = sunLighting->modelSpecularColor.x;
 	ubo.sunSpecularModel[1] = sunLighting->modelSpecularColor.y;
 	ubo.sunSpecularModel[2] = sunLighting->modelSpecularColor.z;
-	ubo.sunSpecularModel[3] = hasPrevFrame ? prevFrameTimeOffset : globalRendering->timeOffset;
+	// Relative to the poses of the current simulation frame
+	ubo.sunSpecularModel[3] = hasPrevFrame
+		? std::max(prevFrameTimeOffset, 0.0f) - static_cast<float>(std::clamp(gs->frameNum - prevDrawnSimFrame, 0, 3)) : ubo.sunAmbientModel[3];
 
 	const bool drawWater = globalRendering->drawWater && readMap->HasVisibleWater() && MayWaterBeOnScreen();
 	waterDrawnLastRender = drawWater;
@@ -8439,6 +9455,7 @@ bool CVkRenderer::RenderWorld()
 	ubo.voidParams[1] = mapRendering->voidWater ? 1.0f : 0.0f;
 	ubo.voidParams[2] = mapInfo->map.voidAlphaMin;
 	ubo.voidParams[3] = static_cast<float>(damageNoiseSlot);
+	ubo.linearAmbientModel[3] = featureBrightnessConfig;
 
 	ubo.waterBaseColor[0] = waterRendering->baseColor.x;
 	ubo.waterBaseColor[1] = waterRendering->baseColor.y;
@@ -8488,7 +9505,7 @@ bool CVkRenderer::RenderWorld()
 	if (wantRtxShadows)       flags |= VK_FLAG_RTX_SHADOWS;
 	if (wantRtxGi)            flags |= VK_FLAG_RTX_GI;
 	if (wantPathTrace)        flags |= VK_FLAG_RTX_PATHTRACING;
-	if (wantPathTraceQuality) flags |= VK_FLAG_RTX_PATHTRACING_QUALITY;
+	if (wantPathTraceQuality) flags |= VK_FLAG_RTX_PATHTRACING_QUALITY | VK_FLAG_LINEAR_LIGHT;
 	if (effRecoilLights >= 1)   flags |= VK_FLAG_RECOILLIGHTS;
 	if (effRecoilLights >= 2)   flags |= VK_FLAG_RECOILLIGHTS_HIGH;
 	if (useShadowMap)         flags |= VK_FLAG_USE_SHADOWMAP;
@@ -8515,7 +9532,7 @@ bool CVkRenderer::RenderWorld()
 	if (!anyRtx && !hdrActive)    flags |= VK_FLAG_CLAMP_OUTPUT;
 	if (frameCounter - widgetSharpenFrame <= 2u) flags |= VK_FLAG_WIDGET_SHARPEN;
 
-	// Freeze RT Monte-Carlo frame seed when paused with an unchanged camera so 1-SPP DLSS-RR converges cleanly
+	// Without Ray Reconstruction, which needs new noise in every frame, a frozen seed keeps a paused image still
 	bool camUnchanged = hasPrevFrame;
 	if (camUnchanged) {
 		for (int mi = 0; mi < 16; ++mi) {
@@ -8526,7 +9543,7 @@ bool CVkRenderer::RenderWorld()
 		}
 	}
 	uint32_t rtSeedFrame = frameCounter;
-	if (gs != nullptr && gs->paused && camUnchanged) {
+	if (gs != nullptr && gs->paused && camUnchanged && !(wantDlssRr && wantPathTraceQuality)) {
 		if (!pausedSeedValid) {
 			pausedSeedFrame = frameCounter;
 			pausedSeedValid = true;
@@ -8789,7 +9806,7 @@ bool CVkRenderer::RenderWorld()
 
 	// Build planar reflection UBO (mirrored across y = 0 plane via viewMat * diag(1,-1,1,1))
 	const uint32_t activeReflSize = std::max(1u, curWaterReflSize);
-	const bool doWaterReflPass = drawWater && (bwReflection > 0) && (qp.waterReflSize > 0u);
+	const bool doWaterReflPass = drawWater && (bwReflection > 0) && (qp.waterReflSize > 0u) && !wantPathTraceQuality;
 	uint32_t reflTerrDrawCount = mainTerrDrawCount;
 	if (doWaterReflPass) {
 		VkFrameUBO reflUbo = ubo;
@@ -8847,6 +9864,7 @@ bool CVkRenderer::RenderWorld()
 	ubo.smokeShadow[1] = (shadowHandler.shadowColorMode > 0) ? 0u : 1u;
 	std::memcpy(&ubo.smokeShadow[2], &particleVertBufs[fi].deviceAddress, sizeof(VkDeviceAddress));
 
+	SetLinearLight(ubo);
 	std::memcpy(uboBufs[fi].mapped, &ubo, sizeof(VkFrameUBO));
 	lastRealFrameUbo = ubo;
 	hasLastRealFrameUbo = true;
@@ -9247,16 +10265,28 @@ bool CVkRenderer::RenderWorld()
 		}
 	}
 
-	if (!overlaysInScene)
-		drawTranslucentModels();
 	ctx.fn.vkCmdEndRendering(cmd);
 
-	// The ground decals (building plates, explosion craters, unit tracks) and the ground flashes only blend into hdrA
-	const auto beginBlendPass = [&](const VkImageObj& target, VkImageLayout depthLayout) {
+	// See RecordGroundOverlays() for what comes in between
+	const auto beginNextCmdBuf = [&]() {
+		ctx.fn.vkEndCommandBuffer(cmd);
+		slot.finishedCmdBufs[slot.numFinishedCmdBufs++] = cmd;
+		cmd = slot.cmdBuf = slot.cmdBufs[VkFrameSlot::MAX_CMD_BUFS - 1u];
+		ctx.fn.vkBeginCommandBuffer(cmd, &bi);
+
+		for (VkRenderingAttachmentInfo& att : colorAtts) {
+			if (att.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+				att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+		}
+		depthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	};
+
+	// For the ground decals (building plates, explosion craters, unit tracks) and the ground flashes
+	const auto beginBlendPass = [&](const VkImageObj& target, VkImageLayout depthLayout, VkAttachmentLoadOp loadOp = VK_ATTACHMENT_LOAD_OP_LOAD) {
 		VkRenderingAttachmentInfo colorAtt{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
 		colorAtt.imageView = target.view;
 		colorAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-		colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+		colorAtt.loadOp = loadOp;
 		colorAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 		VkRenderingAttachmentInfo testAtt{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
 		testAtt.imageView = gDepth.view;
@@ -9272,56 +10302,27 @@ bool CVkRenderer::RenderWorld()
 		beginScenePass(rend);
 	};
 	const bool hasDecals = (decalCount > 0u && decalPipe != VK_NULL_HANDLE);
-	const auto drawDecals = [&]() {
-		ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, decalPipe);
+	const auto drawDecals = [&](VkPipeline pipe) {
+		ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
 		ctx.fn.vkCmdDraw(cmd, 96u, decalCount, 0u, 0u);
 	};
 	const bool hasGroundFlashes = (groundFlashIndxCount > 0 && groundFlashPipe != VK_NULL_HANDLE);
-	const auto drawGroundFlashes = [&]() {
-		VkDeviceSize zeroOff = 0;
-		ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, groundFlashPipe);
-		ctx.fn.vkCmdBindVertexBuffers(cmd, 0, 1, &groundFlashVertBufs[fi].buffer, &zeroOff);
-		ctx.fn.vkCmdBindIndexBuffer(cmd, groundFlashIndxBufs[fi].buffer, 0, VK_INDEX_TYPE_UINT32);
-		ctx.fn.vkCmdDrawIndexed(cmd, static_cast<uint32_t>(groundFlashIndxCount), 1u, 0u, 0, 0u);
-	};
 	constexpr VkImageLayout depthWriteLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
 	constexpr VkImageLayout depthReadLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
 
 	if (overlaysInScene) {
 		const bool sceneDepthWanted = (frameCounter - sceneDepthUseFrame <= 2u);
 		const bool mapDepthWanted = sceneDepthWanted || (frameCounter - mapDepthUseFrame <= 2u);
-		VkImageLayout depthLayout = depthWriteLayout;
-		if (mapDepthWanted || hasDecals || hasGroundFlashes) {
-			changeDepthLayout(depthLayout, depthReadLayout);
-			depthLayout = depthReadLayout;
-		}
-		if (mapDepthWanted)
+		if (mapDepthWanted) {
+			changeDepthLayout(depthWriteLayout, depthReadLayout);
 			ResolveWidgetDepth(cmd, fi, gl4MapDepthImg, gl4MapDepthCopyPipe, 0u);
-		waitForAttachment(hdrA);
-		if (hasDecals || hasGroundFlashes) {
-			beginBlendPass(hdrA, depthLayout);
-			if (hasDecals)
-				drawDecals();
-			if (hasGroundFlashes)
-				drawGroundFlashes();
-			ctx.fn.vkCmdEndRendering(cmd);
-			waitForAttachment(hdrA);
 		}
-		changeDepthLayout(depthLayout, depthWriteLayout);
-		for (const VkImageObj* img : { &gAlbedo, &gNormal, &gMotion })
+		changeDepthLayout(mapDepthWanted ? depthReadLayout : depthWriteLayout, depthWriteLayout);
+		pendingGroundDecals = hasDecals ? decalCount : 0u;
+		pendingGroundFlashIndices = hasGroundFlashes ? static_cast<uint32_t>(groundFlashIndxCount) : 0u;
+		for (const VkImageObj* img : { &hdrA, &gAlbedo, &gNormal, &gMotion })
 			waitForAttachment(*img);
-		ctx.fn.vkEndCommandBuffer(cmd);
-
-		// See RecordGroundOverlays() for what comes in between
-		slot.finishedCmdBufs[slot.numFinishedCmdBufs++] = cmd;
-		cmd = slot.cmdBuf = slot.cmdBufs[VkFrameSlot::MAX_CMD_BUFS - 1u];
-		ctx.fn.vkBeginCommandBuffer(cmd, &bi);
-
-		for (VkRenderingAttachmentInfo& att : colorAtts) {
-			if (att.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
-				att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-		}
-		depthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+		beginNextCmdBuf();
 		beginScenePass(mainRend);
 		drawSolidModels();
 		drawTranslucentModels();
@@ -9329,18 +10330,37 @@ bool CVkRenderer::RenderWorld()
 
 		// Nothing writes the scene's depth from here on
 		changeDepthLayout(depthWriteLayout, depthReadLayout);
+		const bool modelDepthWanted = (frameCounter - modelDepthUseFrame <= 2u);
 		if (sceneDepthWanted)
-			widgetGbufferOutputs |= 1u << WIDGET_GBUFFER_COUNT;
-		if (widgetGbufferOutputs != 0u)
+			RunWidgetGbufferPass(cmd, fi, (modelDepthWanted ? 0u : widgetGbufferOutputs) | (1u << WIDGET_GBUFFER_COUNT));
+		if (modelDepthWanted)
+			RunWidgetGbufferPass(cmd, fi, widgetGbufferOutputs | (2u << WIDGET_GBUFFER_COUNT));
+		else if (!sceneDepthWanted && widgetGbufferOutputs != 0u)
 			RunWidgetGbufferPass(cmd, fi, widgetGbufferOutputs);
 	} else {
+		beginNextCmdBuf();
 		// Later passes depth-test against, copy or sample what the opaque pass just wrote
 		changeDepthLayout(depthWriteLayout, depthWriteLayout);
+		if (buildIndirectCmdCount > 0u && !translucentUnitsLate) {
+			for (const VkImageObj* img : { &hdrA, &gAlbedo, &gNormal, &gMotion })
+				waitForAttachment(*img);
+			beginScenePass(mainRend);
+			drawTranslucentModels();
+			ctx.fn.vkCmdEndRendering(cmd);
+			changeDepthLayout(depthWriteLayout, depthWriteLayout);
+		}
 		if (widgetGbufferOutputs != 0u)
 			RunWidgetGbufferPass(cmd, fi, widgetGbufferOutputs);
 		if (hasDecals) {
+			waitForAttachment(hdrA);
 			beginBlendPass(hdrA, depthWriteLayout);
-			drawDecals();
+			drawDecals(decalPipe);
+			ctx.fn.vkCmdEndRendering(cmd);
+		}
+		if (hasDecals && wantPathTraceQuality) {
+			waitForAttachment(gAlbedo);
+			beginBlendPass(gAlbedo, depthWriteLayout);
+			drawDecals(decalAlbedoPipe);
 			ctx.fn.vkCmdEndRendering(cmd);
 		}
 	}
@@ -9418,7 +10438,7 @@ bool CVkRenderer::RenderWorld()
 	const auto drawParticleLayer = [&](VkPipeline particles, VkPipeline nanos) {
 		ctx.TransitionImage(cmd, particleLayerImg.image, VK_IMAGE_ASPECT_COLOR_BIT,
 			VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-			VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+			VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
 			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
 
 		VkRenderingAttachmentInfo layerAtt{};
@@ -9460,9 +10480,9 @@ bool CVkRenderer::RenderWorld()
 		ctx.TransitionImage(cmd, particleLayerImg.image, VK_IMAGE_ASPECT_COLOR_BIT,
 			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
 			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-			VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+			VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 	};
-	const auto blendParticleLayer = [&](const VkImageObj& target) {
+	const auto blendParticleLayer = [&](const VkImageObj& target, bool hasCopyBehind) {
 		VkRenderingAttachmentInfo colorAtt{};
 		colorAtt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
 		colorAtt.imageView = target.view;
@@ -9478,7 +10498,7 @@ bool CVkRenderer::RenderWorld()
 		ctx.fn.vkCmdBeginRendering(cmd, &blendRend);
 		ctx.fn.vkCmdSetViewport(cmd, 0, 1, &rvp);
 		ctx.fn.vkCmdSetScissor(cmd, 0, 1, &rsc);
-		DrawDepthResolve(cmd, fi, particleLayerPipe, 0u);
+		DrawDepthResolve(cmd, fi, particleLayerPipe, hasCopyBehind ? DEPTH_RESOLVE_SCENE_BEHIND : 0u);
 		ctx.fn.vkCmdEndRendering(cmd);
 	};
 
@@ -9504,7 +10524,7 @@ bool CVkRenderer::RenderWorld()
 			changeDepthLayout(depthWriteLayout, depthReadLayout);
 		drawParticleLayer(particlesBelowWater ? particlePipes[WATER_SIDE_BELOW] : VK_NULL_HANDLE, nanosBelowWater ? nanoPipes[WATER_SIDE_BELOW] : VK_NULL_HANDLE);
 		waitForAttachment(hdrA);
-		blendParticleLayer(hdrA);
+		blendParticleLayer(hdrA, false);
 		if (!overlaysInScene)
 			changeDepthLayout(depthReadLayout, depthWriteLayout);
 	}
@@ -9642,6 +10662,8 @@ bool CVkRenderer::RenderWorld()
 			colorAtts[i].loadOp = (i == 0 || i == 2 || needFullGbuf) ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 		depthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
 
+		for (const VkImageObj* img : { &gAlbedo, &gNormal, &gMotion })
+			waitForAttachment(*img);
 		beginScenePass(mainRend);
 		ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, waterPipe);
 		ctx.fn.vkCmdDraw(cmd, waterVerts, 1, 0, 0);
@@ -9782,6 +10804,10 @@ bool CVkRenderer::RenderWorld()
 		};
 
 		if (wantPathTraceQuality) {
+			ctx.TransitionImage(cmd, lightGlowImg.image, VK_IMAGE_ASPECT_COLOR_BIT,
+				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+				VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+				VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 			// True Physical Quality Path Tracing (real triangle normals/UVs/textures, VNDF GGX, RIS, RT water)
 			ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rtxPathQualityPipe);
 			ctx.fn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rtPipeLayout, 0, 2, rtBind, 0, nullptr);
@@ -9791,6 +10817,10 @@ bool CVkRenderer::RenderWorld()
 			toRead(rtxSpecHistory[rtxWriteIdx].image);
 			toRead(rtxMoments[rtxWriteIdx].image);
 			toRead(hdrB.image);
+			toRead(lightGlowImg.image);
+			hasLightGlow = numDynLights > 0u && std::any_of(rankedLights.begin(), rankedLights.end(), [](const RankedLight& rl) {
+				return rl.light.dirSpot[3] <= 1e-4f && std::max({ rl.light.encoded[0], rl.light.encoded[1], rl.light.encoded[2] }) > 0.0f;
+			});
 
 			if (activeDlssRr) {
 				// DLSS-RR path: skip 3 SVGF A-Trous passes, pack single-frame noisy HDR + 4 noise-free guide buffers
@@ -9811,7 +10841,7 @@ bool CVkRenderer::RenderWorld()
 				);
 				VkDescriptorSet cBind[2] = { texCache.bindlessSet, svgfSets[fi][3] };
 				const int compPc[4] = { 0, 4, 0, 0 };
-				ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rtxSvgfCompositePipe);
+				ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rtxQualityCompositePipe);
 				ctx.fn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, svgfPipeLayout, 0, 2, cBind, 0, nullptr);
 				ctx.fn.vkCmdPushConstants(cmd, svgfPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16u, compPc);
 				ctx.fn.vkCmdDispatch(cmd, gxRender, gyRender, 1u);
@@ -9873,7 +10903,7 @@ bool CVkRenderer::RenderWorld()
 				);
 				VkDescriptorSet cBind[2] = { texCache.bindlessSet, svgfSets[fi][3] };
 				const int compPc[4] = { 0, 3, 0, 0 };
-				ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rtxSvgfCompositePipe);
+				ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rtxQualityCompositePipe);
 				ctx.fn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, svgfPipeLayout, 0, 2, cBind, 0, nullptr);
 				ctx.fn.vkCmdPushConstants(cmd, svgfPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16u, compPc);
 				ctx.fn.vkCmdDispatch(cmd, gxRender, gyRender, 1u);
@@ -9922,10 +10952,8 @@ bool CVkRenderer::RenderWorld()
 					hdrA.view, rtxDiffPing.view, rtxSpecPing.view, rtxMomPing.view, rtxSpecHitDist.view
 				);
 				VkDescriptorSet cBind[2] = { texCache.bindlessSet, svgfSets[fi][3] };
-				const int compPc[4] = { 0, 5, 0, 0 };
 				ctx.fn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rtxSvgfCompositePipe);
 				ctx.fn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, svgfPipeLayout, 0, 2, cBind, 0, nullptr);
-				ctx.fn.vkCmdPushConstants(cmd, svgfPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16u, compPc);
 				ctx.fn.vkCmdDispatch(cmd, gxRender, gyRender, 1u);
 
 				toRead(hdrA.image);
@@ -10027,14 +11055,16 @@ bool CVkRenderer::RenderWorld()
 			}
 			rtxHistIdx = rtxWriteIdx;
 		}
+	} else if (wantPathTraceQuality) {
+		// No path tracer in this frame that would convert the image
+		static_cast<VkFrameUBO*>(uboBufs[fi].mapped)->featureFlags[0] = ubo.featureFlags[0] & ~VK_FLAG_LINEAR_LIGHT;
 	}
 
-	// === PASS 3.5: Transparent Vulkan HDR Particles, GroundFlashes & Instanced Nano-Spray (before DLSS/TAAU & Frame Gen!) ===
+	// === PASS 3.5: Transparent Vulkan HDR Particles & Instanced Nano-Spray (before DLSS/TAAU & Frame Gen!), layer of the GroundFlashes ===
 	bool hasPreTransGuide = false;
 	translucentUnitsLastRender = translucentUnitsLate;
 	particlesDrawnLastRender = (particleIndxCount > 0 || nanoInstCount > 0);
-	const bool drawFlashesLate = hasGroundFlashes && !overlaysInScene;
-	if (translucentUnitsLate || particlesDrawnLastRender || drawFlashesLate) {
+	if (translucentUnitsLate || particlesDrawnLastRender) {
 		VkImageObj& activeHdrObj = (activeHdrView == hdrA.view) ? hdrA : hdrB;
 		if (activeDlssRr && rrGuidesReady && activeHdrObj.image == hdrA.image
 		 && hdrB.extent.width == curRenderExtent.width && hdrB.extent.height == curRenderExtent.height) {
@@ -10044,7 +11074,7 @@ bool CVkRenderer::RenderWorld()
 				VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
 			ctx.TransitionImage(cmd, hdrB.image, VK_IMAGE_ASPECT_COLOR_BIT,
 				VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-				VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+				VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
 				VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
 
 			VkImageCopy preTransCopy{};
@@ -10057,7 +11087,7 @@ bool CVkRenderer::RenderWorld()
 			ctx.TransitionImage(cmd, hdrB.image, VK_IMAGE_ASPECT_COLOR_BIT,
 				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
 				VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-				VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+				VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 			ctx.TransitionImage(cmd, hdrA.image, VK_IMAGE_ASPECT_COLOR_BIT,
 				VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 				VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
@@ -10081,18 +11111,55 @@ bool CVkRenderer::RenderWorld()
 				nanoPipes[(aboveWater && nanosBelowWater) ? WATER_SIDE_ABOVE : WATER_SIDE_BOTH]
 			);
 		}
-		if (drawFlashesLate) {
-			beginBlendPass(activeHdrObj, depthReadLayout);
-			drawGroundFlashes();
-			ctx.fn.vkCmdEndRendering(cmd);
+		if (particlesDrawnLastRender) {
+			const bool withSceneCopy = wantPathTraceQuality && activeHdrObj.image == hdrA.image;
+			if (withSceneCopy) {
+				ctx.TransitionImage(cmd, hdrA.image, VK_IMAGE_ASPECT_COLOR_BIT,
+					VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+					VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+					VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+				ctx.TransitionImage(cmd, rtxDiffPong.image, VK_IMAGE_ASPECT_COLOR_BIT,
+					VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+					VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+					VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+				VkImageCopy sceneCopy{};
+				sceneCopy.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u };
+				sceneCopy.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u };
+				sceneCopy.extent = { curRenderExtent.width, curRenderExtent.height, 1u };
+				ctx.fn.vkCmdCopyImage(cmd, hdrA.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+					rtxDiffPong.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &sceneCopy);
+				ctx.TransitionImage(cmd, rtxDiffPong.image, VK_IMAGE_ASPECT_COLOR_BIT,
+					VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+					VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+					VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+				ctx.TransitionImage(cmd, hdrA.image, VK_IMAGE_ASPECT_COLOR_BIT,
+					VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+					VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
+					VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+			}
+			blendParticleLayer(activeHdrObj, withSceneCopy);
 		}
-		if (particlesDrawnLastRender)
-			blendParticleLayer(activeHdrObj);
 
 		ctx.TransitionImage(cmd, activeHdrObj.image, VK_IMAGE_ASPECT_COLOR_BIT,
 			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
 			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
 			VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+	}
+	hasFlashLayer = hasGroundFlashes && !overlaysInScene
+		&& groundFlashImg.extent.width == curRenderExtent.width && groundFlashImg.extent.height == curRenderExtent.height;
+	if (hasFlashLayer) {
+		constexpr VkPipelineStageFlags2 readStages = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+		ctx.TransitionImage(cmd, groundFlashImg.image, VK_IMAGE_ASPECT_COLOR_BIT,
+			VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+			readStages, 0,
+			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+		beginBlendPass(groundFlashImg, depthReadLayout, VK_ATTACHMENT_LOAD_OP_CLEAR);
+		DrawGroundFlashes(cmd, fi, lateGroundFlashPipe, static_cast<uint32_t>(groundFlashIndxCount));
+		ctx.fn.vkCmdEndRendering(cmd);
+		ctx.TransitionImage(cmd, groundFlashImg.image, VK_IMAGE_ASPECT_COLOR_BIT,
+			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+			readStages, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 	}
 
 	// === PASS 4: DLSS Temporal Super-Resolution OR Native Post-Process -> Present Color (Zero-GL) / Interop ===
@@ -10110,7 +11177,7 @@ bool CVkRenderer::RenderWorld()
 			VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
 			VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 
-		// Stage 4a: Official NVIDIA DLSS Ray Reconstruction (Preset E) OR DLSS 4 SR (Preset K), else Halton TAAU fallback
+		// Stage 4a: Official NVIDIA DLSS Ray Reconstruction OR DLSS 4 SR (Preset K), else Halton TAAU fallback
 		bool evaluatedNgx = false;
 		if (activeDlssRr && rrGuidesReady) {
 			VkImageObj& activeHdrObj = (activeHdrView == hdrA.view) ? hdrA : hdrB;
@@ -10184,10 +11251,12 @@ bool CVkRenderer::RenderWorld()
 			VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
 			VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 
+		const VkImageView bloomView = wantPathTraceQuality ? RecordBloom(cmd, fi, taauHistory[tWrite].view) : gMotion.view;
+
 		// Stage 4b: Display-res tonemap + color profile (and RCAS for fallback) -> outHdrDispView (HDR) / outColorView (SDR)
 		WriteComputeSet(
 			postSets[fi], uboBufs[fi].buffer,
-			taauHistory[tWrite].view, rtxHistory[rtxHistIdx].view, gMotion.view, gDepth.view, gNormal.view,
+			taauHistory[tWrite].view, rtxHistory[rtxHistIdx].view, bloomView, gDepth.view, gNormal.view,
 			outHdrDispView, outColorView, outDepthView, outNormView
 		);
 		VkDescriptorSet postBind[2] = { texCache.bindlessSet, postSets[fi] };
@@ -10197,9 +11266,10 @@ bool CVkRenderer::RenderWorld()
 
 		taauHistIdx = tWrite;
 	} else {
+		const VkImageView bloomView = wantPathTraceQuality ? RecordBloom(cmd, fi, activeHdrView) : gMotion.view;
 		WriteComputeSet(
 			postSets[fi], uboBufs[fi].buffer,
-			activeHdrView, rtxHistory[rtxHistIdx].view, gMotion.view, gDepth.view, gNormal.view,
+			activeHdrView, rtxHistory[rtxHistIdx].view, bloomView, gDepth.view, gNormal.view,
 			outHdrDispView, outColorView, outDepthView, outNormView
 		);
 		VkDescriptorSet postBind[2] = { texCache.bindlessSet, postSets[fi] };
@@ -10306,6 +11376,7 @@ bool CVkRenderer::RenderWorld()
 	}
 	CopyMat4(prevViewProjMat, vpUnjit);
 	prevFrameTimeOffset = globalRendering->timeOffset;
+	prevDrawnSimFrame = gs->frameNum;
 	hasPrevFrame = true;
 	nextFrameIsGenerated = (effFrameGen && fgHasTwoRealFrames && fgNextIsGenerated);
 	++frameCounter;

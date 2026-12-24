@@ -885,6 +885,8 @@ void VkRayTracing::BeginFrameInstances(float terrainR, float terrainG, float ter
 	meta.matParams[0] = 0.85f; // roughness
 	meta.matParams[1] = 0.0f;  // metallic
 	meta.matParams[2] = 1.0f;  // isTerrain
+	meta.texInfo[0] = terrainStepX;
+	meta.texInfo[1] = terrainStepZ;
 	cpuMeta.push_back(meta);
 }
 
@@ -898,7 +900,9 @@ void VkRayTracing::AddInstance(
 	uint32_t tex2Slot,
 	uint32_t vertAttrBase,
 	uint32_t normalTexSlot,
-	bool cutout
+	bool cutout,
+	uint32_t owner,
+	uint8_t mask
 )
 {
 	if (!supported || blasAddr == 0 || cpuInstances.size() >= MAX_TLAS_INSTANCES)
@@ -909,7 +913,7 @@ void VkRayTracing::AddInstance(
 	VkAccelerationStructureInstanceKHR inst{};
 	std::memcpy(&inst.transform.matrix[0][0], matrix3x4, sizeof(float) * 12u);
 	inst.instanceCustomIndex = idx & 0xFFFFFFu;
-	inst.mask = 0xFF;
+	inst.mask = mask;
 	inst.instanceShaderBindingTableRecordOffset = 0;
 	// Disable back-face culling on model/piece instances so thin wind turbine blades & CW-wound S3O turrets cast complete RT shadows!
 	inst.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
@@ -923,7 +927,7 @@ void VkRayTracing::AddInstance(
 	meta.matParams[0] = roughness;
 	meta.matParams[1] = metallic;
 	meta.matParams[2] = 0.0f;
-	meta.matParams[3] = 0.0f;
+	meta.matParams[3] = static_cast<float>(owner);
 	meta.texInfo[0] = tex1Slot;
 	meta.texInfo[1] = tex2Slot;
 	meta.texInfo[2] = vertAttrBase;

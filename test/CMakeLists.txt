@@ -196,6 +196,21 @@ endif()
 	add_spring_test(${test_name} "${test_src}" "${test_libs}" "-UUNIT_TEST")
 
 ################################################################################
+### SoftwareLayer
+	set(test_name SoftwareLayer)
+	set(test_src
+			"${CMAKE_CURRENT_SOURCE_DIR}/engine/Rml/testSoftwareLayer.cpp"
+			"${ENGINE_SOURCE_DIR}/Rml/Backends/RmlUi_SoftwareLayer.cpp"
+			${test_Common_sources}
+		)
+
+	set(test_libs
+			RmlUi::Core
+		)
+
+	add_spring_test(${test_name} "${test_src}" "${test_libs}" "")
+
+################################################################################
 ### Float3
 	set(test_name Float3)
 	set(test_src

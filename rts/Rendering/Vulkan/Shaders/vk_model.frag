@@ -29,6 +29,7 @@ layout(constant_id = 0) const bool ONLY_BELOW_WATER = false;
 layout(constant_id = 1) const bool ONLY_SOLID_UNITS = false; // no features, nothing under construction or cloaked
 layout(constant_id = 2) const bool WATER_CLIP = true; // for the views that have a waterClipPlane
 layout(constant_id = 3) const bool DEPTH_KNOWN = false; // vk_model_depth.frag has cut out the holes
+layout(constant_id = 4) const bool SCENE_IS_LINEAR = false; // drawn after path tracing, see VK_FLAG_LINEAR_LIGHT
 
 
 layout(set = 0, binding = 0) uniform sampler2D uBindlessTex[];
@@ -42,6 +43,7 @@ layout(std430, set = 1, binding = 12) readonly buffer DynLightBuf { DynamicLight
 #ifndef PLAIN_SURFACE
 #include "vk_ntc_eval.glsl"
 #endif
+#include "vk_linear_light.glsl"
 
 layout(location = 0) in vec3 inWorldPos;
 layout(location = 1) in vec3 inWorldNormal;
@@ -60,7 +62,6 @@ layout(location = 3) out vec2 outMotion;
 #endif
 
 const float PI = 3.14159265359;
-const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 
 // Exact BAR cus_gl4.frag.glsl GGX NDF, Smith-GGX Visibility, Fresnel & CustomTM
 float MicrofacetDistribution(float NdotH, float roughness4) {
@@ -178,6 +179,7 @@ void main() {
 	}
 	uint featureKind = (instFlags >> 4u) & 3u; // VkFeatureKind
 	bool isTree = isFeature && VK_IS_TREE(instFlags);
+	float nightFactor = (isFeature && (instFlags & 0x1000000u) == 0u) ? ubo.linearAmbientModel.w : 1.0;
 	float healthFrac = float((instFlags >> 8u) & 0xFFu) / 255.0;
 
 	// Trust authored vertex normal directly (exact BAR cus_gl4.frag.glsl:791; S3O/Assimp models have CW pieces!)
@@ -455,7 +457,7 @@ void main() {
 	}
 
 	if (!engineShading)
-		finalColor *= isFeature ? 1.3 : (likeOpenGL ? 1.5 : 1.48);
+		finalColor *= isFeature ? 1.3 * nightFactor : (likeOpenGL ? 1.5 : 1.48);
 
 	// Exact BAR cus_gl4.frag.glsl:1185-1287 Under-Construction Wireframe-to-Solid Build Animation!
 	float buildAlpha = 1.0;
@@ -503,6 +505,18 @@ void main() {
 	// cus_gl4's per-object effects. Path tracing lights solid models anew, so it gets them as a glow in the G-buffer.
 	vec3 glow = vec3(0.0);
 	vec3 gAlbedo = albedoColor;
+	if (nightFactor < 0.999) {
+		if ((flags & VK_FLAG_RTX_PATHTRACING) == 0u || metalness >= 0.25) { // crystals
+			gAlbedo *= nightFactor;
+		} else {
+			normalMetaW = isTree ? NIGHT_LEAF_METALNESS : NIGHT_FEATURE_METALNESS;
+			emissiveness *= ((flags & VK_FLAG_LINEAR_LIGHT) != 0u) ? pow(nightFactor, 1.35) : nightFactor; // LinearEmission() squares it
+		}
+	} else if (isTree && (flags & VK_FLAG_LINEAR_LIGHT) != 0u) {
+		normalMetaW = LEAF_METALNESS;
+	}
+	if (isTree && (flags & VK_FLAG_LINEAR_LIGHT) != 0u)
+		gAlbedo = min(gAlbedo * 1.15, vec3(1.0)); // leaves shade each other more than in OpenGL
 	float facing = clamp(1.0 - dot(baseN, V), 0.0, 1.0);
 	float rim = facing * facing;
 	if (effects.x > 0.25) {
@@ -514,8 +528,10 @@ void main() {
 		if ((flags & VK_FLAG_RTX_PATHTRACING) != 0u)
 			glow *= 0.4; // there it also brightens the albedo that gets lit
 	}
-	if (isFeature && featureKind == 3u && (flags & VK_FLAG_RTX_PATHTRACING) != 0u) {
+	bool isLitLater = (flags & VK_FLAG_LINEAR_LIGHT) != 0u && inWorldPos.y > 0.0;
+	if (isFeature && featureKind == 3u && (flags & VK_FLAG_RTX_PATHTRACING) != 0u && !isLitLater) {
 		// The light that gfx_deferred_rendering_GL4.lua hangs above each crystal, but not with path tracing. It ignores the crystal's own colour.
+		// vk_rtx_pathtrace_quality.comp adds it by itself, but not under water.
 		vec4 lightColor = unpackUnorm4x8(wreck.x);
 		vec3 lightPos = vec3(uintBitsToFloat(wreck.y), float(wreck.w) * 0.25 - 8192.0, uintBitsToFloat(wreck.z));
 		vec3 toLight = lightPos - inWorldPos;
@@ -569,6 +585,8 @@ void main() {
 	}
 
 	outHdr = vec4(finalColor, buildAlpha);
+	if (SCENE_IS_LINEAR && !isGhost && (flags & VK_FLAG_LINEAR_LIGHT) != 0u)
+		outHdr.rgb = ToLinear(finalColor);
 	if ((flags & VK_FLAG_WIDGET_GBUFFER) == 0u && dot(glow, LUMA) > 0.004) {
 		vec3 emitted = gAlbedo * emissiveness + glow;
 		gAlbedo = min(max(gAlbedo, emitted), vec3(1.0));
@@ -582,7 +600,7 @@ void main() {
 		uint outlineID = (wreck.w & 0xFFFFu) + 1u;
 		outAlbedoRough.rgb = (isTree || engineShading) ? vec3(0.0) : clamp(albedoColor * emissiveness * 2.0 + CustomTM(specular) * 0.3, 0.0, 1.0);
 		outAlbedoRough.a = float(outlineID & 255u) / 255.0;
-		outNormalMetal = vec4(N, isFeature ? 1.2 : 0.05 + 0.95 * float(outlineID >> 8u) / 255.0);
+		outNormalMetal = vec4(N, engineShading ? 1.4 : isFeature ? 1.2 : 0.05 + 0.95 * float(outlineID >> 8u) / 255.0);
 	}
 #ifdef MOTION_VECTORS
 	outMotion = ComputeMotionVector(ubo.unjitteredViewProj * vec4(inWorldPos, 1.0), ubo.prevViewProj * vec4(inPrevWorldPos, 1.0));
