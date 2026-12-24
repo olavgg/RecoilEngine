@@ -196,6 +196,21 @@ endif()
 	add_spring_test(${test_name} "${test_src}" "${test_libs}" "-UUNIT_TEST")
 
 ################################################################################
+### PngEncode
+	set(test_name PngEncode)
+	set(test_src
+			"${CMAKE_CURRENT_SOURCE_DIR}/engine/Rendering/testPngEncode.cpp"
+			"${ENGINE_SOURCE_DIR}/Rendering/Textures/PngEncode.cpp"
+			${test_Common_sources}
+		)
+
+	set(test_libs
+			ZLIB::ZLIB
+		)
+
+	add_spring_test(${test_name} "${test_src}" "${test_libs}" "")
+
+################################################################################
 ### Float3
 	set(test_name Float3)
 	set(test_src

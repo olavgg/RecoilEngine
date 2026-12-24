@@ -15,6 +15,7 @@
 #endif
 
 #include "Bitmap.h"
+#include "PngEncode.h"
 #include "Rendering/GL/TexBind.h"
 #include "System/ScopedFPUSettings.h"
 #include "System/ContainerUtil.h"
@@ -1610,6 +1611,17 @@ namespace {
 
 		return success;
 	}
+
+	bool WriteFile(const std::string& path, const std::vector<uint8_t>& bytes)
+	{
+		if (bytes.empty())
+			return false;
+
+		nowide::fstream file(path, std::ios::out | std::ios::binary);
+		file.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+		file.close();
+		return file.good();
+	}
 }
 
 bool CBitmap::Save(const std::string& filename, bool dontSaveAlpha, bool logged, unsigned quality) const
@@ -1626,10 +1638,6 @@ bool CBitmap::Save(const std::string& filename, bool dontSaveAlpha, bool logged,
 	if (GetMemSize() == 0)
 		return false;
 
-	// operator= acquires ITexMemPool's mutex internally
-	CBitmap flippedCopy = *this;
-	flippedCopy.ReverseYAxis();
-
 	// LOG has to be outside the mutex scope; it can indirectly cause other
 	// bitmaps to be loaded through FontTexture, as in Load
 	const std::string& fsImageExt = FileSystem::GetExtensionLowerCase(filename);
@@ -1645,6 +1653,24 @@ bool CBitmap::Save(const std::string& filename, bool dontSaveAlpha, bool logged,
 
 	if (logged)
 		LOG("[CBitmap::%s] saving \"%s\" to \"%s\" (IL_VERSION=%d IL_UNICODE=%d)", __func__, filename.c_str(), fsFullPath.c_str(), IL_VERSION, sizeof(ILchar) != 1);
+
+	if (fsImageExt == "png" && dataType == GL_UNSIGNED_BYTE) {
+		// encode a copy, so that other bitmaps can use the pool in the meantime
+		std::unique_lock lck(ITexMemPool::texMemPool->GetMutex());
+		const std::vector<uint8_t> pixels(GetRawMem(), GetRawMem() + GetMemSize());
+		lck.unlock();
+
+		const bool success = WriteFile(fsFullPath, EncodePng(pixels.data(), xsize, ysize, channels, dontSaveAlpha && channels == 4));
+
+		if (logged)
+			LOG("[CBitmap::%s] %s \"%s\" to \"%s\"", __func__, success ? "saved" : "error saving", filename.c_str(), fsFullPath.c_str());
+
+		return success;
+	}
+
+	// operator= acquires ITexMemPool's mutex internally
+	CBitmap flippedCopy = *this;
+	flippedCopy.ReverseYAxis();
 
 	std::unique_lock lck(ITexMemPool::texMemPool->GetMutex());
 

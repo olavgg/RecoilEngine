@@ -26,6 +26,7 @@ private:
 	void GenerateSMF(CVirtualFile*);
 	void GenerateMapInfo(CVirtualFile*);
 	void GenerateSMT(CVirtualFile*);
+	std::vector<uint8_t> GetColorDXT1(size_t size) const; // map color
 
 	template<typename T>
 	void AppendToBuffer(CVirtualFile* file, const T& data) { AppendToBuffer(file, &data, sizeof(T)); }

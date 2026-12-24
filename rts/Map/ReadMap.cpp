@@ -62,6 +62,7 @@ CR_REG_METADATA(CReadMap, (
 	CR_IGNORED(initHeightBounds),
 	CR_IGNORED(tempHeightBounds),
 	CR_IGNORED(currHeightBounds),
+	CR_IGNORED(minHeightUnsynced),
 	CR_IGNORED(unsyncedHeightInfo),
 	CR_IGNORED(boundingRadius),
 	CR_IGNORED(mapChecksum),
@@ -934,5 +935,5 @@ void CReadMap::CopySyncedToUnsynced()
 	eventHandler.UnsyncedHeightMapUpdate(SRectangle{ 0, 0, mapDims.mapx, mapDims.mapy });
 }
 
-bool CReadMap::HasVisibleWater()  const { return (!mapRendering->voidWater && !IsAboveWater()); }
+bool CReadMap::HasVisibleWater()  const { return (!mapRendering->voidWater && (!IsAboveWater() || minHeightUnsynced < 0.0f)); }
 bool CReadMap::HasOnlyVoidWater() const { return ( mapRendering->voidWater &&  IsUnderWater()); }

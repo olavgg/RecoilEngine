@@ -285,6 +285,7 @@ protected:
 	CRectangleOverlapHandler unsyncedHeightMapUpdates;
 
 	std::vector<float3> unsyncedHeightInfo; // per 128x128 HM patch
+	float minHeightUnsynced = 0.0f; // unlike currHeightBounds up to date after each change, even in a paused game
 private:
 	// these combine the various synced and unsynced arrays
 	// for branch-less access: [0] = !synced, [1] = synced
