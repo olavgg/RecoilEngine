@@ -197,6 +197,9 @@ void CGroundBlockingObjectMap::ReblockSamePos(CSolidObject* object)
 
 	if (object->moveDef != nullptr)
 		return;
+
+	// the squares are the same, but whether the object blocks ships depends on its height
+	pathManager->TerrainChange(bx, bz, bx + sx, bz + sz, TERRAINCHANGE_OBJECT_INSERTED);
 }
 
 
